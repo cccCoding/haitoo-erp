@@ -9,9 +9,11 @@ if not exist "HaitooHubAgentConsole\HaitooHubAgentConsole.exe" (
   pause
   exit /b 1
 )
-powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 45679 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+set "CONNECTOR_PORT=45679"
+if "%HAITOO_LOCAL_DEBUG%"=="1" set "CONNECTOR_PORT=45680"
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort %CONNECTOR_PORT% -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
 if %errorlevel%==0 (
-  echo 连接器端口 45679 已被占用。如需重启，请先退出已有连接器。
+  echo 连接器端口 %CONNECTOR_PORT% 已被占用。如需重启，请先退出已有连接器。
   echo 设备、环境和任务请在 ERP 的 TK 矩阵页面查看。
   pause
   exit /b 0

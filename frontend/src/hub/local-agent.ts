@@ -1,4 +1,11 @@
-export const LOCAL_AGENT_URL = 'http://127.0.0.1:45679'
+export function localAgentUrl(apiUrl: string): string {
+  try {
+    const url = new URL(apiUrl)
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return 'http://127.0.0.1:45680'
+  } catch { /* 未配置本机地址时使用正式连接器。 */ }
+  return 'http://127.0.0.1:45679'
+}
+export const LOCAL_AGENT_URL = localAgentUrl(import.meta.env?.VITE_API_URL || globalThis.location?.origin || '')
 export type LocalAgentState = 'checking' | 'ready' | 'legacy' | 'unreachable'
 
 export function healthState(value: unknown): LocalAgentState {

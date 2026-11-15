@@ -27,7 +27,7 @@ import httpx
 import keyring
 from hubstudio import HubstudioClient, seller_url
 from connector import ConnectorServer, ERPRequestError
-from runtime_settings import validate_erp_url, debug_scope
+from runtime_settings import validate_erp_url, debug_scope, connector_port
 from matrix_runtime import MatrixRuntime
 from playwright.async_api import async_playwright, expect, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 
@@ -57,7 +57,7 @@ if LOCAL_DEBUG:
         LOG_DIRECTORY = LOG_DIRECTORY / scope
         CONFIG_PATH = APP_SUPPORT_PATH / "config.json"
         LOG_PATH = LOG_DIRECTORY / "agent.log"
-STATUS_PORT = 45679
+STATUS_PORT = connector_port(local_debug=LOCAL_DEBUG)
 
 APP_SUPPORT_PATH.mkdir(parents=True, exist_ok=True)
 LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
@@ -743,7 +743,7 @@ class AgentRuntime:
         self.last_sync_attempt = 0
         self.import_possible = False
         self.matrix = MatrixRuntime(self, APP_SUPPORT_PATH / "matrix", save_config, upload_and_import)
-        self.connector = ConnectorServer(self.state, PORTAL_URL)
+        self.connector = ConnectorServer(self.state, PORTAL_URL, port=STATUS_PORT)
 
     async def abort_task(self, task_id):
         if not self.current_claim or self.current_claim["task"]["id"] != task_id or not self.execution or self.execution.done():

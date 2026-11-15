@@ -14,6 +14,7 @@ from pathlib import Path
 from package_security import verify_manifest, unpack_verified, verify_directory, version_tuple, MAX_UNPACKED
 from plugin_manager import load_plugin
 from update_recovery import record_failure, retry_failed, launch_error
+from runtime_settings import connector_port
 
 BUILD_INFO = json.loads(Path(__file__).with_name('agent-version.json').read_text(encoding='utf-8'))
 VERSION = BUILD_INFO['version']
@@ -470,7 +471,8 @@ def rollback(root, kind):
     if (root / 'pending-agent.json').exists():raise RuntimeError('更新事务尚未完成，请等待自动恢复后再回滚')
     import socket
     with socket.socket() as connection:
-        if connection.connect_ex(('127.0.0.1', 45679)) == 0: raise RuntimeError('请先退出本机连接器，任务执行期间不能回滚')
+        port = connector_port(local_debug=os.environ.get('HAITOO_LOCAL_DEBUG') == '1')
+        if connection.connect_ex(('127.0.0.1', port)) == 0: raise RuntimeError('请先退出当前环境的连接器，任务执行期间不能回滚')
     pointer = root / f'current-{kind}.json'; previous = root / f'previous-{kind}.json'
     if not pointer.exists() or not previous.exists(): raise RuntimeError('没有可回滚的已验证版本')
     old = read(pointer); replacement = read(previous)

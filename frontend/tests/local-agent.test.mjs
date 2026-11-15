@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {healthState,probeLocalAgent,LOCAL_AGENT_URL} from '../src/hub/local-agent.ts'
+import {healthState,probeLocalAgent,LOCAL_AGENT_URL,localAgentUrl} from '../src/hub/local-agent.ts'
+
+test('probe selects the port for the configured ERP environment',()=>{
+  for (const host of ['localhost','127.0.0.1','[::1]']) assert.equal(localAgentUrl(`http://${host}:8001`),'http://127.0.0.1:45680')
+  for (const url of ['https://api.haitorok.com','https://localhost.example.com','']) assert.equal(localAgentUrl(url),'http://127.0.0.1:45679')
+})
 
 test('local probe requires Agent marker and protocol, not a cloud heartbeat',()=>{
   assert.equal(healthState({status:'ready',application:'haitoo-hub-agent',protocol:5,mode:'connector'}),'ready')

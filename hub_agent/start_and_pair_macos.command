@@ -11,8 +11,10 @@ if [[ ! -f "$CONSOLE_APP" ]]; then
   exit 1
 fi
 chmod +x "$CONSOLE_APP" "$LAUNCHER_PATH"
-if lsof -nP -iTCP:45679 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "连接器端口 45679 已被占用。如需重启，请先退出已有连接器。"
+CONNECTOR_PORT=45679
+if [[ "${HAITOO_LOCAL_DEBUG:-0}" == "1" ]]; then CONNECTOR_PORT=45680; fi
+if lsof -nP -iTCP:"$CONNECTOR_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "连接器端口 $CONNECTOR_PORT 已被占用。如需重启，请先退出已有连接器。"
   echo "设备、环境和任务请在 ERP 的 TK 矩阵页面查看。"
   read -r -p "按回车键关闭..."
   exit 0

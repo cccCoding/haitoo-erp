@@ -3,6 +3,10 @@ import hashlib
 from urllib.parse import urlsplit
 
 
+def connector_port(*, local_debug: bool = False) -> int:
+    return 45680 if local_debug else 45679
+
+
 def validate_erp_url(value: str, *, local_debug: bool = False) -> str:
     value = value.strip().rstrip("/")
     parsed = urlsplit(value)
