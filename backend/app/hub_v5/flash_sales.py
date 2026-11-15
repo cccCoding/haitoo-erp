@@ -30,7 +30,7 @@ def view(db, row):
     return {"id": row.id, "activity_id": row.activity_id, "external_id": activity.external_id,
         "name": activity.name, "environment_id": activity.environment_id, "original_ends_at":s.instant(activity.ends_at), "stage": row.stage,
         "new_activity_id": row.new_activity_id, "starts_at": s.instant(row.starts_at), "ends_at": s.instant(row.ends_at),
-        "terminated": row.terminated, "evidence": row.evidence, "error": row.error, "item_id": row.item_id, "preparation":preparation}
+        "terminated": row.terminated, "recovery_requires_match": bool(db.get(MatrixItem, row.item_id).result.get("attention_recovery", {}).get(str(row.id))), "evidence": row.evidence, "error": row.error, "item_id": row.item_id, "preparation":preparation}
 
 
 def rows(db, item_id):
@@ -70,7 +70,7 @@ def eligible(activity, config, now):
     selected = config.get("selected_flash_ids")
     if selected is not None:
         return activity.id in selected and activity.status=="expired" and activity.ends_at <= now
-    return activity.status=="ongoing" and now < activity.ends_at <= now+timedelta(hours=config.get("flash_sale", {}).get("threshold_hours",12))
+    return activity.status=="ongoing" and now < activity.ends_at <= now+timedelta(hours=config.get("flash_sale", {}).get("threshold_hours",24))
 
 
 def scan(db, agent, item_id, payload):
@@ -148,6 +148,7 @@ def scan(db, agent, item_id, payload):
                 s.event(db,item,"flash.skipped",{"stage":"flash_skipped","message":f"{activity.name}：{reason}"})
     item.result = {**item.result, "flash_sale": {**item.result.get('flash_sale',{}),"scan_complete":True, "scan_scope":payload.scope, "complete":False, "renewal_ids":ids,'blocked':blocked,
         "observed_at":now.isoformat()+"Z","selection_skipped":skipped}}
+    if payload.scope == 'all': reconcile_manual_links(db, item, payload.activities)
     s.event(db,item,"flash.scan",{"stage":"flash_scan","scope":payload.scope,"message":f"{'完整同步' if payload.scope=='all' else '局部查询'}商家秒杀活动 {len(payload.activities)} 个，可处理 {len(records)} 个，受阻 {len(blocked)} 个"})
     db.commit()
     return {"renewals":[view(db,r) for r in records],'blocked':blocked}
@@ -415,3 +416,28 @@ def recheck(db,agent,item_id,renewal_id,payload):
     allowed=eligible(activity,run.frozen["config"],s.utcnow())
     db.commit()
     return {"eligible":allowed,"status":activity.status}
+
+
+def reconcile_manual_links(db, item, observations):
+    """完整同步只补齐唯一关联，不把人工确认升级为系统验证。"""
+    query = select(Renewal).join(Activity, Activity.id == Renewal.activity_id).where(
+        Renewal.company_id == item.company_id, Activity.environment_id == item.environment_id,
+        Renewal.stage == 'published', Renewal.new_activity_id.is_(None))
+    for row in db.scalars(query):
+        original_item = db.get(MatrixItem, row.item_id)
+        decision = original_item.result.get('attention_decisions', {}).get(str(row.id), {})
+        if decision.get('source') != 'manual' or decision.get('action') != 'completed': continue
+        preparation = original_item.result.get('flash_sale', {}).get('preparations', {}).get(str(row.id))
+        if not preparation: continue
+        matches = [a for a in observations if a.name == preparation.get('promotion_name')
+                   and a.external_id != db.get(Activity, row.activity_id).external_id]
+        if len(matches) != 1: continue
+        observed = matches[0]
+        start, end = utc(observed.starts_at), utc(observed.ends_at)
+        if not start or end-start != timedelta(hours=72): continue
+        if row.starts_at and row.starts_at != start or row.ends_at and row.ends_at != end: continue
+        if db.scalar(select(Renewal.id).where(Renewal.id != row.id, Renewal.new_activity_id == observed.external_id,
+                Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id == item.environment_id)))): continue
+        row.new_activity_id, row.starts_at, row.ends_at, row.updated_at = observed.external_id, start, end, s.utcnow()
+        s.event(db, original_item, 'attention.linked', {'renewal_id': row.id, 'source': 'manual',
+                'message': '完整同步已补齐唯一关联的活动ID和时间；原结果仍为人工确认'})

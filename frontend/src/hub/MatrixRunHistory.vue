@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,onMounted,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {listingSummary,label,runEnvironmentScope} from './matrix'
+import {listingSummary,label,runEnvironmentScope,itemDisplayStatus,runDisplayStatus} from './matrix'
 const props=defineProps<{scope:any;runs:any[];total:number;page:number;loading:boolean;error:string;scrollTop:number}>()
 const emit=defineEmits<{close:[];refresh:[];page:[value:number];scroll:[value:number];open:[run:any,itemId:number|null]}>()
 const list=ref<HTMLElement|null>(null)
@@ -30,13 +30,13 @@ function changePage(value:number){if(list.value)list.value.scrollTop=0;emit('pag
     <div class="rh-record-main">
      <div class="rh-time"><time :datetime="run.created_at">{{date(run.created_at)}}</time><small>{{time(run.created_at)}}</small></div>
      <div class="rh-task"><h3><span>#{{run.id}}</span>{{tasks(run.tasks)}}</h3><p><span class="rh-trigger">{{run.trigger==='scheduled'?'定时':'手动'}}</span><span>{{run.plan_name||'临时执行'}}</span><span v-if="run.operation_name&&run.operation_name!==run.plan_name&&run.operation_name!=='临时执行'&&run.operation_name!==tasks(run.tasks)">{{run.operation_name}}</span></p></div>
-     <span class="rh-status" :class="run.status">{{label(run.status)}}</span>
+     <span class="rh-status" :class="runDisplayStatus(run)">{{label(runDisplayStatus(run))}}</span>
      <button class="rh-detail" @click="emit('open',run,scope&&run.items.length===1?run.items[0].id:null)">详情 <span aria-hidden="true">→</span></button>
     </div>
     <div class="rh-record-content">
      <div v-if="scope" class="rh-items">
       <div v-for="item in run.items" :key="item.id" class="rh-item">
-       <div class="rh-item-line"><span v-if="run.items.length>1" class="rh-environment">{{item.environment_name||`环境 #${item.environment_id}`}}</span><span class="rh-status" :class="item.status">{{label(item.status)}}</span><span class="rh-identity">{{item.shop?`${item.shop.name} / ${item.shop.site||'—'} / ${item.shop.external_id||'按环境归档'}`:'当次尚未识别店铺'}}</span><button v-if="run.items.length>1" class="rh-item-detail" :aria-label="`查看${item.environment_name||'环境'}详情`" @click="emit('open',run,item.id)">详情 →</button></div>
+       <div class="rh-item-line"><span v-if="run.items.length>1" class="rh-environment">{{item.environment_name||`环境 #${item.environment_id}`}}</span><span class="rh-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span><span class="rh-identity">{{item.shop?`${item.shop.name} / ${item.shop.site||'—'} / ${item.shop.external_id||'按环境归档'}`:'当次尚未识别店铺'}}</span><button v-if="run.items.length>1" class="rh-item-detail" :aria-label="`查看${item.environment_name||'环境'}详情`" @click="emit('open',run,item.id)">详情 →</button></div>
        <div class="rh-outcomes"><span>采集 <b>{{label(item.collection_status)}}</b></span><span>上品 <b>{{label(item.submission)}}</b></span><span v-if="item.result?.listing">{{listingSummary(item.result.listing)}}</span></div>
        <details v-if="item.error" class="rh-failure"><summary><span>{{item.error}}</span><small>展开</small></summary><p>{{item.error}}</p></details>
       </div>
@@ -54,6 +54,8 @@ function changePage(value:number){if(list.value)list.value.scrollTop=0;emit('pag
 </template>
 
 <style scoped>
+.rh-status.waiting_verification{background:#fff0bf;color:#805009;font-weight:700}
+
 .rh-backdrop{z-index:70;padding:16px;background:#19213a66;backdrop-filter:blur(3px)}
 .rh-dialog{display:flex;flex-direction:column;width:min(1100px,calc(100vw - 32px));height:84vh;max-height:88vh;overflow:hidden;padding:0;border-radius:14px;background:#fff;color:#30374b;font-size:12px;line-height:1.6;box-shadow:0 24px 80px #17203a30}
 .rh-dialog *{box-sizing:border-box}.rh-dialog button{display:inline-flex;align-items:center;justify-content:center;gap:8px;width:auto;min-height:32px;margin:0;padding:5px 11px;border:1px solid #e1e4ed;border-radius:6px;background:#fff;color:#616a7d;font:inherit;font-size:12px;cursor:pointer;flex-shrink:0;white-space:nowrap}.rh-dialog button:hover{background:#f7f4ff;border-color:#c9bdef;color:#6043d4}.rh-dialog button:disabled{opacity:.45;cursor:not-allowed}.rh-dialog button:focus-visible,.rh-dialog summary:focus-visible{outline:2px solid #7256e7;outline-offset:2px}

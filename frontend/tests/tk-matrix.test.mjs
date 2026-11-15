@@ -117,3 +117,20 @@ test('listing quantity receipt shows accepted products over imported file total'
  assert.equal(listingSummary({accepted_count:6,imported_count:10,accepted:[],rejected:[]}), '成功 6 / 导入 10')
  assert.equal(listingSummary({accepted:[0,1],rejected:[]}), '成功 2 / 导入 2')
 })
+
+test('verification reminders follow active stages and clear on resume or terminal status', async()=>{
+ const {needsVerification,verificationItems,itemDisplayStatus,runDisplayStatus}=await import('../src/hub/matrix.ts')
+ const item={id:1,status:'running',stage:'waiting_verification'}
+ const run={status:'running',items:[item,{id:2,status:'succeeded',stage:'waiting_verification'}]}
+ assert.equal(needsVerification(item),true)
+ assert.equal(itemDisplayStatus(item),'waiting_verification')
+ assert.equal(runDisplayStatus(run),'waiting_verification')
+ assert.deepEqual(verificationItems(run).map(i=>i.id),[1])
+ item.stage='upload_parsing'
+ assert.equal(runDisplayStatus(run),'running')
+ assert.equal(verificationItems(run).length,0)
+ item.stage='waiting_verification';item.status='failed';run.status='failed'
+ assert.equal(needsVerification(item),false)
+ assert.equal(runDisplayStatus(run),'failed')
+ assert.equal(itemDisplayStatus(item),'failed')
+})

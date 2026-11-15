@@ -192,7 +192,10 @@ def item_view(item):
 
 
 def plan_view(plan):
-    return {"id": plan.id, "name": plan.name, "owner_id": plan.owner_id, "agent_id": plan.agent_id, "revision": plan.revision, **plan.config}
+    from .scheduling import daily_times
+    config = {k:v for k,v in plan.config.items() if k not in {'schedule_mode', 'interval_hours'}}
+    config['times'] = daily_times(plan.config)
+    return {"id": plan.id, "name": plan.name, "owner_id": plan.owner_id, "agent_id": plan.agent_id, "revision": plan.revision, **config}
 
 
 def operation_view(operation):
@@ -223,20 +226,28 @@ def save_operation(db, actor, payload, identity=None):
     if operation and operation.revision != payload.expected_revision: fail("操作方案已修改，请刷新后重试")
     config = payload.model_dump(exclude={"name", "expected_revision"})
     validate_operation(db, actor, config)
-    if operation and set(config["tasks"]) != {"promotion.flash_sale.renew"}:
-        for linked in db.scalars(select(MatrixPlan).where(MatrixPlan.company_id==actor.company_id, MatrixPlan.deleted.is_(False))):
-            if linked.config["operation_id"]==operation.id and linked.config.get("schedule_mode")=="interval":
-                fail("间隔计划只能引用仅含秒杀续期的方案，请先调整关联计划", 422)
+    from .scheduling import daily_times, maximum_gap, RENEW_TASK
+    linked_plans = list(db.scalars(select(MatrixPlan).where(MatrixPlan.company_id==actor.company_id, MatrixPlan.owner_id==actor.id, MatrixPlan.deleted.is_(False)))) if operation else []
+    linked_plans = [p for p in linked_plans if p.config['operation_id']==operation.id]
+    for linked in linked_plans:
+        times = daily_times(linked.config)
+        if RENEW_TASK in config['tasks'] and len(times)==2 and maximum_gap(times)>config.get('flash_sale', {}).get('threshold_hours',24):
+            fail('关联计划的检查间隔超过此临期阈值，请先调整计划时间', 422)
     if not operation:
         operation = MatrixOperation(company_id=actor.company_id, owner_id=actor.id, name=payload.name, config=config, revision=1)
         db.add(operation); db.flush()
     else:
         operation.name, operation.config, operation.revision = payload.name, config, operation.revision + 1
         # 修改模板使关联计划的旧预览失效，已创建运行继续使用冻结输入。
-        for plan in db.scalars(select(MatrixPlan).where(MatrixPlan.company_id==actor.company_id, MatrixPlan.owner_id==actor.id, MatrixPlan.deleted.is_(False))):
-            if plan.config["operation_id"] == operation.id:
-                plan.revision += 1
-                db.add(MatrixPlanVersion(plan_id=plan.id, revision=plan.revision, payload=plan_view(plan)))
+        for plan in linked_plans:
+            times = daily_times(plan.config)
+            wanted = 2 if RENEW_TASK in config['tasks'] else 1
+            if len(times) != wanted:
+                times = ['09:00','21:00'] if wanted==2 else times[:1]
+                plan.config = {**plan.config, 'times': times}
+                plan.updated_at = utcnow()
+            plan.revision += 1
+            db.add(MatrixPlanVersion(plan_id=plan.id, revision=plan.revision, payload=plan_view(plan)))
     audit(db, actor, "operation.save", operation.id, {"revision": operation.revision})
     db.commit()
     return operation_view(operation)
@@ -253,13 +264,19 @@ def save_plan(db, actor, payload, identity=None):
     if plan and (plan.deleted or payload.expected_revision != plan.revision): fail("运营计划已修改，请刷新后重试")
     operation = get_operation(db, actor, payload.operation_id)
     validate_operation(db, actor, operation.config)
-    if payload.schedule_mode == "interval" and set(operation.config["tasks"]) != {"promotion.flash_sale.renew"}:
-        fail("间隔计划只支持仅含秒杀续期的操作方案", 422)
     agent = db.get(HubAgent, payload.agent_id)
     device = db.get(MatrixDevice, payload.agent_id)
     if not agent or agent.company_id != actor.company_id or agent.user_id != actor.id or not agent.is_active or not device:
         fail("请选择自己已注册协议5的设备", 422)
-    config = payload.model_dump(exclude={"name", "agent_id", "expected_revision"})
+    from .scheduling import daily_times, maximum_gap, RENEW_TASK
+    config = payload.model_dump(exclude={"name", "agent_id", "expected_revision", "time"})
+    config['times'] = payload.times or daily_times({'time': payload.time}, operation.config['tasks'])
+    if RENEW_TASK not in operation.config['tasks'] and len(config['times']) != 1:
+        fail('此操作方案仅支持每日一个执行时间', 422)
+    if RENEW_TASK in operation.config['tasks']:
+        if len(config['times']) != 2: fail('秒杀续期计划须设置每日两个检查时间', 422)
+        if maximum_gap(config['times']) > operation.config.get('flash_sale', {}).get('threshold_hours', 24):
+            fail('两次检查的最大间隔超过续期窗口，请调整检查时间或临期阈值', 422)
     if set(scheduled_environment_ids(db, actor, agent.id, config)) != set(config["environment_ids"]):
         fail("所选店铺已不可用或不属于执行设备，请重新选择", 422)
     if not plan:
@@ -342,7 +359,7 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     db.add(row)
     if commit: db.commit()
     return {"preview_token": raw, "plan_id": plan.id if plan else None, "operation_id": operation.id if operation else None, "operation_name": operation.name if operation else "临时执行", "revision": revision, "environments": summaries, "errors": errors,
-        "strategies": {s: {"name": v["name"], **v["parameters"]} for s,v in strategies.items()}, "tasks": config["tasks"], "flash_sale": config.get("flash_sale", {"threshold_hours":12}), "agent_id": agent_id}
+        "strategies": {s: {"name": v["name"], **v["parameters"]} for s,v in strategies.items()}, "tasks": config["tasks"], "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id}
 
 
 def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True, request_context=None):
@@ -524,7 +541,7 @@ def claim(db, agent, item_id):
     if not retransmit and env.hub_identity != device.hub_identity: fail("Hub身份已变更")
     target = next(e for e in run.frozen["environments"] if e["id"] == env.id)
     if not retransmit and target['site'] != 'MY': fail('当前仅支持马来西亚（MY）跨境店', 422)
-    expected_executor = run.frozen.get("executor")
+    expected_executor = item.result.get("attention_executor") or run.frozen.get("executor")
     actual_executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
     if not retransmit and expected_executor and expected_executor != actual_executor: reject_queued(db, item, "执行器或插件版本已变化，请重新预览创建运行")
     if not retransmit and env.revision != target["revision"]: reject_queued(db, item, "环境已变化，请重新创建运行")
@@ -535,6 +552,11 @@ def claim(db, agent, item_id):
     if not retransmit and "listing.catalog" in run.frozen["config"]["tasks"]: enabled(db, agent.company_id, True)
     if db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == "running")) or db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == "running")):
         fail("设备正在执行其他任务")
+    from .attention import active as active_checks
+    for check in active_checks(db, company_id=agent.company_id):
+        checked_item = db.get(MatrixItem, check.item_id)
+        if check.agent_id == agent.id or check.company_id == agent.company_id and db.get(MatrixEnvironment, checked_item.environment_id).container_code == env.container_code:
+            fail('设备或环境正在进行只读检查')
     lock = hub.runtime_guard(db, agent.company_id, env.container_code, create=True)
     if lock.task_id or lock.matrix_item_id: fail("环境已被其他任务占用")
     raw = secrets.token_urlsafe(32)
@@ -547,13 +569,15 @@ def claim(db, agent, item_id):
     run.status = "running"
     event(db, item, "claimed", {"stage": item.stage, **actual_executor})
     db.commit()
+    from . import flash_sales
     config=copy.deepcopy(run.frozen['config'])
     if config.get('selected_flash_ids') is not None:
         config['flash_sale_targets']=[{'external_id':a.external_id,'name':a.name} for a in db.scalars(
             select(MatrixFlashActivity).where(MatrixFlashActivity.company_id==agent.company_id,
                 MatrixFlashActivity.environment_id==item.environment_id,MatrixFlashActivity.id.in_(config['selected_flash_ids'])))]
     return {"item": item_view(item), "attempt_id": attempt.id, "claim_token": raw, "fencing": attempt.fencing, "environment": target,
-        "tasks": run.frozen["config"]["tasks"], "config": config, "lease_seconds": 90}
+        "tasks": run.frozen["config"]["tasks"], "config": config, "lease_seconds": 90,
+        "attention_renewals": [flash_sales.view(db, r) for r in db.scalars(select(MatrixFlashRenewal).where(MatrixFlashRenewal.item_id == item.id))] if item.result.get("attention_resume") else []}
 
 
 def reject_queued(db, item, message):
@@ -632,6 +656,9 @@ def report(db, agent, item_id, payload):
                 requested = "partial_success" if (item.result["flash_sale"].get("succeeded",0)>0 or item.submission=="confirmed" or item.collection_status=="committed") else "failed"
         if "listing.catalog" in tasks and item.submission != "confirmed": fail("上品缺少持久化确认")
         if "listing.catalog" in tasks and item.result.get("listing", {}).get("rejected"): fail("部分商品被拒绝，不能报告全成功")
+        listing = item.result.get("listing", {})
+        if "listing.catalog" in tasks and listing.get("accepted_count") is not None and listing["accepted_count"] < listing.get("imported_count", 0):
+            requested = "partial_success"
         if "shop.collect" in tasks and item.collection_status != "committed": fail("采集数据尚未提交")
         if "shop.collect" in tasks:
             from .models import MatrixCollection
@@ -645,7 +672,7 @@ def report(db, agent, item_id, payload):
         message=(f"秒杀续期已完成 {item.result.get('flash_sale',{}).get('succeeded',0)} 个，受阻 {len(blocked)} 个："+'；'.join(b['reason'] for b in blocked))[:500]
     elif tasks==['promotion.flash_sale.renew'] and payload.status=='succeeded' and flash_summary.get('complete'):
         message=f"秒杀活动检查完成：已续期 {flash_summary.get('succeeded',0)} 个，失败 {flash_summary.get('failed',0)} 个，跳过 {flash_summary.get('skipped',0)} 个"
-    item.status, item.error = requested, message or None
+    item.status, item.error = requested, None if requested == "succeeded" else message or None
     if requested == "awaiting_attention" and item.submission == "request_sent": item.submission = "unknown"
     item.stage = requested
     attempt.status = requested

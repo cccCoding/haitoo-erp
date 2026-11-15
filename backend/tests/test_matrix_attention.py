@@ -1,0 +1,272 @@
+"""待处理检查的 HTTP 权限、租约和结构化确认回归。"""
+from datetime import timedelta
+from app.hub_v5.models import MatrixDevice, MatrixItem, MatrixAttentionCheck, MatrixFlashRenewal, MatrixRun
+from app.hub_v5 import service as s
+from test_flash_sales import FlashSaleTests
+
+
+class AttentionChecksTests(FlashSaleTests):
+    def attention_setup(self, stage='unknown', count=1):
+        run, item, creds = self.flash_run()
+        records = self.scan_flash(item, creds, [self.observation(str(i)) for i in range(count)])
+        self.ar('POST', f'/agent/items/{item}/report', json={**creds, 'status':'failed', 'message':'平台响应中断'})
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, 'attention.check':['MY']}
+            for record in records: db.get(MatrixFlashRenewal, record['id']).stage = stage
+            db.get(MatrixItem, item).status = 'awaiting_attention'
+            db.commit()
+        return item, records
+
+    def attention_start(self, item, rid=None):
+        r = self.request('POST', f'/hub-v5/run-items/{item}/attention/checks', json={'renewal_id':rid})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def attention_claim(self, identity):
+        r = self.ar('POST', f'/agent/attention-checks/{identity}/claim', json={})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {'claim_token':r.json()['claim_token'], 'fencing':r.json()['fencing']}
+
+    def attention_decide(self, item, info, action, rid=None):
+        return self.request('POST', f'/hub-v5/run-items/{item}/attention/resolve',
+                            json={'revision':info['revision'], 'renewal_id':rid, 'action':action})
+
+    def test_attention_checks_reuse_lease_and_reject_late_reports(self):
+        item, records = self.attention_setup()
+        rid = records[0]['id']
+        info = self.attention_start(item, rid)
+        self.assertEqual(info['check_id'], self.attention_start(item, rid)['check_id'])
+        creds = self.attention_claim(info['check_id'])
+        blocked = self.attention_decide(item, info, 'completed', rid)
+        self.assertEqual(blocked.status_code, 409)
+        with self.sessions() as db:
+            check = db.get(MatrixAttentionCheck, info['check_id'])
+            check.expires_at = s.utcnow()-timedelta(seconds=1)
+            db.commit()
+        late = self.ar('POST', f"/agent/attention-checks/{info['check_id']}/report", json={**creds,'outcome':'unknown'})
+        self.assertEqual(late.status_code,409)
+        self.assertNotEqual(info['check_id'], self.attention_start(item, rid)['check_id'])
+
+    def test_attention_manual_completion_without_ids_or_evidence(self):
+        item, records = self.attention_setup(count=2)
+        with self.sessions() as db:
+            device = db.get(MatrixDevice,1)
+            device.capabilities = {}
+            db.commit()
+        rid = records[0]['id']
+        info = self.attention_start(item, rid)
+        self.assertFalse(info['check_available'])
+        done = self.attention_decide(item, info, 'completed', rid)
+        self.assertEqual(done.status_code,200,done.text)
+        with self.sessions() as db:
+            row = db.get(MatrixFlashRenewal,rid)
+            self.assertEqual(row.stage,'published')
+            self.assertIsNone(row.new_activity_id)
+            self.assertIsNone(row.starts_at)
+            self.assertEqual(db.get(MatrixItem,item).status,'awaiting_attention')
+            self.assertEqual(db.get(MatrixItem,item).result['attention_decisions'][str(rid)]['source'],'manual')
+        stale = self.attention_decide(item, info, 'completed', rid)
+        self.assertEqual(stale.status_code,409)
+        second = self.attention_start(item,records[1]['id'])
+        self.assertEqual(self.attention_decide(item,second,'completed',records[1]['id']).status_code,200)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'succeeded')
+
+    def test_attention_empty_scan_cannot_clear_unknown_write(self):
+        item, records = self.attention_setup()
+        info = self.attention_start(item, records[0]['id'])
+        creds = self.attention_claim(info['check_id'])
+        r = self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'not-executed'})
+        self.assertEqual(r.status_code,409)
+        r = self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'unknown','message':'未找到唯一活动'})
+        self.assertEqual(r.status_code,200,r.text)
+        state = self.request('GET', f'/hub-v5/run-items/{item}/attention',params={'renewal_id':records[0]['id']}).json()
+        self.assertFalse(state['actions'])
+        self.assertTrue(state['manual_actions'])
+
+    def test_attention_system_completion_and_environment_isolation(self):
+        item, records = self.attention_setup()
+        rid=records[0]['id']
+        info=self.attention_start(item,rid)
+        denied=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/claim",agent=2,json={})
+        self.assertEqual(denied.status_code,404)
+        creds=self.attention_claim(info['check_id'])
+        start=s.utcnow()
+        r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'completed','message':'已核对唯一活动及商品','new_activity_id':'unique-new','starts_at':start.isoformat()+'Z','ends_at':(start+timedelta(hours=72)).isoformat()+'Z'})
+        self.assertEqual(r.status_code,200,r.text)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixItem,item).status,'succeeded')
+            self.assertEqual(db.get(MatrixFlashRenewal,rid).new_activity_id,'unique-new')
+
+    def test_attention_safe_resume_only_after_checked_or_manual_choice(self):
+        item,records=self.attention_setup(stage='prepared')
+        rid=records[0]['id']
+        info=self.attention_start(item,rid)
+        creds=self.attention_claim(info['check_id'])
+        self.assertEqual(self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'not-executed','message':'原活动未终止'}).status_code,200)
+        info=self.request('GET',f'/hub-v5/run-items/{item}/attention',params={'renewal_id':rid}).json()
+        self.assertIn('continue',[a['action'] for a in info['actions']])
+        r=self.attention_decide(item,info,'continue',rid)
+        self.assertEqual(r.status_code,200,r.text)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'queued')
+
+    def test_attention_stop_invalidates_check_report(self):
+        item,records=self.attention_setup()
+        info=self.attention_start(item,records[0]['id'])
+        creds=self.attention_claim(info['check_id'])
+        with self.sessions() as db:
+            db.get(MatrixRun,db.get(MatrixItem,item).run_id).stop_requested=True
+            db.commit()
+        r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'unknown'})
+        self.assertEqual(r.status_code,409)
+
+    def attention_collection_setup(self, listing=False):
+        run,_ = self.make_run(self.plan(listing=listing))
+        item, creds = self.claim(run)
+        self.bind(item,creds)
+        self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed'})
+        with self.sessions() as db:
+            device=db.get(MatrixDevice,1)
+            device.capabilities={**device.capabilities,'attention.check':['MY']}
+            db.commit()
+        return item,creds
+
+    def test_attention_collection_check_does_not_queue_execution(self):
+        item,_=self.attention_collection_setup()
+        info=self.attention_start(item)
+        creds=self.attention_claim(info['check_id'])
+        report=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'not-executed','local_collection':True,'message':'原设备有采集包'})
+        self.assertEqual(report.status_code,200,report.text)
+        with self.sessions() as db:self.assertNotEqual(db.get(MatrixItem,item).status,'queued')
+        info=self.request('GET',f'/hub-v5/run-items/{item}/attention').json()
+        self.assertEqual(self.attention_decide(item,info,'continue').status_code,200)
+        with self.sessions() as db:self.assertTrue(db.get(MatrixItem,item).result['retransmit_only'])
+
+    def test_attention_ordinary_unknown_cannot_claim_completed_without_receipt(self):
+        item,_=self.attention_collection_setup()
+        with self.sessions() as db:
+            db.get(MatrixItem,item).submission='unknown'
+            db.commit()
+        info=self.attention_start(item)
+        creds=self.attention_claim(info['check_id'])
+        r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'completed'})
+        self.assertEqual(r.status_code,409)
+        r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'unknown','message':'无法匹配导入记录'})
+        self.assertEqual(r.status_code,200,r.text)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'awaiting_attention')
+
+    def test_attention_old_connector_does_not_offer_continue(self):
+        item,records=self.attention_setup()
+        rid=records[0]['id']
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).capabilities={}
+            db.commit()
+        info=self.attention_start(item,rid)
+        r=self.attention_decide(item,info,'not-executed',rid)
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertNotIn('continue',[a['action'] for a in r.json()['actions']])
+        self.assertIn('更新连接器',r.json()['check_unavailable_reason'])
+
+    def test_attention_active_check_blocks_normal_device_claim(self):
+        item,records=self.attention_setup()
+        # 另一环境的任务可以先排队，但只读检查占用设备串行槽。
+        envs=self.sync(1,[{'container_code':'env-1','name':'测试环境','site':'MY'},{'container_code':'env-2','name':'另一环境','site':'MY'}],version=int(__import__('time').time())+1)
+        second=[e for e in envs if e!=self.env][0]
+        run,_=self.make_run(ids=[second])
+        info=self.attention_start(item,records[0]['id'])
+        self.attention_claim(info['check_id'])
+        r=self.ar('POST',f"/agent/items/{run['items'][0]['id']}/claim",json={})
+        self.assertEqual(r.status_code,409)
+        self.assertIn('只读检查',r.text)
+
+    def test_attention_new_heartbeat_advertises_read_only_capability(self):
+        import uuid
+        r=self.ar('POST','/agent/heartbeat',json={'install_uuid':str(uuid.UUID(int=1)),'version':'5.4.7','hub_identity':'team-1','hub_connected':True,'capabilities':{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']}})
+        self.assertEqual(r.status_code,200,r.text)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixDevice,1).capabilities['attention.check'],['MY'])
+
+    def attention_listing_setup(self):
+        from app.models import SupplyJob
+        run,_=self.make_run(self.plan(listing=True))
+        item,creds=self.claim(run)
+        self.bind(item,creds)
+        self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
+        with self.sessions() as db:
+            job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
+            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=s.utcnow()+timedelta(days=7)
+            db.get(MatrixDevice,1).capabilities={'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']}
+            db.commit()
+        self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/submission',json=creds).status_code,200)
+        self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'回执丢失'})
+        return item
+
+    def test_attention_listing_restores_only_receipt_for_original_file(self):
+        item=self.attention_listing_setup()
+        info=self.attention_start(item)
+        creds=self.attention_claim(info['check_id'])
+        body={**creds,'outcome':'unknown','listing_receipt':{'accepted':list(range(10)),'rejected':[],'receipt':'本机已持久化的导入回执'},'file_sha256':'b'*64}
+        path=f"/agent/attention-checks/{info['check_id']}/report"
+        self.assertEqual(self.ar('POST',path,json=body).status_code,409)
+        body['file_sha256']='a'*64
+        r=self.ar('POST',path,json=body)
+        self.assertEqual(r.status_code,200,r.text)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).submission,'confirmed')
+        info=self.request('GET',f'/hub-v5/run-items/{item}/attention').json()
+        self.assertIn('continue',[a['action'] for a in info['actions']])
+
+    def test_attention_partial_listing_forbids_whole_file_replay(self):
+        item=self.attention_listing_setup()
+        info=self.attention_start(item)
+        creds=self.attention_claim(info['check_id'])
+        r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'unknown','listing_receipt':{'accepted':[0],'rejected':[],'receipt':'部分回执'},'file_sha256':'a'*64})
+        self.assertEqual(r.status_code,200,r.text)
+        info=self.request('GET',f'/hub-v5/run-items/{item}/attention').json()
+        self.assertNotIn('continue',[a['action'] for a in info['actions']])
+        self.assertNotIn('not-executed',[a['action'] for a in info['manual_actions']])
+        self.assertEqual(self.attention_decide(item,info,'completed').status_code,200)
+        with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).result['attention_decisions']['item']['source'],'manual')
+
+    def test_attention_manual_flash_link_fills_only_unique_match(self):
+        from app.hub_v5 import flash_sales as flash
+        from app.hub_v5.schemas import FlashObservation
+        item,records=self.attention_setup()
+        rid=records[0]['id']
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).capabilities={}
+            row=db.get(MatrixItem,item)
+            row.result={**row.result,'flash_sale':{**row.result['flash_sale'],'preparations':{str(rid):{'promotion_name':f'活动[HT-R{rid}]'}}}}
+            db.commit()
+        info=self.attention_start(item,rid)
+        self.assertEqual(self.attention_decide(item,info,'completed',rid).status_code,200)
+        start=s.utcnow()
+        observation=FlashObservation(external_id='new-linked',name=f'活动[HT-R{rid}]',activity_type='商家秒杀活动',status='scheduled',starts_at=start.isoformat()+'Z',ends_at=(start+timedelta(hours=72)).isoformat()+'Z')
+        with self.sessions() as db:
+            flash.reconcile_manual_links(db,db.get(MatrixItem,item),[observation,observation])
+            self.assertIsNone(db.get(MatrixFlashRenewal,rid).new_activity_id)
+            flash.reconcile_manual_links(db,db.get(MatrixItem,item),[observation])
+            db.commit()
+            self.assertEqual(db.get(MatrixFlashRenewal,rid).new_activity_id,'new-linked')
+            self.assertEqual(db.get(MatrixItem,item).result['attention_decisions'][str(rid)]['source'],'manual')
+
+    def test_attention_resume_freezes_current_executor_again(self):
+        item,records=self.attention_setup(stage='prepared')
+        rid=records[0]['id']
+        info=self.attention_start(item,rid)
+        creds=self.attention_claim(info['check_id'])
+        self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'not-executed'})
+        info=self.request('GET',f'/hub-v5/run-items/{item}/attention',params={'renewal_id':rid}).json()
+        self.assertEqual(self.attention_decide(item,info,'continue',rid).status_code,200)
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).version='99.0.0'
+            db.commit()
+        r=self.ar('POST',f'/agent/items/{item}/claim',json={})
+        self.assertEqual(r.status_code,409)
+        self.assertIn('版本已变化',r.text)
+
+
+
+def load_tests(loader, tests, pattern):
+    import unittest
+    return unittest.TestSuite(AttentionChecksTests(name) for name in loader.getTestCaseNames(AttentionChecksTests)
+                              if name in AttentionChecksTests.__dict__)

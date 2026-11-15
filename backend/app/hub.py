@@ -208,6 +208,12 @@ def claim(db, agent, payload: HubTaskClaimInput):
     if db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == "running")):
         db.commit(); return {"task": None}
     from .hub_v5.models import MatrixItem
+    from .hub_v5.attention import active as active_checks
+    from .hub_v5.models import MatrixEnvironment
+    for check in active_checks(db, company_id=agent.company_id):
+        checked_item = db.get(MatrixItem, check.item_id)
+        if check.agent_id == agent.id or check.company_id == agent.company_id and db.get(MatrixEnvironment, checked_item.environment_id).container_code == code:
+            db.commit(); return {'task': None}
     if db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == "running")):
         db.commit(); return {"task": None}
     task_id = payload.task_id

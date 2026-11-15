@@ -49,6 +49,7 @@ class MatrixRuntime:
         self.root.mkdir(parents=True,exist_ok=True)
         self.install_uuid=host.config.setdefault('install_uuid',str(uuid.uuid4()));save_config(host.config)
         host.state['matrix_hub_identity']=host.config.get('matrix_hub_identity')
+        self.attention_claim=None
         self.claim=None;self.stop_requested=False;self.lost_lease=False;self.enabled=False;self.updater=None;self.plugin=None;self.next_heartbeat=0
         self.last_sync_version=int(time.time())
 
@@ -91,6 +92,7 @@ class MatrixRuntime:
             for task,sites in self.plugin.CAPABILITIES.items():
                 if task=='shop.collect':continue
                 capabilities[task]=sorted((set(capabilities.get(task,[])) | set(sites)) & {'MY'})
+        capabilities['attention.check']=['MY']
         return capabilities
 
     async def heartbeat(self, process_commands=True):
@@ -110,6 +112,8 @@ class MatrixRuntime:
         self.host.state['matrix_hub_identity']=identity
         self.enabled=bool(result['enabled'] and identity)
         self.host.state['matrix_status']='在线；任务权限由 ERP 后台控制' if self.enabled else '请在 ERP 设备管理中配置 Hub 团队身份' if not identity else '公司矩阵尚未启用'
+        if self.attention_claim:
+            await self.renew_attention()
         if self.claim:
             result=await self.client.post(self.path('renew'),json=self.credentials())
             self.stop_requested=result['stop_requested'];self.next_heartbeat=time.monotonic()
@@ -120,6 +124,18 @@ class MatrixRuntime:
             return
         for command in await self.client.request('GET','/hub-v5/agent/commands'):
             if command['kind']=='refresh':await self.host.sync()
+            elif command['kind']=='open_platform':
+                payload=command['payload']
+                allowed={flash_sales.URL, 'https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MY'}
+                if payload.get('hub_identity')==self.host.config.get('matrix_hub_identity') and payload.get('url') in allowed:
+                    hub=HubstudioClient(self.host.config.get('hubstudio_url','http://127.0.0.1:6873'))
+                    if sum(e['container_code']==payload['container_code'] for e in await hub.environments())==1:
+                        port=await hub.start(payload['container_code'])
+                        async with async_playwright() as playwright:
+                            browser=await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
+                            page=await browser.contexts[0].new_page()
+                            await page.goto(payload['url'],wait_until='domcontentloaded',timeout=60000)
+                            # 此页供用户处理业务，保留在原环境；只断开 CDP，不关闭浏览器。
             elif command['kind']=='retry_update':
                 if not self.updater:self.updater=UpdateManager(self.root,self.client)
                 self.updater.retry_failed_update(command.get('payload',{}).get('expected_sha256'))
@@ -170,6 +186,7 @@ class MatrixRuntime:
 
     async def run_next(self):
         if not self.enabled or self.host.state.get('matrix_paused'):return False
+        if await self.run_attention():return True
         result=await self.client.request('GET','/hub-v5/agent/queue')
         fresh=self.host.synced_monotonic is not None and time.monotonic()-self.host.synced_monotonic<300
         items=[i for i in result['items'] if fresh or i['result'].get('retransmit_only')]
@@ -220,7 +237,7 @@ class MatrixRuntime:
                     target=await self.client.post(self.path('environment-target'),json=self.credentials())
                     identity=target['identity']
                     await self.progress('environment_ready',f"目标环境已就绪：{claim['environment']['name']}，按环境归档执行结果")
-                    if 'listing.catalog' in tasks:
+                    if 'listing.catalog' in tasks and item['submission'] != 'confirmed':
                         await self.progress('waiting_supply','正在准备本次上品货盘文件')
                         preparation_status=None
                         while True:
@@ -266,6 +283,7 @@ class MatrixRuntime:
                             and result.get('imported_count') == file['expected_count']
                             and not result.get('accepted') and not result.get('rejected'))
                         if not result or not count_receipt and set(result.get('accepted',[]))|set(result.get('rejected',[]))!=set(range(file['expected_count'])):raise RuntimeError('平台回执无法核对全部商品，提交结果未知')
+                        atomic(journal_path,{**journal,'listing_receipt':result,'file_sha256':file['sha256']})
                         response=await self.client.post(self.path('listing-result'),json={**self.credentials(),**result})
                         listing_confirmed=response['status']=='confirmed'
                         if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')
@@ -276,10 +294,18 @@ class MatrixRuntime:
                             await self.check_stop()
                             return await self.client.post(self.path('flash-sales/'+suffix),json={**self.credentials(),**body})
                         execute_flash=renewal_adapter.renew_flash_sales if flash_task=='promotion.flash_sale.renew' else renewal_adapter.collect_flash_sales
+                        # 即使签名插件尚未实现新界面协议，宿主也在恢复前只读检查所有未完成活动。
+                        for record in claim.get('attention_renewals', []):
+                            if record['stage'] in flash_sales.TERMINAL:continue
+                            checked = await flash_sales.inspect_renewal(flash_sales.ReadOnlyFlashPage(page, self.check_stop, self.progress), record)
+                            if checked['outcome'] not in {'not-executed', 'terminated'}:
+                                raise RuntimeError('恢复前检查发现结果已变化，请重新处理问题：'+checked['message'])
+                            if checked['outcome'] == 'terminated' and not record.get('terminated'):
+                                raise RuntimeError('旧活动状态已变化，请重新检查后继续剩余步骤')
                         result=await execute_flash(page,site,claim.get('config',{}),flash_rpc,self.check_stop,self.progress)
                         if not result or not result.get('complete'):
                             raise RuntimeError('秒杀续期存在待核对活动，请查看活动明细')
-                    if 'shop.collect' in tasks:
+                    if 'shop.collect' in tasks and item.get('collection_status') != 'committed':
                         if set(tasks)&{'listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect'}:
                             await tiktok.open_environment(page,site,self.check_stop,self.progress)
                         package=await collector.collect(page,site,identity,self.check_stop,self.progress)
@@ -301,7 +327,71 @@ class MatrixRuntime:
             logger.warning('矩阵环境项结束 item=%s detail=%s',item['id'],execution_error(exc,1500))
 
     async def check_updates(self):
-        if self.claim or self.host.current_claim:return False
+        if self.claim or self.attention_claim or self.host.current_claim:return False
         if not self.updater:self.updater=UpdateManager(self.root,self.client)
         self.updater.client=self.client
         return await self.updater.check()
+
+    async def renew_attention(self):
+        check = self.attention_claim
+        if check:
+            await self.client.post(f"/hub-v5/agent/attention-checks/{check['id']}/renew",
+                                   json={'claim_token': check['claim_token'], 'fencing': check['fencing']})
+
+    async def run_attention(self):
+        queue = await self.client.request('GET', '/hub-v5/agent/attention-checks')
+        if not queue['items']:return False
+        claim = await self.client.post(f"/hub-v5/agent/attention-checks/{queue['items'][0]['id']}/claim", json={})
+        self.attention_claim = claim
+        self.host.state['matrix_active_item'] = claim['item']['id']
+        report = {'outcome': 'unknown', 'message': '尚未确认平台结果'}
+        last_renew = time.monotonic()
+        async def check_stop():
+            nonlocal last_renew
+            if self.host.state.get('stop'):raise asyncio.CancelledError()
+            if time.monotonic()-last_renew >= 15:
+                await self.renew_attention()
+                last_renew = time.monotonic()
+        try:
+            async with asyncio.timeout(240):
+                item = claim['item']
+                journal_path = self.root/'journal'/f"{item['id']}.json"
+                journal = json.loads(journal_path.read_text(encoding='utf-8')) if journal_path.exists() else {}
+                if claim['renewal']:
+                    hub = HubstudioClient(self.host.config.get('hubstudio_url', 'http://127.0.0.1:6873'))
+                    environments = await hub.environments()
+                    if sum(e['container_code'] == claim['environment']['container_code'] for e in environments) != 1:
+                        raise RuntimeError('原环境不再可访问，请同步目录后重试')
+                    port = await hub.start(claim['environment']['container_code'])
+                    async with async_playwright() as playwright:
+                        browser = await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
+                        page = await browser.contexts[0].new_page()
+                        try:
+                            ui = flash_sales.ReadOnlyFlashPage(page, check_stop)
+                            report = await flash_sales.inspect_renewal(ui, claim['renewal'])
+                        finally:
+                            await page.close()
+                else:
+                    if item['submission'] == 'confirmed':
+                        report = {'outcome': 'checked', 'message': '已保存原上品回执，继续执行将跳过上品'}
+                    elif item['submission'] in {'request_sent', 'unknown'}:
+                        report = {'outcome': 'unknown', 'message': '缺少能确认本次导入的完整回执，请查看原环境平台结果后人工确认'}
+                    else:
+                        report = {'outcome': 'not-executed', 'message': '未记录未知提交，可继续执行尚未完成的步骤'}
+                    if journal.get('listing_receipt') and item['submission'] in {'request_sent','unknown'}:
+                        report['listing_receipt'] = journal['listing_receipt']
+                        report['file_sha256'] = journal.get('file_sha256')
+                    report['local_collection'] = bool(journal.get('collection'))
+                    if report['local_collection']:
+                        report['message'] += '；原设备已有固定采集包'
+        except Exception as exc:
+            message = execution_error(exc)
+            report = {'outcome': 'waiting_login' if any(word in message for word in ('登录', '安全验证', 'login')) else 'unknown', 'message': message}
+        finally:
+            try:
+                await self.client.post(f"/hub-v5/agent/attention-checks/{claim['id']}/report", json={
+                    'claim_token': claim['claim_token'], 'fencing': claim['fencing'], **report})
+            finally:
+                self.attention_claim = None
+                self.host.state['matrix_active_item'] = None
+        return True

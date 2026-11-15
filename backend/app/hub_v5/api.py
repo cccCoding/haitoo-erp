@@ -363,14 +363,10 @@ def plans(actor=Depends(matrix_user), db=Depends(get_db)):
         fire=db.scalar(select(MatrixFire).where(MatrixFire.plan_id==plan.id).order_by(MatrixFire.fire_at.desc()).limit(1))
         operation = s.get_operation(db, actor, plan.config["operation_id"])
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
-        if plan.config.get("schedule_mode")=="interval":
-            interval=plan.config.get("interval_hours",2)
-            next_fire=now.replace(hour=(now.hour//interval)*interval,minute=0,second=0,microsecond=0)+timedelta(hours=interval)
-        else:
-            hour, minute = map(int, plan.config["time"].split(":"))
-            next_fire = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if next_fire <= now: next_fire += timedelta(days=1)
-        result.append({**s.plan_view(plan), "operation_name": operation.name, "tasks": operation.config["tasks"],
+        from .scheduling import daily_times, daily_slots
+        times = daily_times(plan.config, operation.config['tasks'])
+        next_fire = next(slot for slot in daily_slots(now, times) if slot > now)
+        result.append({**s.plan_view(plan), "times": times, "operation_name": operation.name, "tasks": operation.config["tasks"],
             "next_fire_at": next_fire if plan.config["scheduled"] else None,
             "last_fire":{"status":fire.status,"fire_at":s.instant(fire.fire_at),"run_id":fire.run_id} if fire else None})
     return result
@@ -773,3 +769,78 @@ def environment_flash_sales(identity:int,status:Literal["","ongoing","scheduled"
 def sync_flash_sales(identity:int,request:Request,payload:Input,actor=Depends(matrix_user),db=Depends(get_db)):
     from . import flash_sales
     return flash_sales.sync_environment(db,actor,identity,request.headers.get("Idempotency-Key"))
+
+
+@router.get('/run-items/{identity}/attention')
+def attention_state(identity: int, renewal_id: int | None = Query(default=None, gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import attention
+    item, run, row = attention.target(db, actor, identity, renewal_id)
+    return attention.context(db, actor, item, run, row)
+
+
+@router.post('/run-items/{identity}/attention/checks')
+def attention_start(identity: int, payload: AttentionTarget, actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import attention
+    return attention.start(db, actor, identity, payload.renewal_id)
+
+
+@router.post('/run-items/{identity}/attention/resolve')
+def attention_resolve(identity: int, payload: AttentionDecision, actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import attention
+    return attention.decide(db, actor, identity, payload)
+
+
+@router.get('/agent/attention-checks')
+def attention_queue(agent=Depends(agent_auth), db=Depends(get_db)):
+    from . import attention
+    rows = db.scalars(select(MatrixAttentionCheck).where(
+        MatrixAttentionCheck.company_id == agent.company_id, MatrixAttentionCheck.agent_id == agent.id,
+        MatrixAttentionCheck.status == 'queued', MatrixAttentionCheck.expires_at > s.utcnow()).order_by(MatrixAttentionCheck.id)).all()
+    # 状态已变的检查不阻挡其他环境；真正领取时仍在公司锁内重新验证全部条件。
+    return {'items': [{'id': row.id} for row in rows if (item := db.get(MatrixItem, row.item_id))
+        and item.status not in {'queued', 'running'} and row.revision == attention.revision(db, item)][:20]}
+
+
+@router.post('/agent/attention-checks/{identity}/claim')
+def attention_claim(identity: int, agent=Depends(agent_auth), db=Depends(get_db)):
+    from . import attention
+    return attention.claim(db, agent, identity)
+
+
+@router.post('/agent/attention-checks/{identity}/renew')
+def attention_renew(identity: int, payload: AttemptInput, agent=Depends(agent_auth), db=Depends(get_db)):
+    from . import attention
+    check, item, run, row = attention.authenticated(db, agent, identity, payload)
+    check.expires_at = s.utcnow()+timedelta(seconds=90)
+    db.commit()
+    return {'lease_seconds': 90}
+
+
+@router.post('/agent/attention-checks/{identity}/report')
+def attention_report(identity: int, payload: AttentionReport, agent=Depends(agent_auth), db=Depends(get_db)):
+    from . import attention
+    return attention.report(db, agent, identity, payload)
+
+
+@router.post('/run-items/{identity}/attention/platform')
+def attention_open_platform(identity: int, payload: AttentionTarget, actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import attention
+    s.guard(db, actor.company_id)
+    item, run, row = attention.target(db, actor, identity, payload.renewal_id)
+    info = attention.context(db, actor, item, run, row)
+    if not info['check_available']: s.fail(info['check_unavailable_reason'] or '当前不可打开原环境')
+    env = db.get(MatrixEnvironment, item.environment_id)
+    device = db.get(MatrixDevice, item.agent_id)
+    if device.hub_identity != env.hub_identity: s.fail('原环境身份已变化')
+    existing = db.scalar(select(MatrixCommand.id).where(MatrixCommand.agent_id == item.agent_id,
+        MatrixCommand.kind == 'open_platform', MatrixCommand.acknowledged_at.is_(None), MatrixCommand.expires_at > s.utcnow(),
+        MatrixCommand.payload['container_code'].as_string() == env.container_code,
+        MatrixCommand.payload['hub_identity'].as_string() == env.hub_identity,
+        MatrixCommand.payload['url'].as_string() == info['platform_url']))
+    if not existing:
+        db.add(MatrixCommand(company_id=actor.company_id, agent_id=item.agent_id, kind='open_platform',
+            payload={'container_code': env.container_code, 'hub_identity': env.hub_identity, 'url': info['platform_url']},
+            expires_at=s.utcnow()+timedelta(minutes=2)))
+    s.audit(db, actor, 'attention.open_platform', item.id, {'renewal_id': payload.renewal_id})
+    db.commit()
+    return {'message': '已通知原设备打开平台，请切换到对应的 HubStudio 环境查看'}

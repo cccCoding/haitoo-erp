@@ -328,3 +328,20 @@ class MatrixFlashSnapshot(TenantRow, Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime)
     source_item_id: Mapped[int] = mapped_column(Integer)
     activity_count: Mapped[int] = mapped_column(Integer)
+
+
+class MatrixAttentionCheck(TenantRow, Base):
+    """独立只读检查；不借用原执行租约，也不重新排队原任务。"""
+    __tablename__ = "matrix_attention_checks"
+    __table_args__ = (Index("ix_matrix_attention_active", "company_id", "status", "expires_at"),)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    renewal_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    agent_id: Mapped[int] = mapped_column(Integer, index=True)
+    actor_id: Mapped[int] = mapped_column(Integer)
+    revision: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), default="queued")
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fencing: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

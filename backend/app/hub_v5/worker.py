@@ -1,4 +1,4 @@
-"""矩阵云调度：唯一触发、离线错过和货盘FIFO衔接。"""
+"""矩阵云调度：每日定时、离线合并补查和货盘FIFO衔接。"""
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -33,15 +33,10 @@ def schedule_plan(db, identity, now=None):
     if not permissions.tasks_allowed(db,owner,operation.config["tasks"]):return
     tz=ZoneInfo("Asia/Shanghai")
     local=now.astimezone(tz)
-    interval=plan.config.get("schedule_mode")=="interval"
-    if interval:
-        if operation.config["tasks"] != ["promotion.flash_sale.renew"]:return
-        hours=plan.config.get("interval_hours",2)
-        if hours not in (2,4,6):return
-        fires=[local.replace(hour=(local.hour//hours)*hours,minute=0,second=0,microsecond=0)]
-    else:
-        hour,minute=map(int,plan.config["time"].split(":"))
-        fires=[(local+timedelta(days=offset)).replace(hour=hour,minute=minute,second=0,microsecond=0) for offset in (-1,0)]
+    from .scheduling import daily_times, daily_slots, RENEW_TASK
+    catch_up = RENEW_TASK in operation.config['tasks']
+    fires = [slot for slot in daily_slots(local, daily_times(plan.config, operation.config['tasks']), days=(-1, 0)) if slot <= local]
+    latest = fires[-1]
     for fire_local in fires:
         fire=fire_local.astimezone(timezone.utc).replace(tzinfo=None)
         if fire < plan.updated_at:continue
@@ -53,13 +48,26 @@ def schedule_plan(db, identity, now=None):
                 existing.status="created" if created else "missed"
                 existing.run_id=created.id if created else None
                 db.commit()
-            continue
+            if not (catch_up and existing.status=='waiting_device'):
+                continue
         age=now.replace(tzinfo=None)-fire
         busy=db.scalar(select(MatrixRun.id).where(MatrixRun.plan_id==plan.id,MatrixRun.status.in_(s.ACTIVE)))
-        online=agent.last_seen_at and agent.last_seen_at>s.utcnow()-timedelta(seconds=45)
+        online=agent.last_seen_at and agent.last_seen_at>now.replace(tzinfo=None)-timedelta(seconds=45)
         device=db.get(MatrixDevice,agent.id)
-        state="skipped_busy" if busy else "missed" if age>timedelta(seconds=60) or not online or not device or device.paused or device.local_paused else "preparing"
-        row=MatrixFire(plan_id=plan.id,revision=plan.revision,fire_at=fire,status=state)
+        if catch_up and fire_local != latest:
+            state='missed'
+        elif busy:
+            state='skipped_busy'
+        elif not device or device.paused or device.local_paused:
+            state='missed'
+        elif not online:
+            state='waiting_device' if catch_up else 'missed'
+        elif not catch_up and age>timedelta(seconds=60):
+            state='missed'
+        else:
+            state='preparing'
+        row=existing or MatrixFire(plan_id=plan.id,revision=plan.revision,fire_at=fire,status=state)
+        row.status=state
         db.add(row);db.commit()
         if state!="preparing":continue
         # create_run 内再次校验方案、访问关系和参数，触发记录不等于执行授权。

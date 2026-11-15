@@ -757,9 +757,16 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         denied=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'})
         self.assertEqual(denied.status_code,409)
         _,result=self.upload(item,creds,self.package());self.assertEqual(result.status_code,200,result.text)
-        result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'})
+        message='全部必需步骤及数据确认完成'
+        with self.sessions() as db:
+            db.get(MatrixItem,item).error='上次执行中断';db.commit()
+        result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded','message':message})
         self.assertEqual(result.status_code,200,result.text)
         view=self.request('GET',f"/hub-v5/runs/{run['id']}").json();self.assertEqual(view['status'],'succeeded')
+        self.assertIsNone(result.json()['error'])
+        self.assertIsNone(view['items'][0]['error'])
+        events=self.request('GET',f"/hub-v5/runs/{run['id']}/events?item_id={item}").json()
+        self.assertEqual([e['payload']['message'] for e in events if e['kind']=='item.result'],[message])
         self.assertEqual(self.request('GET','/hub-v5/shops/metrics').json()['windows'][0]['ctr'],.1)
         with self.sessions() as db:self.assertIsNone(db.scalar(select(HubRuntimeLock)).matrix_item_id)
 
@@ -953,6 +960,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/submission',json=creds).status_code,409)
         result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'回执丢失'})
         self.assertEqual(result.json()['status'],'awaiting_attention')
+        self.assertEqual(result.json()['error'],'回执丢失')
         with self.sessions() as db:
             self.assertEqual(db.scalar(select(HubRuntimeLock)).matrix_item_id,item)
             self.assertFalse(any(a.state=='released' for a in db.scalars(select(MatrixAllocation))))
@@ -999,7 +1007,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry','evidence':'尝试重试含已确认商品的文件'})
         self.assertEqual(response.status_code,409,response.text)
 
-    def test_count_only_partial_import_is_success_and_cannot_replay(self):
+    def test_count_only_partial_import_is_partial_success_and_cannot_replay(self):
         run,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']));item,creds=self.claim(run);self.bind(item,creds)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
@@ -1016,11 +1024,12 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             response=self.ar('POST',path,json=payload)
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['status'],'confirmed')
+            self.assertTrue(response.json()['partial'])
         result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'})
         self.assertEqual(result.status_code,200,result.text)
         with self.sessions() as db:
             row=db.get(MatrixItem,item)
-            self.assertEqual(row.status,'succeeded')
+            self.assertEqual(row.status,'partial_success')
             self.assertEqual(row.result['listing']['accepted_count'],6)
             self.assertEqual(row.result['listing']['imported_count'],10)
             self.assertTrue(all(a.state=='unknown' for a in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item))))
@@ -1709,7 +1718,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
         try:
             with engine.begin() as connection:
                 config = alembic_config(connection)
-                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261113_79'])
+                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261115_81'])
                 command.upgrade(config, '20261105_69')
                 connection.execute(text("INSERT INTO hub_runtime_locks "
                     "(id, company_id, container_code, task_id) VALUES (1, 1, 'legacy-env', 42)"))
@@ -1724,6 +1733,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
                 self.assertIn('matrix_flash_activities', tables)
                 self.assertIn('matrix_flash_renewals', tables)
                 self.assertIn('matrix_flash_snapshots', tables)
+                self.assertIn('matrix_attention_checks', tables)
                 command.downgrade(config, '20261105_69')
                 self.assertNotIn('matrix_allocations', inspect(connection).get_table_names())
                 self.assertEqual(tuple(connection.execute(text("SELECT container_code, task_id "

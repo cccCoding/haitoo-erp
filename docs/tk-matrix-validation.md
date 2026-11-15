@@ -19,7 +19,7 @@
 | 选择冻结、批量人工站点覆盖 | hub_v5/service、api | 预览固定目标清单，CAS冲突整批回滚；Tab切换保留选择，应用新筛选清空选择 |
 | 设备、目录完整同步、访问关系 | hub_v5/models、api；matrix_runtime | 分片及完整目录提交；失败保留旧目录；Hub团队身份当前由本机声明，尚无平台已验收身份接口 |
 | 方案、策略版本、预览、运行、日志、停止 | hub_v5/service、api | 方案与设备/货盘策略归属校验；幂等、fencing、停止请求和Agent回执 |
-| 定时、错过不补跑、忙碌跳过 | hub_v5/worker | 单次触发及离线错过测试通过；运行脱离网页生命周期 |
+| 每日定时、离线合并补查、忙碌跳过 | hub_v5/worker | 秒杀每日两次、离线只补最近一轮；其他任务错过不补跑，运行脱离网页生命周期 |
 | 新旧任务共享设备与环境协调 | hub.py、hub_v5/service | 真实MySQL并发测试通过；协议4不能领取或报告矩阵任务 |
 | 公开货盘固定生成、同店组合去重 | hub_v5/listing；现有supply-worker | 真实XLSX生成夹具通过；组合唯一约束、固定文件摘要/有效期、未知提交保留占用；重试必须重新占用原组合，部分已接受禁止整文件重放；未执行平台提交 |
 | 采集、质量门、原子快照、重传 | hub_v5/collections；matrix_runtime | 1038→异常0拒绝覆盖、可信空店、分片摘要、重传不启动浏览器通过 |
@@ -160,7 +160,7 @@
 ## 2026-11-13：商家秒杀续期开发验证
 
 - 新增能力 `promotion.flash_sale.renew`，默认临期阈值12小时，可调6～36小时，新活动72小时。仅识别“未开始、进行中、已结束、已终止”四种平台状态；“已结束”只生成自然到期候选，“已终止”不自动处理。
-- 批量执行、操作方案、2/4/6小时间隔计划、完整扫描、活动级意图、显式选择到期活动、忽略提醒、人工核对与恢复均已接入。跨设备同一批次的活动提醒等待批次内环境的临期阶段结束。
+- 批量执行、操作方案、每日两次固定时间检查计划、完整扫描、活动级意图、显式选择到期活动、忽略提醒、人工核对与恢复均已接入。跨设备同一批次的活动提醒等待批次内环境的临期阶段结束。
 - 秒杀专项HTTP与数据库测试12项通过；连接器专项7项通过。连接器完整回归148项通过，其中25项按原测试条件跳过。前端109项通过，运营端与管理端构建通过。
 - 矩阵与秒杀后端合计109项，107项通过；两项原有货盘测试 `test_listing_rejects_insufficient_quota_without_reserving_combinations`、`test_real_supply_workbook_uses_reserved_groups` 失败。已从原始HEAD导出隔离副本复现相同失败，本次未改动配额及货盘实现。[后端回归](../output/tk-matrix-validation/flash-sale-backend.log)、[秒杀专项](../output/tk-matrix-validation/flash-sale-specialized.log)、[连接器](../output/tk-matrix-validation/flash-sale-agent.log)、[前端](../output/tk-matrix-validation/flash-sale-frontend.log)、[原始HEAD失败复现](../output/tk-matrix-validation/flash-sale-existing-quota-failures.log)。
 - 使用独立临时Chrome和合成接口验证运营端与管理端1440/960/390宽度、到期活动默认不勾选、用户确认前不创建运行、阈值范围及秒杀任务筛选参数；未发现浏览器页面错误。截图：[运营配置桌面](../output/playwright/flash-operation-desktop.png)、[运营配置窄屏](../output/playwright/flash-operation-390.png)、[到期确认](../output/playwright/flash-expired-preview.png)、[管理端](../output/playwright/flash-admin-1440.png)。

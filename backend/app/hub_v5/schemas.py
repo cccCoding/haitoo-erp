@@ -4,7 +4,7 @@ import json
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, field_validator, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, field_validator, field_serializer, model_validator
 
 
 class Input(BaseModel):
@@ -32,7 +32,7 @@ class Heartbeat(Input):
     hub_identity: str | None = Field(default=None, min_length=1, max_length=120)
     hub_connected: bool
     local_paused: bool = False
-    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"], list[Literal["MY", "ID"]]] = Field(default_factory=dict)
+    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect", "attention.check"], list[Literal["MY", "ID"]]] = Field(default_factory=dict)
     update_state: dict = Field(default_factory=dict)
 
 
@@ -87,7 +87,7 @@ class BatchOverride(Input):
 
 
 class FlashRenewalConfig(Input):
-    threshold_hours: int = Field(default=12, ge=6, le=36)
+    threshold_hours: int = Field(default=24, ge=6, le=36)
 
 
 class OperationInput(Input):
@@ -111,11 +111,33 @@ class PlanInput(Input):
     operation_id: int = Field(gt=0)
     environment_ids: list[int] = Field(min_length=1, max_length=1000)
     scheduled: bool = False
-    schedule_mode: Literal["daily", "interval"] = "daily"
-    interval_hours: Literal[2, 4, 6] = 2
+    times: list[str] | None = Field(default=None, min_length=1, max_length=2)
     time: str = Field(default="09:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     timezone: str = "Asia/Shanghai"
     expected_revision: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_schedule(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            mode = value.pop('schedule_mode', None)
+            hours = value.pop('interval_hours', None)
+            if mode not in (None, 'daily', 'interval') or hours is not None and hours not in (2, 4, 6):
+                raise ValueError('旧调度参数无效，请使用每日固定检查时间')
+            if mode == 'interval' and not value.get('times'):
+                value['times'] = ['09:00', '21:00']
+        return value
+
+    @field_validator('times')
+    @classmethod
+    def valid_times(cls, value):
+        import re
+        if value is not None:
+            if len(set(value)) != len(value) or any(not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', t) for t in value):
+                raise ValueError('每日执行时间须为不重复的 HH:MM')
+            return sorted(value)
+        return value
 
     @field_validator("timezone")
     @classmethod
@@ -219,12 +241,16 @@ class EnvironmentIdentity(Input):
     name: str = Field(min_length=1, max_length=255)
 
 
-class ListingResult(AttemptInput):
+class ListingReceipt(Input):
     accepted_count: int | None = Field(default=None, strict=True, gt=0, le=50)
     imported_count: int | None = Field(default=None, strict=True, gt=0, le=50)
     accepted: list[int] = Field(default_factory=list, max_length=50)
     rejected: list[int] = Field(default_factory=list, max_length=50)
     receipt: str = Field(min_length=1, max_length=500)
+
+
+class ListingResult(AttemptInput, ListingReceipt):
+    pass
 
 
 class Report(AttemptInput):
@@ -386,7 +412,7 @@ class FlashSelection(Input):
 class FlashResolve(Input):
     action: Literal["confirm-published", "resume", "cancel"]
     new_activity_id: str | None = Field(default=None, min_length=1, max_length=120)
-    evidence: str = Field(min_length=1, max_length=1000)
+    evidence: str = Field(default="", max_length=1000)
     # 人工明确核对的平台状态，不能仅点击重试覆盖未知副作用。
     verified_stage: Literal["pending", "terminated", "draft_confirmed"] | None = None
     starts_at: AwareDatetime | None = None
@@ -395,3 +421,23 @@ class FlashResolve(Input):
 
 class FlashRecheck(AttemptInput):
     activity: FlashObservation
+
+
+class AttentionTarget(Input):
+    renewal_id: int | None = Field(default=None, gt=0)
+
+
+class AttentionDecision(AttentionTarget):
+    revision: str = Field(min_length=64, max_length=64)
+    action: Literal['continue', 'end', 'completed', 'not-executed', 'terminated']
+
+
+class AttentionReport(AttemptInput):
+    outcome: Literal['completed', 'not-executed', 'terminated', 'unknown', 'waiting_login', 'checked']
+    message: str = Field(default='', max_length=500)
+    new_activity_id: str | None = Field(default=None, min_length=1, max_length=120)
+    starts_at: AwareDatetime | None = None
+    ends_at: AwareDatetime | None = None
+    local_collection: bool = False
+    listing_receipt: ListingReceipt | None = None
+    file_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")

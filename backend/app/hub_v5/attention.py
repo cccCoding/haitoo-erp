@@ -1,0 +1,336 @@
+"""待处理能力、只读检查和结构化人工确认；写事务使用公司协调锁。"""
+import hmac
+import secrets
+from datetime import timedelta
+from sqlalchemy import select
+from fastapi.encoders import jsonable_encoder
+from .. import hub
+from ..models import HubAgent, HubUploadTask, User, SupplyJob
+from ..supply_common import digest
+from . import service as s, permissions, flash_sales as flash, listing
+from .models import (MatrixAttentionCheck as Check, MatrixItem, MatrixRun, MatrixEnvironment,
+                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixAllocation, MatrixCollection)
+
+CAPABILITY = 'attention.check'
+EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
+
+
+def revision(db, item):
+    run = db.get(MatrixRun, item.run_id)
+    return digest(jsonable_encoder({'item': s.item_view(item), 'attempt': item.attempt_id, 'stop': run.stop_requested,
+                   'renewals': [flash.view(db, r) for r in flash.rows(db, item.id)]}))
+
+
+def target(db, actor, item_id, renewal_id=None):
+    item = s.owned(db, MatrixItem, item_id, actor)
+    run = s.run_access(db, actor, item.run_id, manage=True)
+    if not db.scalar(select(MatrixAccess.id).where(MatrixAccess.environment_id == item.environment_id, MatrixAccess.environment_id.in_(s.accessible_ids(db, actor)))): s.fail('环境已不可访问', 403)
+    row = None
+    if renewal_id is not None:
+        row = s.owned(db, flash.Renewal, renewal_id, actor)
+        if row.item_id != item.id: s.fail('活动不属于此执行项', 404)
+    return item, run, row
+
+
+def active(db, agent_id=None, company_id=None):
+    query = select(Check).where(Check.status == 'running', Check.expires_at > s.utcnow())
+    if agent_id is not None: query = query.where(Check.agent_id == agent_id)
+    if company_id is not None: query = query.where(Check.company_id == company_id)
+    return list(db.scalars(query))
+
+
+def expire(db, item):
+    for check in db.scalars(select(Check).where(Check.item_id == item.id, Check.status.in_(['queued', 'running']))):
+        if check.expires_at <= s.utcnow() or check.revision != revision(db, item):
+            check.status = 'expired'
+
+
+def require_idle(db, item):
+    if item.status in {'queued', 'running'}: s.fail('任务正在执行，不能处理')
+    if db.scalar(select(MatrixAttempt.id).where(MatrixAttempt.item_id == item.id,
+            MatrixAttempt.status == 'running', MatrixAttempt.lease_until > s.utcnow())):
+        s.fail('原执行租约尚未结束，请稍后检查')
+
+
+def invalidate(db, item):
+    for check in db.scalars(select(Check).where(Check.item_id == item.id, Check.status.in_(['queued', 'running', 'completed']))):
+        check.status = 'expired'
+
+
+def context(db, actor, item, run, row):
+    version = revision(db, item)
+    check = db.scalar(select(Check).where(Check.item_id == item.id, Check.renewal_id == (row.id if row else None))
+                      .order_by(Check.id.desc()))
+    usable = check and check.revision == version and check.expires_at > s.utcnow() and check.status != 'expired'
+    result = check.result if usable else {}
+    state = check.status if usable else 'idle'
+    device, agent = db.get(MatrixDevice, item.agent_id), db.get(HubAgent, item.agent_id)
+    reason = None
+    site = next(e['site'] for e in run.frozen['environments'] if e['id'] == item.environment_id)
+    if site != 'MY':
+        reason = '当前仅支持马来西亚（MY）跨境店的处理检查'
+    elif not agent or not agent.is_active or not agent.last_seen_at or agent.last_seen_at < s.utcnow()-timedelta(seconds=45):
+        reason = '设备离线，请连接原设备后重新检查'
+    elif not device or 'MY' not in device.capabilities.get(CAPABILITY, []):
+        reason = '原连接器不支持处理检查，请更新连接器；仍可人工确认'
+    elif device.hub_identity != db.get(MatrixEnvironment, item.environment_id).hub_identity:
+        reason = '原设备的 Hub 团队身份已变化，请检查设备配置'
+    elif device.paused or device.local_paused or not device.hub_connected:
+        reason = '请恢复原设备连接并解除暂停后重新检查'
+    pending = state in {'queued', 'running'}
+    decisions = item.result.get('attention_decisions', {})
+    decision = decisions.get(str(row.id) if row else 'item', {})
+    actions = []
+    editable = item.status in EDITABLE and (not row or row.stage != 'published')
+    if editable and not pending:
+        if row:
+            safe = row.stage in {'pending', 'prepared', 'terminated', 'failed'} and not row.new_activity_id
+            safe = safe and (not decision or decision.get('action') != 'completed')
+        else:
+            safe = item.submission not in {'request_sent', 'unknown'} and not flash.has_unresolved(db, item.id)
+        can_continue = not reason and safe and actor.id == run.owner_id and not run.stop_requested and permissions.tasks_allowed(db, actor, run.frozen['config']['tasks'])
+        # 恢复前必须有本次状态的检查或人工选择。结束已知无副作用项不需要设备在线。
+        checked = usable and state == 'completed' and result.get('outcome') not in {'unknown', 'waiting_login'}
+        manually_checked = decision.get('action') in {'not-executed', 'terminated'} and not (usable and state == 'completed' and result.get('outcome') in {'unknown', 'waiting_login'})
+        if row and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): can_continue = False
+        if can_continue and (checked or manually_checked) and not (item.result.get('listing', {}).get('accepted') and item.submission != 'confirmed'): actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
+        if safe: actions.append({'action': 'end', 'label': '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
+    manual = []
+    if editable and not pending:
+        if row:
+            manual = [{'action': 'completed', 'label': '已完成续期'}]
+            if not row.new_activity_id:
+                if not row.terminated: manual.append({'action': 'not-executed', 'label': '尚未执行'})
+                manual.append({'action': 'terminated', 'label': '旧活动已结束，尚未创建新活动'})
+        elif item.upload_task_id and item.submission in {'request_sent', 'unknown'}:
+            manual = [{'action': 'completed', 'label': '已提交'}]
+            if not item.result.get('listing', {}).get('accepted') and not db.scalar(select(MatrixAllocation.id).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state == 'confirmed')):
+                manual.append({'action': 'not-executed', 'label': '确认未提交'})
+    return {'revision': version, 'state': state, 'check_id': check.id if usable else None,
+            'problem': ('本项已完成' if row and row.stage == 'published' or not row and item.status == 'succeeded' else row.error if row and row.error else item.error or '执行中断，需要检查当前结果'),
+            'message': result.get('message') or reason or ('正在读取原环境结果…' if pending else '尚未检查当前结果'),
+            'outcome': result.get('outcome'), 'source': decision.get('source') or result.get('source'), 'actions': actions, 'completed': bool(row and row.stage == 'published' or not row and item.status == 'succeeded'),
+            'manual_actions': manual, 'check_available': not reason and item.status not in {'queued', 'running'},
+            'check_unavailable_reason': reason, 'platform_url': flash_url() if row else 'https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MY'}
+
+
+def flash_url():
+    return 'https://seller.tiktokshopglobalselling.com/promotion/marketing-tools/management?tab=1&shop_region=MY'
+
+
+def start(db, actor, item_id, renewal_id=None):
+    s.guard(db, actor.company_id)
+    item, run, row = target(db, actor, item_id, renewal_id)
+    require_idle(db, item)
+    expire(db, item)
+    version = revision(db, item)
+    existing = db.scalar(select(Check).where(Check.item_id == item.id, Check.renewal_id == renewal_id,
+        Check.revision == version, Check.status.in_(['queued', 'running']), Check.expires_at > s.utcnow()))
+    if not existing:
+        info = context(db, actor, item, run, row)
+        if info['check_available']:
+            db.add(Check(company_id=item.company_id, item_id=item.id, renewal_id=renewal_id, agent_id=item.agent_id,
+                         actor_id=actor.id, revision=version, expires_at=s.utcnow()+timedelta(minutes=5)))
+            s.audit(db, actor, 'attention.check', item.id, {'renewal_id': renewal_id})
+    db.commit()
+    return context(db, actor, item, run, row)
+
+
+def agent_context(db, agent, check):
+    if not check or check.company_id != agent.company_id or check.agent_id != agent.id: s.fail('检查不存在', 404)
+    item, run, row = target(db, db.get(User, agent.user_id), check.item_id, check.renewal_id)
+    if run.owner_id != agent.user_id: s.fail('检查设备身份已变化', 403)
+    s.enabled(db, agent.company_id)
+    permissions.require_tasks(db, db.get(User, agent.user_id), run.frozen['config']['tasks'])
+    env, device = db.get(MatrixEnvironment, item.environment_id), db.get(MatrixDevice, agent.id)
+    access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
+    if not device or device.hub_identity != env.hub_identity or not access or access.seen_at < s.utcnow()-timedelta(minutes=5): s.fail('原环境身份或访问权限已变化')
+    require_idle(db, item)
+    if next(e['site'] for e in run.frozen['environments'] if e['id'] == item.environment_id) != 'MY': s.fail('当前仅支持马来西亚（MY）跨境店', 422)
+    if check.expires_at <= s.utcnow() or check.revision != revision(db, item): s.fail('检查已过期，请重新检查')
+    return item, run, row, env, device
+
+
+def claim(db, agent, check_id):
+    s.guard(db, agent.company_id)
+    check = db.get(Check, check_id)
+    item, run, row, env, device = agent_context(db, agent, check)
+    if check.status != 'queued' or device.paused or device.local_paused or not device.hub_connected or 'MY' not in device.capabilities.get(CAPABILITY, []): s.fail('检查当前不可领取')
+    if active(db, agent.id) or db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == 'running')) or db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == 'running')): s.fail('设备正在执行其他任务')
+    lock = hub.runtime_guard(db, agent.company_id, env.container_code, create=True)
+    if lock.matrix_item_id not in {None, item.id} or lock.task_id not in {None, item.upload_task_id}: s.fail('环境正在执行其他任务')
+    for other in active(db, company_id=agent.company_id):
+        other_item = db.get(MatrixItem, other.item_id)
+        if other.company_id == agent.company_id and db.get(MatrixEnvironment, other_item.environment_id).container_code == env.container_code: s.fail('环境正在检查')
+    raw = secrets.token_urlsafe(32)
+    lock.fencing += 1
+    check.status, check.token_hash, check.fencing = 'running', digest(raw), lock.fencing
+    check.expires_at = s.utcnow()+timedelta(seconds=90)
+    db.commit()
+    target_env = next(e for e in run.frozen['environments'] if e['id'] == env.id)
+    return {'id': check.id, 'claim_token': raw, 'fencing': check.fencing, 'environment': target_env,
+            'item': s.item_view(item), 'renewal': flash.view(db, row) if row else None,
+            'tasks': run.frozen['config']['tasks']}
+
+
+def authenticated(db, agent, identity, payload):
+    s.guard(db, agent.company_id)
+    check = db.get(Check, identity)
+    item, run, row, env, device = agent_context(db, agent, check)
+    lock = hub.runtime_guard(db, agent.company_id, env.container_code)
+    if check.status != 'running' or not check.token_hash or not hmac.compare_digest(check.token_hash, digest(payload.claim_token)) or check.fencing != payload.fencing or not lock or lock.fencing != check.fencing: s.fail('检查租约已失效')
+    return check, item, run, row
+
+
+def remember(db, item, row, action, source, actor_id):
+    key = str(row.id) if row else 'item'
+    choice = {'action': action, 'source': source, 'actor_id': actor_id, 'at': s.utcnow().isoformat()+'Z'}
+    item.result = {**item.result, 'attention_decisions': {**item.result.get('attention_decisions', {}), key: choice}}
+    s.event(db, item, 'attention.resolved', {'renewal_id': row.id if row else None, **choice})
+
+
+def settle(db, item, run):
+    tasks = run.frozen['config']['tasks']
+    rows = flash.rows(db, item.id)
+    waiting = any(r.stage not in flash.TERMINAL for r in rows)
+    if rows:
+        summary = {**item.result.get('flash_sale', {}), 'complete': not waiting,
+                   'succeeded': sum(r.stage == 'published' for r in rows), 'failed': sum(r.stage in {'failed','cancelled'} for r in rows),
+                   'awaiting_attention': sum(r.stage not in flash.TERMINAL for r in rows), 'skipped': sum(r.stage == 'skipped' for r in rows)}
+        item.result = {**item.result, 'flash_sale': summary}
+    listing_done = 'listing.catalog' not in tasks or item.submission == 'confirmed'
+    collect_done = 'shop.collect' not in tasks or item.collection_status == 'committed'
+    flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
+    rejected = bool(item.result.get('listing', {}).get('rejected'))
+    optional_errors = any(c.quality.get('optional_errors') for c in db.scalars(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.status == 'committed'))) if 'shop.collect' in tasks else False
+    completed_any = item.submission == 'confirmed' or item.collection_status == 'committed' or any(r.stage == 'published' for r in rows)
+    if waiting or item.submission in {'request_sent', 'unknown'}:
+        item.status = 'awaiting_attention'
+    elif listing_done and collect_done and flash_done:
+        failures = rejected or flash.has_failures(db, item.id) or optional_errors
+        item.status = ('partial_success' if completed_any else 'failed') if failures else 'succeeded'
+        if rows and all(r.stage in {'cancelled', 'skipped'} for r in rows) and not completed_any: item.status = 'cancelled'
+        item.error = None
+    else:
+        item.status = 'partial_success' if completed_any else 'failed'
+    item.stage = item.status
+    if not waiting and item.submission not in {'request_sent', 'unknown'}: s.release_guard(db, item)
+    s.recompute(db, run)
+
+
+def report(db, agent, identity, payload):
+    check, item, run, row = authenticated(db, agent, identity, payload)
+    outcome = payload.outcome
+    if row:
+        if outcome == 'completed':
+            if not payload.new_activity_id or payload.new_activity_id == db.get(flash.Activity, row.activity_id).external_id or not payload.starts_at or not payload.ends_at: s.fail('检查回报缺少唯一活动及时间', 422)
+            start, end = flash.utc(payload.starts_at), flash.utc(payload.ends_at)
+            if end-start != timedelta(hours=72): s.fail('检查回报的活动时长不一致', 422)
+            if row.new_activity_id and row.new_activity_id != payload.new_activity_id or row.starts_at and row.starts_at != start or row.ends_at and row.ends_at != end: s.fail('检查结果与已保存活动不一致')
+            if db.scalar(select(flash.Renewal.id).where(flash.Renewal.id != row.id, flash.Renewal.new_activity_id == payload.new_activity_id, flash.Renewal.activity_id.in_(select(flash.Activity.id).where(flash.Activity.environment_id == item.environment_id)))): s.fail('活动已关联其他续期')
+            row.new_activity_id, row.starts_at, row.ends_at, row.stage, row.error = payload.new_activity_id, start, end, 'published', None
+            row.evidence = payload.message
+            row.updated_at = s.utcnow()
+            remember(db, item, row, 'completed', 'system', check.actor_id)
+            settle(db, item, run)
+        elif outcome in {'not-executed', 'terminated'}:
+            # 发布意图之后“没有查到”不是未执行证明；只允许保持已知安全阶段。
+            if row.stage not in {'pending', 'prepared', 'failed', 'terminated'} or row.new_activity_id: s.fail('未知写操作不能由空查询结果判为未执行')
+            if row.terminated and outcome == 'not-executed': s.fail('不能退回已终止步骤')
+            if outcome == 'terminated': row.terminated, row.stage = True, 'terminated'
+    else:
+        # 普通上品仅相信已持久化的关联回执，不采信商品数量或客户端的无关联成功声明。
+        if payload.listing_receipt:
+            job = db.get(SupplyJob, item.supply_job_id)
+            if not job or not payload.file_sha256 or job.output_sha256 != payload.file_sha256: s.fail('本机回执与原文件不一致')
+            listing.apply_receipt(db, item, payload.listing_receipt, commit=False)
+            outcome = 'checked' if item.submission in {'confirmed', 'rejected'} else 'unknown'
+            payload.message = '已恢复原文件的持久化平台回执' if outcome == 'checked' else '原平台回执仍有未知商品，请人工确认'
+        if outcome == 'completed' and item.submission != 'confirmed' and item.collection_status != 'committed': s.fail('缺少已持久化的业务回执')
+        if outcome == 'not-executed' and item.submission in {'request_sent', 'unknown', 'confirmed'}: s.fail('未知提交不能判为未执行')
+        settle(db, item, run)
+    check.status = 'completed'
+    check.result = {'outcome': outcome, 'message': payload.message, 'local_collection': payload.local_collection, 'source': 'system'}
+    check.expires_at = s.utcnow()+timedelta(minutes=5)
+    check.revision = revision(db, item)
+    s.event(db, item, 'attention.checked', {'check_id': check.id, 'renewal_id': check.renewal_id, **check.result})
+    db.commit()
+    return {'status': 'completed'}
+
+
+def decide(db, actor, item_id, payload):
+    s.guard(db, actor.company_id)
+    item, run, row = target(db, actor, item_id, payload.renewal_id)
+    require_idle(db, item)
+    if payload.revision != revision(db, item): s.fail('任务状态已变化，请刷新后处理')
+    info = context(db, actor, item, run, row)
+    allowed = {a['action'] for a in info['actions'] + info['manual_actions']}
+    if payload.action not in allowed: s.fail('当前状态不支持此处理方式')
+    action = payload.action
+    check = db.get(Check, info['check_id']) if info['check_id'] else None
+    local_collection = bool(check and check.result.get('local_collection'))
+    invalidate(db, item)
+    if row:
+        if action in {'not-executed', 'terminated'} and row.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'}:
+            item.result = {**item.result, 'attention_recovery': {**item.result.get('attention_recovery', {}), str(row.id): True}}
+        if action == 'completed': row.stage, row.error = 'published', None
+        elif action in {'not-executed', 'terminated'}:
+            row.stage, row.terminated, row.error = ('pending', False, None) if action == 'not-executed' else ('terminated', True, None)
+            # 这是人工声明，后续执行器必须再次读取平台，不能直接重放创建。
+        elif action == 'end': row.stage, row.error = 'cancelled', None
+        row.updated_at = s.utcnow()
+        remember(db, item, row, action, 'manual', actor.id)
+        settle(db, item, run)
+    elif action == 'completed':
+        listing.manual_confirmation(db, item, '')
+        item.submission = 'confirmed'
+        task = db.get(HubUploadTask, item.upload_task_id)
+        task.status, task.stage, task.completed_at = 'completed', 'manually_confirmed', s.utcnow()
+        task.claim_token = task.lease_expires_at = None
+        task.resolved_by, task.resolved_at = actor.id, s.utcnow()
+        hub.finish_attempt(db, task, 'completed')
+        remember(db, item, None, action, 'manual', actor.id)
+        settle(db, item, run)
+    elif action == 'not-executed':
+        item.submission = 'not_started'
+        task = db.get(HubUploadTask, item.upload_task_id)
+        task.status, task.stage = 'failed', 'manually_not_submitted'
+        task.claim_token = task.lease_expires_at = None
+        task.resolved_by, task.resolved_at = actor.id, s.utcnow()
+        hub.finish_attempt(db, task, 'failed')
+        remember(db, item, None, action, 'manual', actor.id)
+        s.release_guard(db, item)
+    if action == 'continue':
+        if flash.has_unresolved(db, item.id) and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): s.fail('请先处理同环境其他结果未知的活动')
+        if item.submission not in {'confirmed', 'request_sent', 'unknown'} and item.upload_task_id:
+            listing.reserve_retry(db, item)
+            task = db.get(HubUploadTask, item.upload_task_id)
+            hub.require_file(task)
+            item.submission = 'not_started'
+            task.status, task.stage = 'queued', 'queued'
+            task.claim_token = task.lease_expires_at = None
+        device = db.get(MatrixDevice, item.agent_id)
+        executor = {'agent_version': device.version, 'plugin_version': device.update_state.get('plugin_version', 'builtin'),
+                    'plugin_digest': device.update_state.get('plugin_digest', 'builtin')}
+        tasks = run.frozen['config']['tasks']
+        flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
+        retransmit = local_collection and 'shop.collect' in tasks and item.collection_status != 'committed' and not row and flash_done and ('listing.catalog' not in tasks or item.submission == 'confirmed')
+        item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor, 'retransmit_only': retransmit}
+        item.status, item.stage, item.error = 'queued', 'queued', None
+        run.completed_at = None
+        s.release_guard(db, item)
+    elif action == 'end' and not row:
+        item.status, item.stage = 'cancelled', 'cancelled'
+        for allocation in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state.in_(['reserved','prepared']))): allocation.state = 'released'
+        if item.upload_task_id:
+            task = db.get(HubUploadTask, item.upload_task_id)
+            if task.status != 'completed':
+                task.status, task.stage, task.completed_at = 'cancelled', 'cancelled', s.utcnow()
+                task.claim_token = task.lease_expires_at = None
+                hub.finish_attempt(db, task, 'cancelled')
+        s.release_guard(db, item)
+    s.audit(db, actor, 'attention.'+action, item.id, {'renewal_id': payload.renewal_id, 'source': 'manual', 'revision': payload.revision})
+    if not row and action in {'continue', 'end'}: remember(db, item, None, action, 'manual', actor.id)
+    s.recompute(db, run)
+    db.commit()
+    return context(db, actor, item, run, row)

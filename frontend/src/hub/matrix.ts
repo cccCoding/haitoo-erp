@@ -1,5 +1,9 @@
 export const statusLabels:Record<string,string> = {queued:'排队中',running:'执行中',succeeded:'成功',partial_success:'部分成功',failed:'失败',cancelled:'已取消',permission_revoked:'权限已收回',manually_not_submitted:'已核对未提交',awaiting_attention:'待人工处理',not_started:'未提交',request_sent:'已发出提交',confirmed:'已确认',unknown:'结果未知',not_requested:'未采集',staged:'待校验',committed:'已同步',validation_failed:'校验失败',waiting_supply:'等待货盘',generating_file:'生成文件',file_ready:'文件就绪',prechecking:'预检查',collecting:'正在采集',uploading:'同步数据',waiting_login:'等待人工登录',submission_pending:'提交中',imported:'导入成功',connection_lost:'设备失联'}
 export const label=(s:string)=>statusLabels[s] || s || '—'
+export const needsVerification=(item:any)=>item?.status==='running'&&item.stage==='waiting_verification'
+export const verificationItems=(run:any)=>(run?.items||[]).filter(needsVerification)
+export const itemDisplayStatus=(item:any)=>needsVerification(item)?'waiting_verification':item?.status
+export const runDisplayStatus=(run:any)=>run?.status==='running'&&verificationItems(run).length?'waiting_verification':run?.status
 export const display=(v:unknown)=>v===null || v===undefined ? '—' : typeof v==='number' ? v.toLocaleString('zh-CN') : String(v)
 export const percent=(v:number|null|undefined)=>v===null || v===undefined ? '—' : `${(v*100).toFixed(2)}%`
 export const filterParams=(filters:Record<string,unknown>)=>Object.fromEntries(Object.entries(filters).filter(([,value])=>value!==''&&value!==null&&value!==undefined))

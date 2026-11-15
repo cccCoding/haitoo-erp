@@ -2,6 +2,7 @@
 import asyncio
 import re
 import copy
+import time
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, parse_qs
@@ -185,8 +186,9 @@ def parse_activity_cells(headers,cells):
 
 class MerchantFlashPage:
     """以正常页面取得接口上下文；活动读写与核验使用明确的接口契约。"""
-    def __init__(self,page,check_stop):
+    def __init__(self,page,check_stop,progress=None):
         self.page,self.check_stop=page,check_stop
+        self.progress=progress
         self.api_params=None
         self.names={}
         self.last_write_sent=False
@@ -207,10 +209,26 @@ class MerchantFlashPage:
         finally:self.page.remove_listener('response',capture)
 
     async def api_request(self,body,path=LIST_PATH,method='POST',mutation=False):
+        try:
+            return await self.api_request_once(body,path,method,mutation)
+        except PageBlocked:
+            # 只读请求被验证打断时允许重读一次；写请求继续交给既有回执核对流程。
+            if mutation or not await self.wait_verification():raise
+            return await self.api_request_once(body,path,method,mutation=False)
+
+    async def api_request_once(self,body,path=LIST_PATH,method='POST',mutation=False):
         allowed={(LIST_PATH,'POST'),(DETAIL_PATH,'GET'),(PRODUCTS_PATH,'POST'),(TERMINATE_PATH,'POST'),(CREATE_PATH,'POST')}
         if (path,method) not in allowed or mutation != (path in {TERMINATE_PATH,CREATE_PATH}):raise ValueError('接口操作不在白名单')
         if mutation:self.last_write_sent=False
-        await self.init_api();await self.ready()
+        await self.init_api()
+        waited=await self.ready()
+        if mutation and waited:
+            # 人工验证期间活动可能变化；只读复核，不重放已经发出的写请求。
+            if path==TERMINATE_PATH:
+                latest=await self.detail(body['promotion_id'])
+                if latest.get('promotion_status')!=2:raise PageBlocked('验证后原活动已不是进行中，停止终止操作，请重新核对')
+            elif int(body['period']['start_time'])<=datetime.now(timezone.utc).timestamp():
+                raise PageBlocked('人工验证后创建窗口已过期，尚未发送创建请求，请重新核对后续期')
         params=dict(self.api_params)
         if method=='GET':params.update(body)
         if mutation:self.last_write_sent=True
@@ -303,16 +321,42 @@ class MerchantFlashPage:
         if len(matches)!=1:raise PageBlocked('接口未找到唯一目标商家秒杀活动，禁止继续操作')
         return matches[0]
 
-    async def ready(self):
-        await self.check_stop()
+    def check_location(self):
         parsed=urlsplit(self.page.url)
         if parsed.scheme!='https' or parsed.hostname!='seller.tiktokshopglobalselling.com':raise PageBlocked('页面已离开目标跨境店入口')
         regions=parse_qs(parsed.query).get('shop_region',[])
         if regions and regions!=['MY']:raise PageBlocked('页面站点不属于马来西亚')
         if 'login' in parsed.path.lower():raise PageBlocked('登录已失效，请完成登录后重试')
-        if await self.page.get_by_text(re.compile('请完成安全验证|拖动滑块|请先登录')).count():raise PageBlocked('需要人工登录或安全验证')
+
+    async def verification_visible(self):
+        if await self.page.locator('#captcha_container:visible, #captcha-verify-container:visible, .captcha_verify_container:visible').count():return True
+        prompts=self.page.get_by_text(re.compile('请完成下列验证后继续|请完成安全验证|拖动滑块|拖动完成上方拼图|complete the following verification|drag the slider|verify you are human',re.I))
+        for prompt in await prompts.all():
+            if await prompt.is_visible():return True
+        return False
+
+    async def wait_verification(self):
+        await self.check_stop();self.check_location()
+        if not await self.verification_visible():return False
+        deadline=time.monotonic()+600
+        await self.page.bring_to_front()
+        if self.progress:await self.progress('waiting_verification','TikTok 要求安全验证，请在当前 HubStudio 环境手动完成；最多等待 10 分钟，完成后重新核对秒杀活动再继续')
+        while True:
+            await self.check_stop();self.check_location()
+            if time.monotonic()>=deadline:raise PageBlocked('等待 TikTok 秒杀安全验证超时（10 分钟），请完成验证并核对活动结果')
+            if not await self.verification_visible():
+                if self.progress:await self.progress('flash_scan','安全验证弹窗已消失，正在重新核对秒杀活动状态')
+                return True
+            await asyncio.sleep(1)
+
+    async def ready(self):
+        waited=await self.wait_verification()
+        login=self.page.get_by_text(re.compile('请先登录'))
+        for prompt in await login.all():
+            if await prompt.is_visible():raise PageBlocked('需要人工登录')
         for loader in await self.page.get_by_role('progressbar').all():
             if await loader.is_visible():raise PageBlocked('活动列表仍在加载，不能确认完整性')
+        return waited
 
     async def table(self):
         matches=[];observed=[]
@@ -345,13 +389,15 @@ class MerchantFlashPage:
         try:
             await self.check_stop()
             await self.page.goto(URL,wait_until='domcontentloaded',timeout=60000)
+            await self.wait_verification()
         except BrowserTimeout as exc:
             raise PageBlocked('打开秒杀活动管理页超时，请检查所选环境的网络与登录状态；尚未操作活动') from exc
         try:
             await self.page.locator('table:visible').first.wait_for(timeout=30000)
         except BrowserTimeout as exc:
-            await self.ready()
-            raise PageBlocked('活动管理页30秒内未出现列表，请检查页面是否加载失败或需要登录；尚未操作活动') from exc
+            if await self.ready():
+                await self.page.locator('table:visible').first.wait_for(timeout=30000)
+            else:raise PageBlocked('活动管理页30秒内未出现列表，请检查页面是否加载失败或需要登录；尚未操作活动') from exc
         await self.ready()
         await self.table()
         await self.wait_for_rows()
@@ -391,6 +437,7 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
     """rpc由宿主绑定租约；插件不会取得ERP令牌。所有未知副作用先交人工核对。"""
     if site!='MY':raise RuntimeError('秒杀续期仅支持MY跨境店')
     ui=ui_factory(page,check_stop)
+    if isinstance(ui,MerchantFlashPage):ui.progress=progress
     selected=config.get('selected_flash_ids') is not None
     scope='selected' if selected else 'ongoing'
     await progress('flash_scan','正在查询所选已结束活动' if selected else '正在通过接口读取进行中的商家秒杀活动')
@@ -426,7 +473,7 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
             if stage in {'terminate_intent','copy_intent','draft_confirmed','unknown'}:
                 raise PageBlocked('上次平台操作结果待核对，禁止重复终止或创建；请在活动明细核对后恢复')
             activity=await ui.lookup(record['external_id'],record['name'])
-            if terminated and activity['status']!='terminated':raise PageBlocked('台账记录旧活动已终止，但平台状态不一致')
+            if terminated and activity['status'] not in {'terminated', 'expired'}:raise PageBlocked('台账记录旧活动已终止，但平台状态不一致')
             if not preparation:
                 preparation=await ui.prepare(activity,rid)
             if not terminated:
@@ -475,7 +522,54 @@ async def collect_flash_sales(page,site,config,rpc,check_stop,progress):
     """独立只读同步，不调用续期执行器及任何平台写操作。"""
     if site!='MY':raise RuntimeError('秒杀活动同步仅支持MY跨境店')
     await progress('flash_scan','正在只读同步全部状态的商家秒杀活动')
-    activities=await MerchantFlashPage(page,check_stop).scan()
+    activities=await MerchantFlashPage(page,check_stop,progress).scan()
     await check_stop()
     await rpc('scan',{'complete':True,'activities':activities})
     return await rpc('complete',{})
+
+
+class ReadOnlyFlashPage(MerchantFlashPage):
+    """检查适配器从接口层拒绝所有平台写操作。"""
+    async def api_request(self, body, path=LIST_PATH, method='POST', mutation=False):
+        if mutation or path not in {LIST_PATH, DETAIL_PATH, PRODUCTS_PATH}:
+            raise PageBlocked('处理检查只允许读取平台数据')
+        return await super().api_request(body, path, method, mutation=False)
+
+
+async def inspect_renewal(ui, record):
+    """查到唯一后继才确认完成；未查到不能推翻未知的写操作。"""
+    preparation = record.get('preparation')
+    new_id = record.get('new_activity_id')
+    if record.get('recovery_requires_match') and not preparation:
+        return {'outcome': 'unknown', 'message': '历史未知操作缺少可关联的创建配置，无法安全恢复；请查看平台后确认完成或稍后处理'}
+    observed = None
+    if not new_id and preparation:
+        matches = [a for a in await ui.scan(name=preparation['promotion_name'])
+                   if a['name'] == preparation['promotion_name'] and a['external_id'] != record['external_id']]
+        if len(matches) > 1:
+            return {'outcome': 'unknown', 'message': '找到多个可能的新活动，请查看平台后人工确认'}
+        if matches: observed, new_id = matches[0], matches[0]['external_id']
+    if new_id:
+        if not preparation:
+            return {'outcome': 'unknown', 'message': '已有新活动记录，但缺少原商品配置，无法自动确认全部内容'}
+        observed = observed or await ui.lookup(new_id, preparation['promotion_name'])
+        start_raw = record.get('starts_at') or observed.get('starts_at')
+        end_raw = record.get('ends_at') or observed.get('ends_at')
+        if not start_raw or not end_raw:
+            return {'outcome': 'unknown', 'message': '新活动时间尚未取得，请重新检查或人工确认'}
+        start, end = datetime.fromisoformat(start_raw.replace('Z', '+00:00')), datetime.fromisoformat(end_raw.replace('Z', '+00:00'))
+        if end-start != timedelta(hours=72):
+            return {'outcome': 'unknown', 'message': '新活动时长不符合本次续期，请查看平台后人工确认'}
+        message = await ui.verify(new_id, start, end, preparation)
+        return {'outcome': 'completed', 'message': message, 'new_activity_id': new_id,
+                'starts_at': start.isoformat(), 'ends_at': end.isoformat()}
+    if record['stage'] not in {'pending', 'prepared', 'failed', 'terminated'}:
+        return {'outcome': 'unknown', 'message': '尚未找到唯一的新活动，原请求结果仍不确定，请查看平台后人工确认'}
+    old = await ui.lookup(record['external_id'], record['name'])
+    if old['status'] == 'terminated' or old['status'] == 'expired' and record.get('terminated'):
+        return {'outcome': 'terminated', 'message': '旧活动已结束，尚未发现本次续期的新活动'}
+    if record.get('terminated'):
+        return {'outcome': 'unknown', 'message': '平台状态与已保存的终止记录不一致，请查看平台'}
+    if old['status'] in {'ongoing', 'expired'}:
+        return {'outcome': 'not-executed', 'message': '当前步骤尚未完成，可继续执行；执行前将再次检查平台'}
+    return {'outcome': 'unknown', 'message': '原活动状态已变化，请查看平台后人工确认'}

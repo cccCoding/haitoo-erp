@@ -189,7 +189,11 @@ def submission(db, agent, item_id, payload):
 
 def confirm(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
-    if item.submission not in {"request_sent", "confirmed"}: fail("未记录本次提交意图")
+    return apply_receipt(db, item, payload)
+
+
+def apply_receipt(db, item, payload, commit=True):
+    if item.submission not in {"request_sent", "unknown", "confirmed"}: fail("未记录本次提交意图")
     job = db.get(SupplyJob, item.supply_job_id)
     expected = set(range(job.snapshot["strategy"]["link_count"]))
     if payload.accepted_count is not None or payload.imported_count is not None:
@@ -201,7 +205,7 @@ def confirm(db, agent, item_id, payload):
                   "imported_count": payload.imported_count, "receipt": payload.receipt}
         if item.submission == "confirmed":
             if item.result.get("listing") != result: fail("上品确认内容冲突")
-            return {"status": "confirmed"}
+            return {"status": "confirmed", "partial": payload.accepted_count != len(expected)}
         # 无逐商品明细，保留全部组合占用，避免释放后重复上品。
         for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id)):
             row.state = "unknown"
@@ -214,8 +218,8 @@ def confirm(db, agent, item_id, payload):
         from .. import hub
         hub.finish_attempt(db, task, task.status)
         event(db, item, "listing.result", result)
-        db.commit()
-        return {"status": "confirmed"}
+        if commit: db.commit()
+        return {"status": "confirmed", "partial": payload.accepted_count != len(expected)}
     accepted, rejected = set(payload.accepted), set(payload.rejected)
     if accepted & rejected or len(accepted) != len(payload.accepted) or len(rejected) != len(payload.rejected) or not (accepted | rejected) <= expected:
         fail("平台逐商品结果无效", 422)
@@ -236,5 +240,5 @@ def confirm(db, agent, item_id, payload):
     from .. import hub
     hub.finish_attempt(db, task, task.status)
     event(db, item, "listing.result", {"accepted": len(accepted), "rejected": len(rejected), "unknown": len(expected - accepted - rejected)})
-    db.commit()
+    if commit: db.commit()
     return {"status": item.submission, "partial": accepted != expected}

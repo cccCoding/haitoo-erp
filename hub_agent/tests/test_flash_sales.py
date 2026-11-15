@@ -8,7 +8,7 @@ from unittest.mock import patch,AsyncMock
 from datetime import datetime, timedelta
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from plugins.flash_sales import renew_flash_sales,new_window,times,PageBlocked,STATES,normalize_headers,parse_activity_cells,parse_api_activity,parse_detail_activity,MerchantFlashPage,PlatformRejected,prepare_payload,clone_products,LIST_PATH,DETAIL_PATH,PRODUCTS_PATH,TERMINATE_PATH,CREATE_PATH
+from plugins.flash_sales import renew_flash_sales,new_window,times,PageBlocked,STATES,normalize_headers,parse_activity_cells,parse_api_activity,parse_detail_activity,MerchantFlashPage,PlatformRejected,prepare_payload,clone_products,LIST_PATH,DETAIL_PATH,PRODUCTS_PATH,TERMINATE_PATH,CREATE_PATH,URL
 from plugins.tiktok import site_timezone
 TZ=site_timezone('MY')
 
@@ -349,6 +349,21 @@ class FlashApiBrowserTests(unittest.IsolatedAsyncioTestCase):
         async def stop():pass
         return MerchantFlashPage(self.page,stop)
 
+    async def test_visible_verification_waits_and_hidden_prompt_is_ignored(self):
+        await self.page.goto(URL)
+        ui=await self.adapter();ui.progress=AsyncMock()
+        await self.page.evaluate("""() => {
+            const hidden=document.createElement('div');hidden.style.display='none';hidden.textContent='请完成下列验证后继续';document.body.append(hidden);
+        }""")
+        self.assertFalse(await ui.ready())
+        await self.page.evaluate("""() => {
+            const captcha=document.createElement('div');captcha.id='captcha_container';captcha.textContent='请完成下列验证后继续';document.body.append(captcha);
+            setTimeout(()=>captcha.remove(),500);
+        }""")
+        self.assertTrue(await ui.ready())
+        self.assertEqual([c.args[0] for c in ui.progress.await_args_list],['waiting_verification','flash_scan'])
+        self.assertEqual(self.transport_calls,[])
+
     async def test_real_browser_fetch_paginates_json_without_ui_next_buttons(self):
         from urllib.parse import urlsplit,parse_qs
         ui=await self.adapter();rows=await ui.scan('ongoing')
@@ -380,6 +395,73 @@ class FlashApiBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_platform_id_fails_before_any_write(self):
         self.without_id=True
         with self.assertRaisesRegex(PageBlocked,'ID缺失'):await (await self.adapter()).scan('ongoing')
+
+
+class FlashVerificationTests(unittest.IsolatedAsyncioTestCase):
+    def adapter(self):
+        from unittest.mock import MagicMock
+        page=MagicMock();page.url=URL;page.bring_to_front=AsyncMock()
+        page.locator.return_value.count=AsyncMock(return_value=0)
+        page.get_by_text.return_value.all=AsyncMock(return_value=[])
+        page.get_by_role.return_value.all=AsyncMock(return_value=[])
+        return MerchantFlashPage(page,AsyncMock(),AsyncMock()),page
+
+    async def test_visible_container_and_visible_prompt_are_detected(self):
+        ui,page=self.adapter();page.locator.return_value.count.return_value=1
+        self.assertTrue(await ui.verification_visible())
+        page.locator.return_value.count.return_value=0
+        prompt=AsyncMock();prompt.is_visible.return_value=False
+        page.get_by_text.return_value.all.return_value=[prompt]
+        self.assertFalse(await ui.verification_visible())
+        prompt.is_visible.return_value=True
+        self.assertTrue(await ui.verification_visible())
+        pattern=page.get_by_text.call_args.args[0]
+        self.assertRegex('请完成下列验证后继续:',pattern)
+        self.assertRegex('Drag the slider to complete the puzzle',pattern)
+
+    async def test_wait_reports_then_resumes(self):
+        ui,page=self.adapter();ui.verification_visible=AsyncMock(side_effect=[True,True,False])
+        with patch('plugins.flash_sales.asyncio.sleep',AsyncMock()):self.assertTrue(await ui.ready())
+        page.bring_to_front.assert_awaited_once()
+        self.assertGreater(ui.check_stop.await_count,1)
+        self.assertEqual([c.args[0] for c in ui.progress.await_args_list],['waiting_verification','flash_scan'])
+
+    async def test_timeout_and_cancellation_do_not_write(self):
+        for cancelled in (False,True):
+            ui,page=self.adapter();ui.verification_visible=AsyncMock(return_value=True)
+            if cancelled:ui.check_stop.side_effect=[None,asyncio.CancelledError()]
+            with patch('plugins.flash_sales.time.monotonic',side_effect=[0,600]):
+                with self.assertRaises(asyncio.CancelledError if cancelled else PageBlocked):await ui.ready()
+            page.evaluate.assert_not_called();self.assertFalse(ui.last_write_sent)
+
+    async def test_navigation_during_verification_stops_resume(self):
+        ui,page=self.adapter();ui.verification_visible=AsyncMock(return_value=True)
+        async def navigate(*args):page.url='https://example.com/'
+        ui.progress.side_effect=navigate
+        with self.assertRaisesRegex(PageBlocked,'离开目标'):await ui.ready()
+        page.evaluate.assert_not_called()
+
+    async def test_read_retries_once_after_verification_but_write_never_retries(self):
+        ui,_=self.adapter();ui.api_request_once=AsyncMock(side_effect=[PageBlocked('验证拦截'),{'activities':[]}])
+        ui.wait_verification=AsyncMock(return_value=True)
+        self.assertEqual(await ui.api_request({}),{'activities':[]})
+        self.assertEqual(ui.api_request_once.await_count,2)
+        ui.api_request_once=AsyncMock(side_effect=PageBlocked('写结果未知'));ui.wait_verification.reset_mock()
+        with self.assertRaises(PageBlocked):await ui.api_request({},CREATE_PATH,mutation=True)
+        self.assertEqual(ui.api_request_once.await_count,1);ui.wait_verification.assert_not_awaited()
+
+    async def test_changed_old_activity_after_verification_prevents_termination(self):
+        ui,page=self.adapter();ui.init_api=AsyncMock();ui.ready=AsyncMock(return_value=True)
+        ui.detail=AsyncMock(return_value={'promotion_status':4})
+        with self.assertRaisesRegex(PageBlocked,'原活动已不是进行中'):
+            await ui.api_request_once({'promotion_id':'1001'},TERMINATE_PATH,mutation=True)
+        page.evaluate.assert_not_called();self.assertFalse(ui.last_write_sent)
+
+    async def test_expired_creation_window_prevents_creation(self):
+        ui,page=self.adapter();ui.init_api=AsyncMock();ui.ready=AsyncMock(return_value=True)
+        with self.assertRaisesRegex(PageBlocked,'创建窗口已过期'):
+            await ui.api_request_once({'period':{'start_time':'1'}},CREATE_PATH,mutation=True)
+        page.evaluate.assert_not_called();self.assertFalse(ui.last_write_sent)
 
 
 if __name__=='__main__':unittest.main()

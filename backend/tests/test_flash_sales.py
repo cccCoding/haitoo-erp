@@ -43,8 +43,8 @@ class FlashSaleTests(MatrixTests):
         run,item,creds=self.flash_run()
         now=datetime.now(timezone.utc)
         with patch('app.hub_v5.flash_sales.s.utcnow',return_value=now.replace(tzinfo=None)):
-            activities=[{**self.observation('boundary'), 'ends_at':(now+timedelta(hours=12)).isoformat()},
-                self.observation('far',13),self.observation('expired',-1,'expired'),self.observation('terminated',-1,'terminated'),self.observation('future',1,'scheduled')]
+            activities=[{**self.observation('boundary'), 'ends_at':(now+timedelta(hours=24)).isoformat()},
+                self.observation('far',25),self.observation('expired',-1,'expired'),self.observation('terminated',-1,'terminated'),self.observation('future',1,'scheduled')]
             records=self.scan_flash(item,creds,activities)
         self.assertEqual([r['external_id'] for r in records],['boundary'])
         invalid=self.observation('platform');invalid['activity_type']='平台秒杀活动'
@@ -239,29 +239,140 @@ class FlashSaleTests(MatrixTests):
         self.assertEqual(response.status_code,422,response.text)
         self.assertIn('同步秒杀活动',response.json()['detail'])
 
-    def test_interval_slots_deduplicate_and_preserve_daily(self):
-        from app.hub_v5.worker import schedule_plan
+    def schedule_fixture(self, times=None):
+        from app.models import HubAgent
+        from app.hub_v5.models import MatrixAccess
         with self.sessions() as db:
             d=db.get(MatrixDevice,1);d.capabilities={**d.capabilities,TASK:['MY']};db.commit()
         op=self.operation(tasks=[TASK])
-        p=self.request('POST','/hub-v5/plans',json={'name':'两小时检查','operation_id':op['id'],'agent_id':1,'environment_ids':[self.env],'schedule_mode':'interval','interval_hours':2,'scheduled':True}).json()
-        now=datetime.now(timezone.utc).replace(hour=2,minute=0,second=10,microsecond=0)
+        payload={'name':'每日检查','operation_id':op['id'],'agent_id':1,'environment_ids':[self.env],'scheduled':True}
+        if times is not None:payload['times']=times
+        response=self.request('POST','/hub-v5/plans',json=payload)
+        self.assertEqual(response.status_code,200,response.text)
+        plan=response.json()
+        now=datetime.now(timezone.utc).replace(hour=1,minute=0,second=10,microsecond=0)
         with self.sessions() as db:
-            db.get(MatrixPlan,p['id']).updated_at=now.replace(tzinfo=None)-timedelta(hours=3)
-            from app.models import HubAgent
+            db.get(MatrixPlan,plan['id']).updated_at=now.replace(tzinfo=None)-timedelta(minutes=1)
             db.get(HubAgent,1).last_seen_at=now.replace(tzinfo=None)
-            from app.hub_v5.models import MatrixAccess
-            for access in db.scalars(select(MatrixAccess).where(MatrixAccess.agent_id==1)):
-                access.seen_at=now.replace(tzinfo=None)
+            for access in db.scalars(select(MatrixAccess).where(MatrixAccess.agent_id==1)):access.seen_at=now.replace(tzinfo=None)
             db.commit()
+        return plan,now
+
+    def run_schedule(self, plan, now):
+        from app.hub_v5.worker import schedule_plan
         with patch('app.hub_v5.service.utcnow',return_value=now.replace(tzinfo=None)):
-            with self.sessions() as db:schedule_plan(db,p['id'],now)
-            with self.sessions() as db:schedule_plan(db,p['id'],now+timedelta(seconds=5))
+            with self.sessions() as db:schedule_plan(db,plan['id'],now)
+
+    def test_twice_daily_defaults_and_deduplication(self):
+        from app.models import HubAgent
+        p,now=self.schedule_fixture()
+        self.assertEqual(p['times'],['09:00','21:00'])
+        self.assertNotIn('interval_hours',p)
+        self.run_schedule(p,now);self.run_schedule(p,now+timedelta(seconds=5))
         with self.sessions() as db:
-            fires=list(db.scalars(select(MatrixFire).where(MatrixFire.plan_id==p['id'])))
-            self.assertEqual(len(fires),1);self.assertEqual(fires[0].status,'created')
-        edited=self.request('PATCH',f"/hub-v5/operations/{op['id']}",json={'name':'禁止混合','tasks':[TASK,'shop.collect'],'expected_revision':op['revision']})
-        self.assertEqual(edited.status_code,422)
+            self.assertEqual(len(list(db.scalars(select(MatrixRun)))),1)
+            for run in db.scalars(select(MatrixRun)):run.status='succeeded'
+            for item in db.scalars(select(MatrixItem)):item.status='succeeded'
+            later=now+timedelta(hours=12)
+            db.get(HubAgent,1).last_seen_at=later.replace(tzinfo=None)
+            from app.hub_v5.models import MatrixAccess
+            for access in db.scalars(select(MatrixAccess)):access.seen_at=later.replace(tzinfo=None)
+            db.commit()
+        self.run_schedule(p,later);self.run_schedule(p,later+timedelta(seconds=5))
+        with self.sessions() as db:
+            self.assertEqual([f.status for f in db.scalars(select(MatrixFire).order_by(MatrixFire.fire_at))],['created','created'])
+            self.assertEqual(len(list(db.scalars(select(MatrixRun)))),2)
+
+    def test_offline_renewal_coalesces_to_latest_slot_on_reconnect(self):
+        from app.models import HubAgent
+        p,now=self.schedule_fixture()
+        with self.sessions() as db:
+            db.get(HubAgent,1).last_seen_at=now.replace(tzinfo=None)-timedelta(hours=1);db.commit()
+        self.run_schedule(p,now)
+        self.run_schedule(p,now+timedelta(hours=12))
+        with self.sessions() as db:
+            self.assertEqual([f.status for f in db.scalars(select(MatrixFire).order_by(MatrixFire.fire_at))],['missed','waiting_device'])
+            self.assertEqual(len(list(db.scalars(select(MatrixRun)))),0)
+            recovered=now+timedelta(hours=13)
+            db.get(HubAgent,1).last_seen_at=recovered.replace(tzinfo=None)
+            from app.hub_v5.models import MatrixAccess
+            for access in db.scalars(select(MatrixAccess)):access.seen_at=recovered.replace(tzinfo=None)
+            db.commit()
+        self.run_schedule(p,recovered);self.run_schedule(p,recovered+timedelta(seconds=5))
+        with self.sessions() as db:
+            self.assertEqual([f.status for f in db.scalars(select(MatrixFire).order_by(MatrixFire.fire_at))],['missed','created'])
+            self.assertEqual(len(list(db.scalars(select(MatrixRun)))),1)
+
+    def test_twice_daily_time_validation(self):
+        p,_=self.schedule_fixture()
+        common={k:p[k] for k in ('name','operation_id','agent_id','environment_ids')}
+        for times in (['09:00'],['09:00','09:00'],['25:00','21:00']):
+            response=self.request('POST','/hub-v5/plans',json={**common,'times':times})
+            self.assertEqual(response.status_code,422,response.text)
+        response=self.request('POST','/hub-v5/plans',json={**common,'times':['20:30','08:30']})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['times'],['08:30','20:30'])
+
+    def test_legacy_interval_input_becomes_twice_daily(self):
+        p,_=self.schedule_fixture()
+        response=self.request('PATCH',f"/hub-v5/plans/{p['id']}",json={**{k:p[k] for k in ('name','operation_id','agent_id','environment_ids')},'schedule_mode':'interval','interval_hours':2,'expected_revision':p['revision']})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['times'],['09:00','21:00'])
+        with self.sessions() as db:
+            self.assertNotIn('schedule_mode',db.get(MatrixPlan,p['id']).config)
+
+    def test_paused_device_does_not_backfill_skipped_slot(self):
+        p,now=self.schedule_fixture()
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).paused=True;db.commit()
+        self.run_schedule(p,now)
+        with self.sessions() as db:
+            self.assertEqual(db.scalar(select(MatrixFire)).status,'missed')
+            db.get(MatrixDevice,1).paused=False;db.commit()
+        self.run_schedule(p,now+timedelta(seconds=15))
+        with self.sessions() as db:self.assertEqual(len(list(db.scalars(select(MatrixRun)))),0)
+
+    def test_busy_renewal_does_not_create_duplicate_or_backfill(self):
+        p,now=self.schedule_fixture()
+        self.run_schedule(p,now)
+        from app.models import HubAgent
+        later=now+timedelta(hours=12)
+        with self.sessions() as db:
+            db.get(HubAgent,1).last_seen_at=later.replace(tzinfo=None);db.commit()
+        self.run_schedule(p,later)
+        with self.sessions() as db:
+            self.assertEqual(len(list(db.scalars(select(MatrixRun)))),1)
+            latest=db.scalar(select(MatrixFire).order_by(MatrixFire.fire_at.desc()))
+            self.assertEqual(latest.status,'skipped_busy')
+            for run in db.scalars(select(MatrixRun)):run.status='succeeded'
+            db.commit()
+        self.run_schedule(p,later+timedelta(seconds=10))
+        with self.sessions() as db:self.assertEqual(len(list(db.scalars(select(MatrixRun)))),1)
+
+    def test_daily_schedule_migration_preserves_history_and_other_task_time(self):
+        import importlib
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+        from app.hub_v5.models import MatrixOperation,MatrixPlanVersion
+        renewal=self.operation(tasks=[TASK],flash_sale={'threshold_hours':12})
+        other=self.plan(scheduled=True,time='14:30')
+        with self.sessions() as db:
+            plan=MatrixPlan(company_id=1,owner_id=1,agent_id=1,name='旧间隔计划',revision=3,config={'operation_id':renewal['id'],'environment_ids':[self.env],'scheduled':True,'schedule_mode':'interval','interval_hours':2,'time':'09:00','timezone':'Asia/Shanghai'})
+            db.add(plan);db.flush();identity=plan.id
+            db.add(MatrixPlanVersion(plan_id=identity,revision=3,payload={'old':'snapshot'}));db.commit()
+        migration=importlib.import_module('migrations.versions.20261115_81_daily_flash_schedule')
+        with self.engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):migration.upgrade()
+        with self.sessions() as db:
+            changed=db.get(MatrixPlan,identity)
+            self.assertEqual(changed.config['times'],['09:00','21:00'])
+            self.assertEqual(changed.revision,4)
+            self.assertNotIn('interval_hours',changed.config)
+            self.assertEqual(db.get(MatrixPlan,other['id']).config['times'],['14:30'])
+            self.assertEqual(db.get(MatrixOperation,renewal['id']).config['flash_sale']['threshold_hours'],24)
+            history=list(db.scalars(select(MatrixPlanVersion).where(MatrixPlanVersion.plan_id==identity).order_by(MatrixPlanVersion.revision)))
+            self.assertEqual(history[0].payload,{'old':'snapshot'})
+            self.assertEqual(history[1].payload['times'],['09:00','21:00'])
 
     def test_partial_scan_preserves_full_snapshot_and_history(self):
         run,item,creds=self.flash_run()

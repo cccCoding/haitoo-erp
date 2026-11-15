@@ -143,6 +143,9 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         cls.temp.cleanup()
 
     def setUp(self):
+        self.real_verification = self.agent.has_upload_verification
+        verification_patch = patch.object(self.agent, "has_upload_verification", AsyncMock(return_value=False))
+        verification_patch.start(); self.addCleanup(verification_patch.stop)
         self.login_language_patch = patch.object(self.agent, "login_page_language", AsyncMock(return_value="zh"))
         self.login_language_patch.start(); self.addCleanup(self.login_language_patch.stop)
 
@@ -180,6 +183,62 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         playwright = MagicMock(); playwright.chromium.connect_over_cdp = AsyncMock(return_value=browser)
         manager = MagicMock(); manager.__aenter__ = AsyncMock(return_value=playwright); manager.__aexit__ = AsyncMock(return_value=False)
         return manager, submit, file_input, page
+
+    async def test_verification_detection_uses_visible_container_or_prompt(self):
+        page = MagicMock()
+        container = AsyncMock(); page.locator.return_value = container
+        prompt = MagicMock(); prompt.count = AsyncMock(return_value=1)
+        prompt.nth.return_value.is_visible = AsyncMock(return_value=False)
+        page.get_by_text.return_value = prompt
+        container.count.return_value = 1
+        self.assertTrue(await self.real_verification(page))
+        container.count.return_value = 0
+        self.assertFalse(await self.real_verification(page))
+        prompt.nth.return_value.is_visible.return_value = True
+        self.assertTrue(await self.real_verification(page))
+        pattern = page.get_by_text.call_args.args[0]
+        self.assertRegex('请完成下列验证后继续:', pattern)
+        self.assertRegex('Drag the slider to complete the puzzle', pattern)
+
+    async def test_verification_wait_can_be_cancelled(self):
+        page = MagicMock(); page.bring_to_front = AsyncMock()
+        stop = AsyncMock(side_effect=asyncio.CancelledError)
+        with patch.object(self.agent, 'has_upload_verification', AsyncMock(return_value=True)):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.agent.wait_upload_verification(page, stop)
+
+    async def test_upload_uses_150_seconds_for_each_control(self):
+        manager, _, _, _ = self.controls()
+        with patch.object(self.agent, 'async_playwright', return_value=manager), patch.object(self.agent, 'wait_upload_control', AsyncMock()) as wait:
+            await self.agent.upload_and_import(1234, Path(self.temp.name) / 'test.xlsx')
+        self.assertEqual([call.args[2] for call in wait.await_args_list], [150_000] * 3)
+
+    async def test_upload_verification_pauses_control_deadline_and_resumes(self):
+        page = MagicMock(); page.bring_to_front = AsyncMock()
+        control, report, stop = AsyncMock(), AsyncMock(), AsyncMock()
+        clock = [0]
+        async def sleep(_):clock[0] += 200
+        with patch.object(self.agent, 'has_upload_verification', AsyncMock(side_effect=[True, True, False, False])), \
+             patch.object(self.agent.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(self.agent.asyncio, 'sleep', side_effect=sleep), \
+             patch.object(self.agent, 'check_import_data_error', AsyncMock()), \
+             patch.object(self.agent, 'check_duplicate_upload', AsyncMock()):
+            await self.agent.wait_upload_control(page, control, 150_000, stop, report)
+        self.assertEqual(control.wait_for.await_args.kwargs['timeout'], 1000)
+        self.assertEqual([call.args[0] for call in report.await_args_list], ['waiting_verification', 'upload_parsing'])
+        page.bring_to_front.assert_awaited_once()
+        self.assertGreater(stop.await_count, 1)
+
+    async def test_upload_verification_timeout_never_waits_for_import_control(self):
+        page = MagicMock(); page.bring_to_front = AsyncMock()
+        control = AsyncMock(); clock = [0]
+        async def sleep(_):clock[0] += 600
+        with patch.object(self.agent, 'has_upload_verification', AsyncMock(return_value=True)), \
+             patch.object(self.agent.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(self.agent.asyncio, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(RuntimeError, '安全验证超时'):
+                await self.agent.wait_upload_control(page, control, 150_000)
+        control.wait_for.assert_not_awaited()
 
     async def test_auto_login_uses_email_form_once_and_never_logs_secrets(self):
         page = MagicMock(); page.url = "https://seller.tiktokshopglobalselling.com/account/login"
@@ -499,6 +558,33 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         file_input.set_input_files.assert_awaited_once()
         before.assert_awaited_once();page.import_button.click.assert_awaited_once()
         self.assertEqual(result,{'accepted_count':6,'imported_count':10,'receipt':'成功导入6款商品'})
+        self.assertGreater(stop.await_count,0)
+
+    async def test_matrix_eight_ready_with_two_errors_imports_and_returns_counts(self):
+        from plugins.tiktok import profile
+        _,_,file_input,page=self.controls()
+        page.url=profile('MY')['upload_url']
+        ready=AsyncMock();ready.count.return_value=1;ready.inner_text.return_value='8款商品准备就绪'
+        success=AsyncMock();success.count.return_value=0
+        receipt=AsyncMock();receipt.count.return_value=1;receipt.inner_text.return_value='成功导入8款商品'
+        error=AsyncMock();error.count.return_value=1;error.is_visible.return_value=True;error.inner_text.return_value='2 款商品存在错误'
+        def text(value,**kwargs):
+            if isinstance(value,re.Pattern):
+                if value.search('2 款商品存在错误'):return error
+                if '准备就绪' in value.pattern:return ready
+                if '成功导入' in value.pattern:return receipt
+            return success
+        page.get_by_text.side_effect=text
+        before=AsyncMock();stop=AsyncMock()
+        with patch.object(self.agent,'async_playwright') as browser:
+            result=await self.agent.upload_and_import(1234,Path(self.temp.name)/'test.xlsx',
+                before_import=before,page=page,site='MY',expected_count=10,
+                upload_url=profile('MY')['upload_url'],check_stop=stop)
+        browser.assert_not_called()
+        page.goto.assert_awaited_once_with(profile('MY')['upload_url'],wait_until='domcontentloaded')
+        file_input.set_input_files.assert_awaited_once()
+        before.assert_awaited_once();page.import_button.click.assert_awaited_once()
+        self.assertEqual(result,{'accepted_count':8,'imported_count':10,'receipt':'成功导入8款商品'})
         self.assertGreater(stop.await_count,0)
 
     async def test_partial_receipt_must_match_ready_count(self):
@@ -823,6 +909,39 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
                        if isinstance(call.args[0], re.Pattern) and "出错" in call.args[0].pattern)
         for text in ("无法导入出错商品，请更正。", "修复 1 件出错的商品"):
             self.assertRegex(text, pattern)
+
+    async def test_all_products_invalid_stops_upload_with_count_before_import(self):
+        manager, submit, _, page = self.controls()
+        error = AsyncMock(); error.count.return_value = 1; error.is_visible.return_value = True
+        # 平台把数字和说明拆成子元素时，文本可能包含换行。
+        error.inner_text.return_value = '10\n款商品存在错误'
+        original = page.get_by_text.side_effect
+        page.get_by_text.side_effect = lambda text, **kwargs: error if isinstance(text, re.Pattern) and text.search(error.inner_text.return_value) else original(text, **kwargs)
+        before_import = AsyncMock()
+        with patch.object(self.agent, 'async_playwright', return_value=manager):
+            with self.assertRaisesRegex(self.agent.ImportDataError, '平台提示 10 款商品存在错误'):
+                await self.agent.upload_and_import(1234, Path(self.temp.name) / 'test.xlsx', before_import=before_import)
+        before_import.assert_not_awaited()
+        page.import_button.click.assert_not_awaited()
+        submit.click.assert_not_awaited()
+
+    async def test_invalid_product_count_matches_positive_counts_and_ignores_zero_or_hidden(self):
+        page = MagicMock(); page.context.pages = []; page.frames = []
+        control = AsyncMock(); control.is_visible.return_value = True
+        def locate(pattern):
+            control.count.return_value = int(bool(pattern.search(control.inner_text.return_value)))
+            return control
+        page.get_by_text.side_effect = locate
+        for text in ('1款商品存在错误', '10 款商品存在错误', '1,000 件商品存在错误', '2 个商品存在错误'):
+            control.inner_text.return_value = text
+            with self.subTest(text=text), self.assertRaises(self.agent.ImportDataError):
+                await self.agent.check_import_data_error(page)
+        for text in ('0 款商品存在错误', '10款商品准备就绪', '平台最多上传240个商品'):
+            control.inner_text.return_value = text
+            with self.subTest(text=text):await self.agent.check_import_data_error(page)
+        control.inner_text.return_value = '10款商品存在错误'
+        control.is_visible.return_value = False
+        await self.agent.check_import_data_error(page)
 
     async def test_import_data_error_detected_while_success_is_still_pending(self):
         page = MagicMock(); success = AsyncMock()

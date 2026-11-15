@@ -110,10 +110,10 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             host=SimpleNamespace(config={},state={},client=None,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
             for sites in ([],['MY'],['OTHER']):
                 host.config['matrix_collection_validation_sites']=sites
-                self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY']})
+                self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
 
     async def test_local_source_debug_exposes_flash_sale_only_for_actual_loopback_client(self):
         from types import SimpleNamespace
@@ -166,14 +166,14 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             host=SimpleNamespace(config={},state={},client=None,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
             runtime.plugin=SimpleNamespace(CAPABILITIES={'shop.collect':['MY'],'listing.catalog':['MY']})
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('shop.collect','MY'),tiktok)
             with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter('shop.collect','ID')
             self.assertIs(runtime.adapter('listing.catalog','MY'),runtime.plugin)
             with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter('listing.catalog','ID')
             self.assertEqual(tiktok.CAPABILITIES,{'shop.collect':['MY'],'listing.catalog':['MY']})
             runtime.plugin=SimpleNamespace(CAPABILITIES={'listing.catalog':[]})
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('listing.catalog','MY'),tiktok)
 
     async def test_heartbeat_reports_builtin_capabilities_without_enabling_backend_disabled_company(self):
@@ -185,7 +185,7 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
             with patch('matrix_runtime.load_plugin',return_value=None),patch('matrix_runtime.keys',return_value={}):
                 await runtime.heartbeat()
-            self.assertEqual(client.post.await_args.kwargs['json']['capabilities'],{'shop.collect':['MY'],'listing.catalog':['MY']})
+            self.assertEqual(client.post.await_args.kwargs['json']['capabilities'],{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
             self.assertFalse(runtime.enabled)
 
     async def test_retransmission_never_opens_a_browser(self):

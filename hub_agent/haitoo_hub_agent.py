@@ -167,6 +167,8 @@ class ERPClient:
 BULK_UPLOAD_URL = "https://seller-my.tiktok.com/product/batch/publish?entry-from=hub&shop_region=MY&step=2"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 LOGIN_WAIT_SECONDS = 600
+UPLOAD_CONTROL_WAIT_MS = 150_000
+VERIFICATION_WAIT_SECONDS = 600
 IMPORT_RECEIPT_PATTERN = re.compile(
     r'^\s*(?:成功导入\s*(\d+(?:,\d{3})*)\s*[款个件](?:商品)?(?:[，,]\s*导入成功)?'
     r'|(\d+(?:,\d{3})*)\s*[款个件](?:商品)?\s*导入成功)\s*[！!。.]?\s*$')
@@ -180,13 +182,14 @@ class ImportDataError(RuntimeError):
     pass
 
 
-async def check_import_data_error(page):
+async def check_import_data_error(page, expected_count=None, allowed_error_count=None):
     """检查当前页弹窗、可见 iframe 和由当前页打开的独立弹窗。"""
     pages = [page]
     for popup in list(page.context.pages):
         if popup is not page and not popup.is_closed() and await popup.opener() is page:
             pages.append(popup)
-    pattern = re.compile(r"出错\s*(?:的\s*)?商品")
+    count_pattern = re.compile(r"(?<![\d,])([1-9]\d*(?:,\d{3})*)\s*[款件个]\s*商品\s*存在错误")
+    pattern = re.compile(r"出错\s*(?:的\s*)?商品|" + count_pattern.pattern)
     for candidate_page in pages:
         scopes = [candidate_page]
         for frame in candidate_page.frames:
@@ -216,7 +219,14 @@ async def check_import_data_error(page):
                 for index in range(count):
                     control = error if count == 1 else error.nth(index)
                     if await control.is_visible():
-                        raise ImportDataError("上传成功，添加商品失败（数据错误）；请人工查看 TikTok 在线编辑器中的出错商品并处理")
+                        text = await control.inner_text()
+                        matched = count_pattern.search(text) if isinstance(text, str) else None
+                        if matched:
+                            invalid = int(matched.group(1).replace(',', ''))
+                            if expected_count is not None and 0 < invalid < expected_count:continue
+                            if allowed_error_count is not None and invalid == allowed_error_count:continue
+                        detail = f"平台提示 {matched.group(1)} 款商品存在错误；" if matched else ""
+                        raise ImportDataError(f"上传成功，添加商品失败（数据错误）；{detail}已停止自动操作，请在 TikTok 下载错误文件或查看在线编辑器中的出错商品并处理")
             except PlaywrightError:
                 if scope is candidate_page:
                     raise
@@ -224,15 +234,15 @@ async def check_import_data_error(page):
                 continue
 
 
-async def wait_import_result(page, success, check_stop=None):
+async def wait_import_result(page, success, check_stop=None, allowed_error_count=None):
     """同时等待导入成功或明确的数据错误；结束时清理监控协程。"""
     async def watch_errors():
         while True:
             if check_stop:await check_stop()
-            await check_import_data_error(page)
+            await check_import_data_error(page, allowed_error_count=allowed_error_count)
             await asyncio.sleep(0.5)
 
-    await check_import_data_error(page)
+    await check_import_data_error(page, allowed_error_count=allowed_error_count)
     success_wait = asyncio.create_task(success.wait_for(state="visible", timeout=60_000))
     error_wait = asyncio.create_task(watch_errors())
     try:
@@ -241,7 +251,7 @@ async def wait_import_result(page, success, check_stop=None):
             await error_wait
         await success_wait
         # 同时出现部分成功和错误时，整项任务按数据错误处理。
-        await check_import_data_error(page)
+        await check_import_data_error(page, allowed_error_count=allowed_error_count)
     finally:
         for task in (success_wait, error_wait):
             if not task.done():
@@ -256,21 +266,48 @@ async def check_duplicate_upload(page):
             raise DuplicateUploadError("此文件已存在。请上传其他文件或查看上传记录核对已有结果；本次已停止。")
 
 
-async def wait_upload_control(page, control, timeout, check_stop=None):
+async def has_upload_verification(page):
+    """只识别可见验证码容器或明确的验证提示，不操作验证码。"""
+    if await page.locator('#captcha_container:visible, #captcha-verify-container:visible, .captcha_verify_container:visible').count():
+        return True
+    prompt = page.get_by_text(re.compile(r'请完成下列验证后继续|请完成安全验证|拖动滑块|拖动完成上方拼图|complete the following verification|drag the slider|verify you are human', re.I))
+    for index in range(await prompt.count()):
+        if await prompt.nth(index).is_visible():return True
+    return False
+
+
+async def wait_upload_verification(page, check_stop=None, on_progress=None):
+    if not await has_upload_verification(page):return 0
+    started = time.monotonic()
+    await page.bring_to_front()
+    await progress(on_progress, 'waiting_verification', 'TikTok 要求安全验证，请在当前环境手动完成；最多等待 10 分钟，期间暂停上传解析计时，完成后自动继续')
+    while True:
+        if check_stop:await check_stop()
+        if time.monotonic() - started >= VERIFICATION_WAIT_SECONDS:
+            raise RuntimeError('等待 TikTok 安全验证超时（10 分钟），请完成验证后核对平台结果并重试')
+        if not await has_upload_verification(page):
+            await progress(on_progress, 'upload_parsing', '安全验证弹窗已消失，继续等待上传解析和导入控件就绪')
+            return time.monotonic() - started
+        await asyncio.sleep(1)
+
+
+async def wait_upload_control(page, control, timeout, check_stop=None, on_progress=None, expected_count=None):
     """上传后持续检测重复文件及数据错误，覆盖文件名、就绪提示与导入按钮等待。"""
     deadline = time.monotonic() + timeout / 1000
     while True:
         if check_stop:await check_stop()
-        await check_import_data_error(page)
+        deadline += await wait_upload_verification(page, check_stop, on_progress)
+        await check_import_data_error(page, expected_count=expected_count)
         await check_duplicate_upload(page)
         try:
             await control.wait_for(state="visible", timeout=min(1000, max(1, int((deadline - time.monotonic()) * 1000))))
-            await check_import_data_error(page)
+            deadline += await wait_upload_verification(page, check_stop, on_progress)
+            await check_import_data_error(page, expected_count=expected_count)
             await check_duplicate_upload(page)
             return
         except PlaywrightTimeoutError:
             if time.monotonic() >= deadline:
-                await check_import_data_error(page)
+                await check_import_data_error(page, expected_count=expected_count)
                 await check_duplicate_upload(page)
                 raise
 
@@ -628,9 +665,9 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                 await file_input.set_input_files(str(xlsx_path))
             await progress(on_progress, "upload_parsing", "XLSX 已交给页面，正在等待文件上传解析和商品准备就绪")
             operation = "等待表格上传解析和商品准备就绪"
-            await wait_upload_control(page, page.get_by_text(xlsx_path.name, exact=True), 120_000, check_stop)
+            await wait_upload_control(page, page.get_by_text(xlsx_path.name, exact=True), UPLOAD_CONTROL_WAIT_MS, check_stop, on_progress, expected_count)
             ready = page.get_by_text(re.compile(r"^\s*[1-9]\d*\s*款商品准备就绪\s*$"))
-            await wait_upload_control(page, ready, 120_000, check_stop)
+            await wait_upload_control(page, ready, UPLOAD_CONTROL_WAIT_MS, check_stop, on_progress, expected_count)
             if expected_count is not None:
                 if await ready.count() != 1:
                     raise RuntimeError("无法唯一识别平台准备就绪数量，尚未导入")
@@ -639,7 +676,7 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                     raise RuntimeError("平台准备就绪数量超出固定文件范围，尚未导入")
                 await progress(on_progress, 'upload_parsed', f'平台准备就绪 {ready_count} / 导入 {expected_count}，继续导入可用商品')
             import_button = page.get_by_role("button", name=re.compile(r"^(导入|import)$", re.I))
-            await wait_upload_control(page, import_button, 30_000, check_stop)
+            await wait_upload_control(page, import_button, UPLOAD_CONTROL_WAIT_MS, check_stop, on_progress, expected_count)
             if await import_button.count() != 1 or not await import_button.is_enabled():
                 raise RuntimeError("导入按钮不唯一或尚不可用，尚未导入；请核对文件解析结果")
             success = page.get_by_text(re.compile("导入成功"))
@@ -647,13 +684,14 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                 if await success.nth(index).is_visible():
                     raise RuntimeError("页面已有导入成功提示，无法确认它属于本次导入；尚未点击导入")
             await check_duplicate_upload(page)
+            await check_import_data_error(page, allowed_error_count=expected_count - ready_count if expected_count is not None else None)
             # 先持久化导入阶段，报告失败时不执行点击。
             if before_import:
                 await before_import()
             operation = "点击导入并等待导入成功"
             import_started = True
             await import_button.click()
-            await wait_import_result(page, success, check_stop)
+            await wait_import_result(page, success, check_stop, expected_count - ready_count if expected_count is not None else None)
             errors = page.get_by_role("alert").filter(has_text=re.compile(r"error|failed|invalid|失败|错误", re.I))
             if await errors.count() and await errors.first.is_visible():
                 raise RuntimeError("平台同时返回错误，请人工核对本次导入结果")
