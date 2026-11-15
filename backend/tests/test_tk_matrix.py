@@ -798,6 +798,61 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertIsNone(changed.json()['sync_at'])
         self.assertEqual(self.request('GET','/hub-v5/environments').json()['total'],0)
 
+    def local_request(self, method, path, agent=1, uid=1, **kwargs):
+        return self.client.request(method, '/hub-v5'+path, headers={
+            'Authorization':f'Bearer {self.tokens[uid]}',
+            'X-Matrix-Install-UUID':str(__import__('uuid').UUID(int=agent))}, **kwargs)
+
+    def test_local_device_limits_lists_metrics_exports_and_commands(self):
+        other=self.sync(2,[{'container_code':'other-pc','name':'另一台电脑','group_name':'其他分组','site':'MY'}])[0]
+        own,_=self.make_run()
+        foreign,_=self.make_run(plan=self.plan(agent=2,environment_ids=[other]))
+        response=self.local_request('GET','/local-device')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['id'],1)
+        self.assertEqual([d['id'] for d in self.local_request('GET','/agents').json()],[1])
+        envs=self.local_request('GET','/environments').json()
+        self.assertEqual([e['id'] for e in envs['items']],[self.env])
+        self.assertEqual(envs['groups'],['分组A'])
+        self.assertEqual(self.local_request('GET','/shops/metrics').json()['total'],1)
+        records=list(csv.reader(io.StringIO(self.local_request('GET','/exports').text.lstrip('\ufeff'))))
+        self.assertEqual(len(records),2)
+        self.assertNotIn('另一台电脑',str(records))
+        self.assertEqual([r['id'] for r in self.local_request('GET','/runs').json()['items']],[own['id']])
+        self.assertEqual(self.local_request('GET',f"/runs/{foreign['id']}").status_code,404)
+        self.assertTrue(all(p['agent_id']==1 for p in self.local_request('GET','/plans').json()))
+        self.assertEqual(self.local_request('GET','/environments?agent_id=2').json()['total'],0)
+        self.assertEqual(self.local_request('POST','/agents/2/commands',json={'kind':'refresh'}).status_code,404)
+        self.assertEqual(self.local_request('POST','/agents/1/commands',json={'kind':'refresh'}).status_code,200)
+
+    def test_local_device_rejects_other_accounts_unknown_and_revoked_installations(self):
+        for agent,uid in ((1,2),(3,1),(999,1)):
+            response=self.local_request('GET','/local-device',agent=agent,uid=uid)
+            self.assertEqual(response.status_code,403,response.text)
+        with self.sessions() as db:
+            db.get(HubAgent,1).is_active=False;db.commit()
+        self.assertEqual(self.local_request('GET','/environments').status_code,403)
+        self.assertEqual(self.request('GET','/hub-v5/local-device').status_code,422)
+
+    def test_local_device_without_environments_never_falls_back_to_another_computer(self):
+        listed=self.local_request('GET','/environments',agent=2).json()
+        self.assertEqual((listed['total'],listed['items'],listed['groups']),(0,[],[]))
+        self.assertEqual(self.local_request('GET','/shops/metrics',agent=2).json()['total'],0)
+        self.assertEqual(self.request('GET','/hub-v5/environments').json()['total'],1)
+
+    def test_local_device_executes_shared_environment_on_this_computer_only(self):
+        self.sync(2,[{'container_code':'env-1','name':'共享环境','site':'MY'}])
+        payload={'tasks':['shop.collect'],'environment_ids':[self.env]}
+        scoped=self.local_request('POST','/manual/preview',agent=2,json=payload)
+        self.assertEqual(scoped.status_code,200,scoped.text)
+        self.assertEqual([b['agent_id'] for b in scoped.json()['batches']],[2])
+        other=self.request('POST','/hub-v5/manual/preview',json=payload).json()['batches'][0]
+        self.assertEqual(other['agent_id'],1)
+        response=self.client.post('/hub-v5/manual/runs',headers={'Authorization':f'Bearer {self.tokens[1]}',
+            'X-Matrix-Install-UUID':str(__import__('uuid').UUID(int=2)),'Idempotency-Key':'local-device-replay'},
+            json={'previews':[{'preview_token':other['preview_token'],'expected_revision':other['revision']}]})
+        self.assertEqual(response.status_code,404,response.text)
+
     def test_reauthorization_preserves_installation_only_after_previous_grant_is_revoked(self):
         self.agent_tokens[4]='d'*48
         with self.sessions() as db:

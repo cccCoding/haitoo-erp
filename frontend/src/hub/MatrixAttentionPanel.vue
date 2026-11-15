@@ -2,10 +2,10 @@
 import {ref,computed,onMounted,onUnmounted,watch} from 'vue'
 import axios from 'axios'
 import {matrixRequestError} from './matrix'
-const props=defineProps<{token:string;itemId:number;renewalId?:number}>()
+const props=defineProps<{token:string;installUuid?:string;itemId:number;renewalId?:number}>()
 const emit=defineEmits<{changed:[];close:[];unauthorized:[]}>()
 const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8000'})
-const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
+const auth=()=>({headers:{Authorization:`Bearer ${props.token}`,...(props.installUuid?{'X-Matrix-Install-UUID':props.installUuid}:{})}})
 const platformNotice=ref('')
 const info=ref<any>(null),error=ref(''),busy=ref(false),manual=ref(false),choice=ref<any>(null)
 const pending=computed(()=>['queued','running'].includes(info.value?.state))

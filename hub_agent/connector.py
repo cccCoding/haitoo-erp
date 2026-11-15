@@ -1,5 +1,6 @@
 """连接器的回环健康探测；不提供本机网页、登录或业务接口。"""
 from aiohttp import web
+from uuid import UUID
 
 
 class ERPRequestError(RuntimeError):
@@ -34,7 +35,12 @@ class ConnectorServer:
         return app
 
     async def health(self, request):
-        return web.json_response({"application": "haitoo-hub-agent", "protocol": 5, "mode": "connector", "status": "ready"})
+        result = {"application": "haitoo-hub-agent", "protocol": 5, "mode": "connector", "status": "ready"}
+        try:
+            result["install_uuid"] = str(UUID(self.state["install_uuid"]))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
+        return web.json_response(result)
 
     async def preflight(self, request):
         if request.headers.get("Access-Control-Request-Method") != "GET" or request.headers.get("Access-Control-Request-Headers"):

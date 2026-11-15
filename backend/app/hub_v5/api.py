@@ -2,6 +2,7 @@
 import csv
 import io
 import secrets
+from uuid import UUID
 from urllib.parse import quote
 from decimal import Decimal
 from datetime import datetime, timedelta
@@ -28,8 +29,18 @@ def internal_actor(actor=Depends(current_user), db=Depends(get_db)):
     return actor
 
 
-def matrix_user(actor=Depends(internal_actor), db=Depends(get_db)):
+def matrix_user(request: Request, actor=Depends(internal_actor), db=Depends(get_db)):
     permissions.require_access(db, actor)
+    db.info.pop("matrix_local_agent_id", None)
+    identity = request.headers.get("X-Matrix-Install-UUID")
+    if identity is not None:
+        try: identity = str(UUID(identity))
+        except ValueError: s.fail("本机连接器身份无效，请重启连接器", 422)
+        agent = db.scalar(select(HubAgent).join(MatrixDevice, MatrixDevice.agent_id == HubAgent.id).where(
+            MatrixDevice.install_uuid == identity, HubAgent.company_id == actor.company_id,
+            HubAgent.user_id == actor.id, HubAgent.is_active.is_(True)))
+        if not agent: s.fail("本机连接器尚未绑定当前账号，或尚未完成首次心跳，请核对授权", 403)
+        db.info["matrix_local_agent_id"] = agent.id
     return actor
 
 
@@ -72,7 +83,16 @@ def set_config(payload: CompanyInput, actor=Depends(matrix_user), db=Depends(get
 def agents(actor=Depends(matrix_user), db=Depends(get_db)):
     query = select(HubAgent).where(HubAgent.company_id == actor.company_id)
     query = query.where(HubAgent.user_id == actor.id)
+    if db.info.get("matrix_local_agent_id"):
+        query = query.where(HubAgent.id == db.info["matrix_local_agent_id"])
     return [s.device_view(db, a) for a in db.scalars(query.order_by(HubAgent.name))]
+
+
+@router.get("/local-device")
+def local_device(actor=Depends(matrix_user), db=Depends(get_db)):
+    identity = db.info.get("matrix_local_agent_id")
+    if not identity: s.fail("请先启动并识别本机连接器", 422)
+    return s.device_view(db, db.get(HubAgent, identity))
 
 
 @router.get("/agent/config")
@@ -124,6 +144,7 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
 @router.put("/agents/{identity}/connection")
 def set_connection(identity: int, payload: ConnectionInput, actor=Depends(matrix_user), db=Depends(get_db)):
     s.guard(db, actor.company_id)
+    s.require_local_agent(db, identity)
     agent = db.get(HubAgent, identity)
     if not agent or not agent.is_active or agent.company_id != actor.company_id or not getattr(actor, "platform_management", False) and agent.user_id != actor.id:
         s.fail("设备不存在", 404)
@@ -145,6 +166,7 @@ def set_connection(identity: int, payload: ConnectionInput, actor=Depends(matrix
 @router.post("/agents/{identity}/commands")
 def device_command(identity: int, payload: DeviceCommand, actor=Depends(matrix_user), db=Depends(get_db)):
     s.guard(db, actor.company_id)
+    s.require_local_agent(db, identity)
     agent = db.get(HubAgent, identity)
     if not agent or agent.company_id != actor.company_id or not getattr(actor, "platform_management", False) and agent.user_id != actor.id: s.fail("设备不存在", 404)
     device = db.get(MatrixDevice, identity)
@@ -247,6 +269,7 @@ def sync_commit(identity: int, agent=Depends(agent_auth), db=Depends(get_db)):
 
 @router.get("/plan-environments")
 def plan_environments(agent_id: int = Query(gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+    s.require_local_agent(db, agent_id)
     agent = db.get(HubAgent, agent_id)
     if not agent or agent.company_id != actor.company_id or agent.user_id != actor.id or not agent.is_active:
         s.fail("请选择自己的执行设备", 422)
@@ -360,6 +383,7 @@ def operation_run(identity: int, payload: RunInput, request: Request, actor=Depe
 def plans(actor=Depends(matrix_user), db=Depends(get_db)):
     result=[]
     for plan in db.scalars(select(MatrixPlan).where(MatrixPlan.company_id == actor.company_id, MatrixPlan.owner_id == actor.id, MatrixPlan.deleted.is_(False)).order_by(MatrixPlan.id)):
+        if db.info.get("matrix_local_agent_id") and plan.agent_id != db.info["matrix_local_agent_id"]: continue
         fire=db.scalar(select(MatrixFire).where(MatrixFire.plan_id==plan.id).order_by(MatrixFire.fire_at.desc()).limit(1))
         operation = s.get_operation(db, actor, plan.config["operation_id"])
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
@@ -413,6 +437,8 @@ def history_items(db, actor, environment_id):
 def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=50), environment_id: int | None = Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
     query = select(MatrixRun).where(MatrixRun.company_id == actor.company_id)
     query=query.where(MatrixRun.owner_id == actor.id)
+    if db.info.get("matrix_local_agent_id"):
+        query=query.where(MatrixRun.agent_id == db.info["matrix_local_agent_id"])
     item_ids = history_items(db, actor, environment_id) if environment_id else None
     if item_ids is not None:
         query = query.where(MatrixRun.id.in_(select(MatrixItem.run_id).where(MatrixItem.id.in_(item_ids))))

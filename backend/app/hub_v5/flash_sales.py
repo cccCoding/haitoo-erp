@@ -287,6 +287,7 @@ def environment_activities(db,actor,identity,status="",start=None,end=None,page=
     allowed=set(db.scalars(candidate_query(db,actor,apply_dates=False).where(Activity.id.in_([a.id for a in values])).with_only_columns(Activity.id)))
     renewals={r.activity_id:r for r in db.scalars(select(Renewal).where(Renewal.activity_id.in_([a.id for a in values])))}
     active=db.scalar(select(MatrixItem).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,
+        MatrixRun.agent_id==db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
         MatrixItem.environment_id==identity,MatrixRun.owner_id==actor.id,MatrixItem.status.in_(["queued","running"])).order_by(MatrixItem.id.desc()).limit(1))
     return {"environment":{"id":env.id,"name":env.name,"container_code":env.container_code,"site":env.override_site or env.observed_site},
         "snapshot":{"observed_at":s.instant(snapshot.observed_at),"count":snapshot.activity_count,"timezone":"Asia/Kuala_Lumpur"} if snapshot else None,
@@ -308,6 +309,7 @@ def sync_environment(db,actor,identity,key):
         return s.run_view(db,previous)
     # 多次点击不同幂等键也复用同环境未结束的只读同步。
     for active in db.scalars(select(MatrixRun).join(MatrixItem,MatrixItem.run_id==MatrixRun.id).where(MatrixRun.company_id==actor.company_id,
+            MatrixRun.agent_id==db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
             MatrixRun.owner_id==actor.id,MatrixItem.environment_id==identity,MatrixItem.status.in_(["queued","running"]))):
         if active.frozen['config']['tasks']==[COLLECT_TASK]:return s.run_view(db,active)
     preview=s.manual_preview(db,actor,ManualPreviewInput(tasks=[COLLECT_TASK],environment_ids=[identity]))

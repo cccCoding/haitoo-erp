@@ -15,7 +15,7 @@ export function healthState(value: unknown): LocalAgentState {
   return body.application === 'haitoo-hub-agent' && body.protocol === 5 && body.mode === 'connector' ? 'ready' : 'legacy'
 }
 
-export async function probeLocalAgent(signal?: AbortSignal, request: typeof fetch = fetch): Promise<LocalAgentState> {
+async function localHealth(signal?: AbortSignal, request: typeof fetch = fetch): Promise<unknown> {
   const controller = new AbortController()
   const abort = () => controller.abort()
   if (signal?.aborted) controller.abort()
@@ -26,11 +26,22 @@ export async function probeLocalAgent(signal?: AbortSignal, request: typeof fetc
       method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
       redirect: 'error', signal: controller.signal,
     })
-    return response.ok ? healthState(await response.json()) : 'unreachable'
+    return response.ok ? await response.json() : null
   } catch {
-    return 'unreachable'
+    return null
   } finally {
     clearTimeout(timeout)
     signal?.removeEventListener('abort', abort)
   }
+}
+
+export async function probeLocalAgent(signal?: AbortSignal, request: typeof fetch = fetch): Promise<LocalAgentState> {
+  return healthState(await localHealth(signal, request))
+}
+
+export async function localInstallIdentity(signal?: AbortSignal, request: typeof fetch = fetch): Promise<string | null> {
+  const health = await localHealth(signal, request)
+  if (healthState(health) !== 'ready') return null
+  const identity = (health as Record<string, unknown>).install_uuid
+  return typeof identity === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identity) ? identity.toLowerCase() : null
 }

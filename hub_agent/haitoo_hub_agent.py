@@ -743,6 +743,7 @@ class AgentRuntime:
         self.last_sync_attempt = 0
         self.import_possible = False
         self.matrix = MatrixRuntime(self, APP_SUPPORT_PATH / "matrix", save_config, upload_and_import)
+        self.state["install_uuid"] = self.matrix.install_uuid
         self.connector = ConnectorServer(self.state, PORTAL_URL, port=STATUS_PORT)
 
     async def abort_task(self, task_id):

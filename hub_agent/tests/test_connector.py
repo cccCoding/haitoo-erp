@@ -40,6 +40,14 @@ class ConnectorHealthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers['Access-Control-Allow-Private-Network'], 'true')
         self.assertEqual((await self.client.options('/health', headers={'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization'})).status, 403)
 
+    async def test_health_exposes_only_public_install_identity(self):
+        identity = '00000000-0000-0000-0000-000000000001'
+        self.connector.state.update(install_uuid=identity, agent_token='private', user={'id': 9})
+        response = await self.client.get('/health')
+        body = await response.json()
+        self.assertEqual(body.pop('install_uuid'), identity)
+        self.assertEqual(set(body), {'application', 'protocol', 'mode', 'status'})
+
 
 class ConnectorSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfigured_connector_registers_and_pulls_identity_from_erp(self):

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {healthState,probeLocalAgent,LOCAL_AGENT_URL,localAgentUrl} from '../src/hub/local-agent.ts'
+import {healthState,probeLocalAgent,LOCAL_AGENT_URL,localAgentUrl,localInstallIdentity} from '../src/hub/local-agent.ts'
 
 test('probe selects the port for the configured ERP environment',()=>{
   for (const host of ['localhost','127.0.0.1','[::1]']) assert.equal(localAgentUrl(`http://${host}:8001`),'http://127.0.0.1:45680')
@@ -29,4 +29,16 @@ test('probe can be cancelled when page is unmounted',async()=>{
   assert.equal(await probeLocalAgent(abort.signal,async(_,options)=>{
     assert.equal(options.signal.aborted,true);throw new DOMException('aborted','AbortError')
   }),'unreachable')
+})
+test('local device identification fails closed for old, malformed or unavailable connectors',async()=>{
+  const identity='00000000-0000-0000-0000-000000000001'
+  const health={status:'ready',application:'haitoo-hub-agent',protocol:5,mode:'connector'}
+  const request=body=>async(_,options)=>{
+    assert.equal(options.credentials,'omit')
+    assert.equal(options.headers,undefined)
+    return new Response(JSON.stringify(body))
+  }
+  assert.equal(await localInstallIdentity(undefined,request({...health,install_uuid:identity})),identity)
+  for(const body of [health,{...health,install_uuid:'bad'},{install_uuid:identity}])assert.equal(await localInstallIdentity(undefined,request(body)),null)
+  assert.equal(await localInstallIdentity(undefined,async()=>{throw Error('offline')}),null)
 })

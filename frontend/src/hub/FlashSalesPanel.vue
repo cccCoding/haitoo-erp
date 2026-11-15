@@ -4,14 +4,14 @@ import axios from 'axios'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {display,label} from './matrix'
 import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
-const props=defineProps<{token:string;itemId:number|null;canManage:boolean;readOnly?:boolean;environment?:any|null}>()
+const props=defineProps<{token:string;installUuid?:string;itemId:number|null;canManage:boolean;readOnly?:boolean;environment?:any|null}>()
 const emit=defineEmits<{'close-item':[];'close-store':[];changed:[];unauthorized:[]}>()
 const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8000'})
 api.interceptors.request.use(config=>{
  if(props.readOnly&&(config.method||'get').toLowerCase()!=='get')throw {response:{status:403,data:{detail:'用户视角仅支持只读查看矩阵内容'}}}
  return config
 })
-const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
+const auth=()=>({headers:{Authorization:`Bearer ${props.token}`,...(props.installUuid?{'X-Matrix-Install-UUID':props.installUuid}:{})}})
 const open=ref(false),busy=ref(false),loading=ref(false),error=ref(''),notice=ref('')
 const activities=ref<any[]>([]),details=ref<any[]>([]),selected=ref<number[]>([]),unread=ref(0),unreadStores=ref(0),total=ref(0),page=ref(1)
 const start=ref(''),end=ref(''),preview=ref<any>(null),key=ref(''),resolving=ref<any>(null)
@@ -78,7 +78,7 @@ onUnmounted(()=>{disposed=true;++request;++detailRequest;++reminderRequest;if(ti
 <p>旧活动已结束时，取消处理不会恢复旧活动。未知操作结果须先核对平台，禁止直接重复发布。</p>
 <div class="fs-table"><table><thead><tr><th>原活动 / ID</th><th>阶段</th><th>新活动 ID</th><th>新起止时间</th><th>处理记录</th><th>操作</th></tr></thead><tbody><tr v-for="r in details" :key="r.id"><td>{{r.name}}<small>{{r.external_id}}</small><small>原到期 {{time(r.original_ends_at)}}</small></td><td>{{label('flash_'+r.stage)}}<small v-if="r.terminated" class="error">旧活动已结束</small></td><td>{{r.new_activity_id||'—'}}</td><td>{{time(r.starts_at)}}<small>{{time(r.ends_at)}}</small></td><td>{{r.error||r.evidence||'—'}}</td><td><button v-if="canManage&&r.stage!=='published'" :disabled="busy" @click="resolve(r)">处理问题</button></td></tr></tbody></table></div>
 <p v-if="!details.length">暂无已保存的活动续期记录。</p>
-<MatrixAttentionPanel v-if="resolving&&itemId!==null" :key="resolving.id" :token="token" :item-id="itemId" :renewal-id="resolving.id" @changed="resolutionChanged" @close="resolving=null" @unauthorized="emit('unauthorized')"/>
+<MatrixAttentionPanel :install-uuid="installUuid" v-if="resolving&&itemId!==null" :key="resolving.id" :token="token" :item-id="itemId" :renewal-id="resolving.id" @changed="resolutionChanged" @close="resolving=null" @unauthorized="emit('unauthorized')"/>
 </template>
 <template v-else-if="preview"><p>将创建独立续期运行，仅复制本次选择的 {{selected.length}} 个已到期活动，新活动持续 72 小时。</p><p v-for="(message,i) in preview.errors" :key="i" class="error">{{message}}</p><section v-for="b in preview.batches" :key="b.agent_id"><b>设备 #{{b.agent_id}}</b><p>{{b.environments.map((e:any)=>e.name).join('、')}}</p></section><div class="fs-actions"><button :disabled="busy" @click="preview=null">返回选择</button><button class="primary" :disabled="busy||!!preview.errors.length" @click="execute">确认创建续期运行</button></div></template>
 <template v-else>

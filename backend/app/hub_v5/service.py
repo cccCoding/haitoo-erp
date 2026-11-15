@@ -32,6 +32,12 @@ def fail(message, status=409):
     raise HTTPException(status, message)
 
 
+def require_local_agent(db, agent_id):
+    current = db.info.get("matrix_local_agent_id")
+    if current and current != agent_id:
+        fail("该设备不是当前电脑的连接器", 404)
+
+
 def guard(db, company_id):
     transaction = db.get_transaction()
     # 鉴权的普通读可能已建立MySQL快照；首次写锁前结束它。嵌套服务调用保留事务。
@@ -72,6 +78,7 @@ def owned(db, model, identity, actor, owner_field=None):
         fail("记录不存在", 404)
     if owner_field and getattr(row, owner_field) != actor.id:
         fail("记录不存在", 404)
+    if model in (MatrixPlan, MatrixRun): require_local_agent(db, row.agent_id)
     return row
 
 
@@ -95,6 +102,8 @@ def accessible_ids(db, actor, agent_id=None):
     query = select(MatrixAccess.environment_id).join(HubAgent, HubAgent.id == MatrixAccess.agent_id).where(
         MatrixAccess.available.is_(True), HubAgent.company_id == actor.company_id, HubAgent.is_active.is_(True))
     query = query.where(HubAgent.user_id == actor.id)
+    if db.info.get("matrix_local_agent_id"):
+        query = query.where(HubAgent.id == db.info["matrix_local_agent_id"])
     if agent_id:
         query = query.where(HubAgent.id == agent_id)
     return query
@@ -173,8 +182,10 @@ def env_view(db, env, actor):
     from .collections import snapshot_view
     agents = db.scalars(select(HubAgent).join(MatrixAccess, MatrixAccess.agent_id == HubAgent.id).where(MatrixAccess.environment_id == env.id,
         MatrixAccess.available.is_(True), HubAgent.company_id == actor.company_id, HubAgent.is_active.is_(True),
-        HubAgent.user_id == actor.id)).all()
+        HubAgent.user_id == actor.id,
+        HubAgent.id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True)).all()
     item = db.scalar(select(MatrixItem).where(MatrixItem.environment_id == env.id,
+        MatrixItem.agent_id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
         MatrixItem.run_id.in_(select(MatrixRun.id).where(MatrixRun.owner_id == actor.id))).order_by(MatrixItem.id.desc()).limit(1))
     shop = db.get(MatrixShop, env.shop_id) if env.shop_id else None
     snap = own_snapshot(db, actor, shop.id) if shop else None
@@ -265,6 +276,7 @@ def save_plan(db, actor, payload, identity=None):
     operation = get_operation(db, actor, payload.operation_id)
     validate_operation(db, actor, operation.config)
     agent = db.get(HubAgent, payload.agent_id)
+    require_local_agent(db, payload.agent_id)
     device = db.get(MatrixDevice, payload.agent_id)
     if not agent or agent.company_id != actor.company_id or agent.user_id != actor.id or not agent.is_active or not device:
         fail("请选择自己已注册协议5的设备", 422)
@@ -312,6 +324,7 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     revision = plan.revision if plan else operation.revision if operation else 1
     permissions.require_tasks(db, actor, config["tasks"])
     agent_id = plan.agent_id if plan else manual_agent_id or payload.agent_id
+    require_local_agent(db, agent_id)
     device = db.get(MatrixDevice, agent_id)
     agent = db.get(HubAgent, agent_id)
     if not device or not agent or not agent.is_active or agent.company_id != actor.company_id or agent.user_id != actor.id: fail("设备授权已变更")
@@ -368,6 +381,7 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     request_hash = digest({"plan_id": plan_id, "operation_id": operation_id, "context": request_context, **payload.model_dump()})
     previous = db.scalar(select(MatrixRun).where(MatrixRun.company_id == actor.company_id, MatrixRun.owner_id == actor.id, MatrixRun.idempotency_key == key))
     if previous:
+        require_local_agent(db, previous.agent_id)
         if previous.request_hash != request_hash: fail("幂等键已用于不同请求")
         return run_view(db, previous)
     plan = owned(db, MatrixPlan, plan_id, actor, "owner_id") if plan_id else None
@@ -379,6 +393,7 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     permissions.require_tasks(db, actor, pv.payload["config"]["tasks"])
     if pv.payload["errors"]: fail("预览包含阻止项", 422)
     agent = db.get(HubAgent, pv.payload["agent_id"]); device = db.get(MatrixDevice, pv.payload["agent_id"])
+    require_local_agent(db, pv.payload["agent_id"])
     if not agent or not agent.is_active or agent.user_id != actor.id or not device: fail("设备授权已变更")
     if "listing.catalog" in pv.payload["config"]["tasks"]: enabled(db, actor.company_id, True)
     for target in pv.payload["environments"]:
@@ -416,6 +431,8 @@ def manual_preview(db, actor, payload, selected_flash_ids=None):
     now = utcnow()
     for env in envs:
         choices = [(access, agent, device) for access, agent, device in candidates if access.environment_id==env.id and device.hub_identity==env.hub_identity]
+        if db.info.get("matrix_local_agent_id"):
+            choices = [choice for choice in choices if choice[1].id == db.info["matrix_local_agent_id"]]
         if not choices: fail(f"{env.name}：没有自己已授权且可访问此环境的设备，请同步环境", 422)
         site = env.override_site or env.observed_site
         def rank(choice):
@@ -447,6 +464,7 @@ def run_access(db, actor, identity, manage=False):
 
 
 def run_view(db, run, item_ids=None):
+    require_local_agent(db, run.agent_id)
     query = select(MatrixItem).where(MatrixItem.run_id == run.id)
     if item_ids is not None: query = query.where(MatrixItem.id.in_(item_ids))
     items = db.scalars(query.order_by(MatrixItem.id)).all()
