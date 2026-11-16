@@ -56,9 +56,11 @@ test('traffic cards preserve unknown totals and explicit zero',()=>{
  assert.equal(windowBuckets([{site:'MY',impressions:0,clicks:0}],'ctr'),'—')
  assert.equal(windowBuckets([],'clicks'),'—')
 })
-test('traffic cards keep different date windows separate',()=>{
+test('traffic cards sum different date windows and calculate combined CTR',()=>{
  const windows=[{site:'MY',window_start:'2026-10-01',window_end:'2026-11-01',impressions:100,clicks:5},{site:'MY',window_start:'2026-10-02',window_end:'2026-11-02',impressions:200,clicks:20}]
- assert.equal(windowBuckets(windows,'clicks'),'[2026-10-01~2026-11-01] 5 · [2026-10-02~2026-11-02] 20')
+ assert.equal(windowBuckets(windows,'impressions'),'300')
+ assert.equal(windowBuckets(windows,'clicks'),'25')
+ assert.equal(windowBuckets(windows,'ctr'),'8.33%')
 })
 
 test('device readiness distinguishes member authorization from installed capabilities',()=>{

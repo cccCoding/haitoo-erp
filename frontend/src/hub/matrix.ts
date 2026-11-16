@@ -49,22 +49,12 @@ export function deviceSetup(device:MatrixDeviceStatus,config:{enabled:boolean;li
  return result('ready','基础连接已就绪','可在环境列表选择环境并创建方案，实际执行以预览校验为准。',true)
 }
 export function windowBuckets(windows:any[]=[],field:'impressions'|'clicks'|'ctr'){
- const groups=new Map<string,any[]>()
- for(const window of windows){
-  const key=`${window.window_start||''}|${window.window_end||''}`
-  const values=groups.get(key)||[]
-  values.push(window)
-  groups.set(key,values)
- }
- return [...groups.values()].map(values=>{
-  const covered=values.filter(value=>value.impressions!=null&&value.clicks!=null)
+  const covered=windows.filter(value=>value.impressions!=null&&value.clicks!=null)
   const impressions=covered.reduce((sum,value)=>sum+value.impressions,0)
   const clicks=covered.reduce((sum,value)=>sum+value.clicks,0)
   const totals={impressions:covered.length?impressions:null,clicks:covered.length?clicks:null,ctr:impressions>0?clicks/impressions:null}
   const value=totals[field]
-  const prefix=groups.size>1?`[${values[0].window_start?.slice(0,10)}~${values[0].window_end?.slice(0,10)}] `:''
-  return prefix+(field==='ctr'?percent(value):display(value))
- }).join(' · ')||'—'
+  return field==='ctr'?percent(value):display(value)
 }
 
 // 按连续步骤分组，保留重试、重复步骤和不同店铺之间的时间顺序。
