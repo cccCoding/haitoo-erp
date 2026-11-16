@@ -91,6 +91,18 @@ class AdminMatrixDiagnosticsTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(self.request('GET','/admin/matrix/companies/1/runs?status=invalid',uid=8).status_code,422)
         self.assertEqual(self.request('GET','/admin/matrix/companies/1/fires?start=2026-11-16&end=2026-11-15',uid=8).status_code,422)
 
+    def test_run_environment_names_preserve_snapshot_and_fall_back_for_legacy_items(self):
+        self.seed_diagnostics()
+        with self.sessions() as db:
+            db.get(MatrixEnvironment,101).name='后来改过的环境名称'
+            db.add(MatrixEnvironment(id=301,company_id=1,hub_identity='team',container_code='second-env',name='第二个执行环境'))
+            db.add(MatrixItem(id=301,company_id=1,run_id=101,environment_id=301,agent_id=101,status='failed',stage='collect'))
+            db.commit()
+        run=self.get('runs?run_id=101')['items'][0]
+        self.assertEqual(run['environments'],[{'id':101,'name':'环境101'},{'id':301,'name':'第二个执行环境'}])
+        self.assertEqual(run['environment_count'],2)
+        self.assertEqual(self.get('runs?unresolved=true')['items'][0]['environments'],run['environments'])
+
     def test_fire_history_preserves_plan_revision_reason_and_missing_legacy_evidence(self):
         self.seed_diagnostics()
         data = self.get('fires')

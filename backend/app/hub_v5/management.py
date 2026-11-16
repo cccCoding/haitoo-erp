@@ -286,6 +286,16 @@ def diagnostic_runs(db, actor, start=None, end=None, user_id=None, agent_id=None
     ordered = query.order_by(MatrixRun.created_at.asc(), MatrixRun.id.asc()) if unresolved else query.order_by(MatrixRun.id.desc())
     ids = list(db.scalars(ordered.offset((page-1)*page_size).limit(page_size)))
     records = {r.id:r for r in db.scalars(select(MatrixRun).where(MatrixRun.company_id == actor.company_id, MatrixRun.id.in_(ids)))}
+    environments = defaultdict(list)
+    environment_rows = db.execute(select(MatrixItem.run_id, MatrixItem.environment_id, MatrixEnvironment.name,
+        MatrixEnvironment.container_code).outerjoin(MatrixEnvironment,
+        (MatrixEnvironment.id == MatrixItem.environment_id) & (MatrixEnvironment.company_id == actor.company_id)
+    ).where(MatrixItem.company_id == actor.company_id, MatrixItem.run_id.in_(ids)).order_by(MatrixItem.id))
+    frozen_names = {identity:{env['id']:env for env in run.frozen.get('environments', [])} for identity,run in records.items()}
+    for run_id, environment_id, name, container_code in environment_rows:
+        frozen = frozen_names[run_id].get(environment_id, {})
+        environments[run_id].append({"id":environment_id,
+            "name":frozen.get('name') or name or frozen.get('container_code') or container_code or f"环境 #{environment_id}"})
     counts = dict(db.execute(select(MatrixItem.run_id, func.count()).where(MatrixItem.company_id == actor.company_id,
         MatrixItem.run_id.in_(ids)).group_by(MatrixItem.run_id)).all())
     attention = dict(db.execute(select(MatrixItem.run_id, func.count()).where(MatrixItem.company_id == actor.company_id,
@@ -302,6 +312,7 @@ def diagnostic_runs(db, actor, start=None, end=None, user_id=None, agent_id=None
             "device_name":agents.get(run.agent_id), "plan_id":run.plan_id, "plan_name":version.payload.get('name') if version else None,
             "tasks":run.frozen.get('config', {}).get('tasks', []), "status":run.status, "created_at":s.instant(run.created_at),
             "completed_at":s.instant(run.completed_at), "environment_count":counts.get(identity, 0),
+            "environments":environments.get(identity, []),
             "attention_count":attention.get(identity, 0), "issue":issue.error or ('等待安全验证' if issue.stage == 'waiting_verification' else '等待人工核对平台结果') if issue else None,
             "issue_item_id":issue.id if issue else None})
     return {"items":items, "total":total, "page":page, "page_size":page_size, "as_of":s.instant(s.utcnow())}
