@@ -4,9 +4,7 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
-import sys
 import time
 import uuid
 from contextlib import suppress
@@ -15,10 +13,9 @@ from urllib.parse import urlsplit,parse_qs
 import httpx
 from playwright.async_api import async_playwright
 from hubstudio import HubstudioClient
-from runtime_settings import validate_erp_url
 from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
-from plugins import tiktok, flash_sales  # 正式能力由签名插件开放；源码回环调试可使用内置秒杀实现。
+from plugins import tiktok, flash_sales
 
 logger=logging.getLogger(__name__)
 
@@ -62,16 +59,6 @@ class MatrixRuntime:
 
     def journal(self):return self.root/'journal'/f"{self.claim['item']['id']}.json"
 
-    def local_flash_debug(self):
-        """只对显式开启本机调试的源码进程开放；以实际客户端地址为准。"""
-        if os.environ.get('HAITOO_LOCAL_DEBUG')!='1' or getattr(sys,'frozen',False):return False
-        endpoint=getattr(self.client,'base_url',None)
-        if not isinstance(endpoint,str):return False
-        try:
-            parsed=urlsplit(validate_erp_url(endpoint,local_debug=True))
-        except (RuntimeError,ValueError):return False
-        return parsed.hostname in {'127.0.0.1','localhost','::1'}
-
     def adapter(self,task=None,site=None):
         if task is not None and site != 'MY':
             raise RuntimeError('当前仅支持马来西亚（MY）跨境店，请更新方案和连接器')
@@ -79,15 +66,14 @@ class MatrixRuntime:
         if task=='shop.collect':return tiktok
         if self.plugin and (task is None or site in self.plugin.CAPABILITIES.get(task,[])):
             return self.plugin
-        if task in {flash_sales.TASK,flash_sales.COLLECT_TASK} and self.local_flash_debug():return flash_sales
+        if task in {flash_sales.TASK,flash_sales.COLLECT_TASK}:return flash_sales
         if task is None or site in tiktok.CAPABILITIES.get(task,[]):return tiktok
         raise RuntimeError('当前连接器不支持此站点的任务，请更新连接器')
 
     def capabilities(self):
         capabilities={task:list(sites) for task,sites in tiktok.CAPABILITIES.items()}
-        if self.local_flash_debug():
-            capabilities[flash_sales.TASK]=['MY']
-            capabilities[flash_sales.COLLECT_TASK]=['MY']
+        capabilities[flash_sales.TASK]=['MY']
+        capabilities[flash_sales.COLLECT_TASK]=['MY']
         if self.plugin:
             for task,sites in self.plugin.CAPABILITIES.items():
                 if task=='shop.collect':continue

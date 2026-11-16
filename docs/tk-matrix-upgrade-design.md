@@ -184,7 +184,7 @@ macOS .app的entrypoint示例为HaitooHubAgent.app/Contents/MacOS/HaitooHubAgent
 
 新增只读任务能力 `promotion.flash_sale.collect`，连接器导出 `collect_flash_sales(page, site, config, rpc, check_stop, progress)`。同步按钮只创建此任务，不进入续期执行器，不预占续期台账。扫描完成后原子保存活动与环境级快照，页面轮询运行并更新缓存视图；关闭抽屉不取消后台同步。服务端校验环境访问、自己设备能力、有效租约及幂等请求，同环境未结束同步复用现有运行。只读任务不能上报终止、复制或发布阶段。
 
-新增接口 `GET /hub-v5/environments/{id}/flash-sales` 按当前权限读取店铺四种状态，`POST /hub-v5/environments/{id}/flash-sales/sync` 创建只读同步；原到期候选、选择预览、人工核对接口保留。源码回环调试同时声明续期和只读同步能力，正式签名插件需明确声明并实现各自能力。历史开始时间缺失不推断补值。
+新增接口 `GET /hub-v5/environments/{id}/flash-sales` 按当前权限读取店铺四种状态，`POST /hub-v5/environments/{id}/flash-sales/sync` 创建只读同步；原到期候选、选择预览、人工核对接口保留。源码与打包连接器均默认声明 MY 续期和只读同步能力，优先使用声明对应能力的签名插件，否则使用内置实现。历史开始时间缺失不推断补值。
 
 
 ## 待处理检查与按钮处理

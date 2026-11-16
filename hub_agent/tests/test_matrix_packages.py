@@ -110,48 +110,41 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             host=SimpleNamespace(config={},state={},client=None,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             for sites in ([],['MY'],['OTHER']):
                 host.config['matrix_collection_validation_sites']=sites
-                self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
+                self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
 
-    async def test_local_source_debug_exposes_flash_sale_only_for_actual_loopback_client(self):
+    async def test_builtin_flash_sales_work_for_source_and_packaged_remote_clients(self):
         from types import SimpleNamespace
         from matrix_runtime import MatrixRuntime
         from plugins import flash_sales
         with tempfile.TemporaryDirectory() as temp:
-            host=SimpleNamespace(config={},state={},client=SimpleNamespace(base_url='http://127.0.0.1:8001'),current_claim=None)
+            host=SimpleNamespace(config={},state={},client=SimpleNamespace(base_url='https://api.haitorok.com'),current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
-            with patch.dict('os.environ',{'HAITOO_LOCAL_DEBUG':'1'}),patch('sys.frozen',False,create=True):
-                for endpoint in ('http://127.0.0.1:8001','http://localhost:8001','http://[::1]:8001','https://localhost:8001'):
-                    host.client.base_url=endpoint
-                    self.assertEqual(runtime.capabilities()[flash_sales.TASK],['MY'])
-                    self.assertEqual(runtime.capabilities()[flash_sales.COLLECT_TASK],['MY'])
-                    self.assertIs(runtime.adapter(flash_sales.COLLECT_TASK,'MY'),flash_sales)
-                    self.assertIs(runtime.adapter(flash_sales.TASK,'MY'),flash_sales)
-                for endpoint in ('https://api.haitorok.com','http://127.0.0.1.attacker.invalid:8001','http://user@localhost:8001',None):
-                    host.client.base_url=endpoint
-                    self.assertNotIn(flash_sales.TASK,runtime.capabilities())
-                    with self.assertRaisesRegex(RuntimeError,'不支持'):runtime.adapter(flash_sales.TASK,'MY')
-                host.client.base_url='http://127.0.0.1:8001'
-                with patch('sys.frozen',True,create=True):self.assertNotIn(flash_sales.TASK,runtime.capabilities())
-                with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter(flash_sales.TASK,'ID')
-                plugin=SimpleNamespace(CAPABILITIES={flash_sales.TASK:['MY']})
-                runtime.plugin=plugin
-                self.assertIs(runtime.adapter(flash_sales.TASK,'MY'),plugin)
-                runtime.plugin=None
-            with patch.dict('os.environ',{'HAITOO_LOCAL_DEBUG':'0'}):
-                self.assertNotIn(flash_sales.TASK,runtime.capabilities())
+            for frozen in (False,True):
+                for debug in ('0','1'):
+                    with self.subTest(frozen=frozen,debug=debug),patch.dict('os.environ',{'HAITOO_LOCAL_DEBUG':debug}),patch('sys.frozen',frozen,create=True):
+                        for task in (flash_sales.TASK,flash_sales.COLLECT_TASK):
+                            self.assertEqual(runtime.capabilities()[task],['MY'])
+                            self.assertIs(runtime.adapter(task,'MY'),flash_sales)
+                            with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter(task,'ID')
+            # 旧插件仅声明续期时，同步仍由内置实现提供。
+            plugin=SimpleNamespace(CAPABILITIES={flash_sales.TASK:['MY']})
+            runtime.plugin=plugin
+            self.assertIs(runtime.adapter(flash_sales.TASK,'MY'),plugin)
+            self.assertIs(runtime.adapter(flash_sales.COLLECT_TASK,'MY'),flash_sales)
+            self.assertEqual(runtime.capabilities()[flash_sales.COLLECT_TASK],['MY'])
 
-    async def test_local_debug_heartbeat_reports_flash_sale_capability(self):
+    async def test_production_heartbeat_reports_builtin_flash_sales_without_plugin(self):
         from types import SimpleNamespace
         from matrix_runtime import MatrixRuntime
         from plugins import flash_sales
         with tempfile.TemporaryDirectory() as temp:
-            client=SimpleNamespace(base_url='http://127.0.0.1:8001',post=AsyncMock(return_value={'enabled':True,'paused':False,'hub_identity':'team'}))
+            client=SimpleNamespace(base_url='https://api.haitorok.com',post=AsyncMock(return_value={'enabled':True,'paused':False,'hub_identity':'team'}))
             host=SimpleNamespace(config={'matrix_hub_identity':'team'},state={'hub_connected':True},client=client,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
-            with patch.dict('os.environ',{'HAITOO_LOCAL_DEBUG':'1'}),patch('sys.frozen',False,create=True),patch('matrix_runtime.load_plugin',return_value=None),patch('matrix_runtime.keys',return_value={}):
+            with patch.dict('os.environ',{'HAITOO_LOCAL_DEBUG':'0'}),patch('sys.frozen',True,create=True),patch('matrix_runtime.load_plugin',return_value=None),patch('matrix_runtime.keys',return_value={}):
                 await runtime.heartbeat(process_commands=False)
             payload=client.post.await_args.kwargs['json']
             self.assertEqual(payload['capabilities'][flash_sales.TASK],['MY'])
@@ -166,14 +159,14 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             host=SimpleNamespace(config={},state={},client=None,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
             runtime.plugin=SimpleNamespace(CAPABILITIES={'shop.collect':['MY'],'listing.catalog':['MY']})
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('shop.collect','MY'),tiktok)
             with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter('shop.collect','ID')
             self.assertIs(runtime.adapter('listing.catalog','MY'),runtime.plugin)
             with self.assertRaisesRegex(RuntimeError,'仅支持'):runtime.adapter('listing.catalog','ID')
             self.assertEqual(tiktok.CAPABILITIES,{'shop.collect':['MY'],'listing.catalog':['MY']})
             runtime.plugin=SimpleNamespace(CAPABILITIES={'listing.catalog':[]})
-            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
+            self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('listing.catalog','MY'),tiktok)
 
     async def test_heartbeat_reports_builtin_capabilities_without_enabling_backend_disabled_company(self):
@@ -185,7 +178,7 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
             with patch('matrix_runtime.load_plugin',return_value=None),patch('matrix_runtime.keys',return_value={}):
                 await runtime.heartbeat()
-            self.assertEqual(client.post.await_args.kwargs['json']['capabilities'],{'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']})
+            self.assertEqual(client.post.await_args.kwargs['json']['capabilities'],{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             self.assertFalse(runtime.enabled)
 
     async def test_retransmission_never_opens_a_browser(self):
