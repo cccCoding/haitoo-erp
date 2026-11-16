@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import axios from 'axios'
+import DateTimePicker from './DateTimePicker.vue'
+import { dateTimeInstant } from './date-time'
 import TemplateSelect from './TemplateSelect.vue'
 import MaterialTransferDialog from './MaterialTransferDialog.vue'
 import { transferItem, type MaterialTransferItem } from './material-transfer'
@@ -63,8 +65,8 @@ function filterValues() {
   return {source_company_id:companyId.value,source_library:library.value,
     template_id:templateId.value && templateId.value !== 'unmatched' ? Number(templateId.value) : undefined,
     unmatched:templateId.value === 'unmatched',source_type:sourceType.value,usage_status:usage.value,
-    created_from:from.value ? new Date(from.value).toISOString() : undefined,
-    created_to:to.value ? new Date(to.value).toISOString() : undefined,sku:sku.value || undefined,category:category.value,
+    created_from:from.value ? dateTimeInstant(from.value) : undefined,
+    created_to:to.value ? dateTimeInstant(to.value) : undefined,sku:sku.value || undefined,category:category.value,
     collection_status:collectionStatus.value}
 }
 async function load() {
@@ -99,6 +101,7 @@ function search() {
   if (loading.value || saving.value) return
   if (tab.value === 'collect') {
     if (!enabled.value || !companyId.value) return
+    if (from.value && to.value && from.value>to.value) { error.value='创建开始时间不能晚于结束时间'; return }
     appliedFilters.value = filterValues(); clearSelection(); success.value = ''
   } else appliedHistoryTemplateId.value = historyTemplateId.value
   page.value = 1; void load()
@@ -155,7 +158,7 @@ onMounted(async () => {
       <template v-if="library==='material'">
         <label>素材类型<select v-model="sourceType"><option value="">全部类型</option><option v-for="(label,key) in sourceLabels" :key="key" :value="key">{{label}}</option></select></label>
         <label>使用状态<select v-model="usage"><option value="all">全部状态</option><option value="unused">未使用</option><option value="used">已使用</option></select></label>
-        <label>创建开始时间<input v-model="from" type="datetime-local" /></label><label>创建结束时间<input v-model="to" type="datetime-local" /></label>
+        <label>创建开始时间<DateTimePicker v-model="from" label="创建开始时间"/></label><label>创建结束时间<DateTimePicker v-model="to" label="创建结束时间"/></label>
       </template>
       <template v-else><label>SKU 前缀<input v-model="sku" type="search" /></label><label>产品分类<select v-model="category"><option v-for="c in categories" :key="c[0]" :value="c[0]">{{c[1]}}</option></select></label></template>
       <label>是否已采集<select v-model="collectionStatus"><option value="all">全部</option><option value="uncollected">未采集</option><option value="collected">已采集</option></select></label>

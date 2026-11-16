@@ -488,6 +488,7 @@ def run_view(db, run, item_ids=None):
         "status": run.status, "stop_requested": run.stop_requested, "created_at": instant(run.created_at), "completed_at": instant(run.completed_at),
         "plan_name": version.payload.get("name") if version else None, "operation_name": run.frozen.get("operation_name"), "trigger": "scheduled" if scheduled else "manual", "device_name": agent.name if agent else None,
         "owner_name": owner.name if owner else None,
+        "executor": {key: run.frozen.get("executor", {}).get(key) for key in ("agent_version", "plugin_version", "plugin_digest")},
         "tasks": run.frozen["config"]["tasks"], "items": views}
 
 

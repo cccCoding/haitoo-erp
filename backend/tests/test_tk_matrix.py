@@ -1294,10 +1294,24 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(result.status_code,200,result.text)
         self.assertEqual([e['id'] for e in result.json()['environments']],[self.env])
         run,data=self.make_run(plan)
+        expected={'agent_version':'5.0.0','plugin_version':'builtin','plugin_digest':'builtin'}
+        self.assertEqual(run['executor'],expected)
         with self.sessions() as db:db.get(MatrixDevice,1).version='5.0.1';db.commit()
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()
+        self.assertEqual(detail['executor'],expected)
         r=self.ar('POST',f"/agent/items/{run['items'][0]['id']}/claim",json={})
         self.assertEqual(r.status_code,409)
         self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}").json()['status'],'failed')
+
+    def test_run_detail_without_historical_executor(self):
+        run,_=self.make_run(self.plan())
+        with self.sessions() as db:
+            row=db.get(MatrixRun,run['id'])
+            row.frozen={k:v for k,v in row.frozen.items() if k!='executor'}
+            db.commit()
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}")
+        self.assertEqual(detail.status_code,200,detail.text)
+        self.assertEqual(detail.json()['executor'],{'agent_version':None,'plugin_version':None,'plugin_digest':None})
 
     def test_batch_activity_preserves_site_and_validates_values(self):
         target = {'environments':[{'id':self.env,'expected_revision':1}]}

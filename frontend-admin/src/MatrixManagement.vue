@@ -4,6 +4,7 @@ import {useRoute,useRouter} from 'vue-router'
 import axios from 'axios'
 import MatrixDevices from './hub/MatrixDevices.vue'
 import TKMatrix from '../../frontend/src/hub/TKMatrix.vue'
+import MatrixDateRangePicker from './MatrixDateRangePicker.vue'
 import ConnectorReleases from './ConnectorReleases.vue'
 import {filterParams,percent,display} from './hub/matrix'
 
@@ -188,8 +189,7 @@ defineExpose({refresh})
     </template>
     <template v-else-if="tab==='overview'">
       <form class="panel mm-filters" @submit.prevent="perform(loadStats)">
-        <label>开始日期<input v-model="filters.start" type="date" required/></label>
-        <label>结束日期<input v-model="filters.end" type="date" required/></label>
+        <MatrixDateRangePicker v-model:start="filters.start" v-model:end="filters.end" :disabled="busy||loading"/>
         <label>成员<select v-model="filters.user_id" @change="filters.agent_id=''"><option value="">全部成员</option><option v-for="m in members" :key="m.id" :value="m.id">{{m.name}}</option></select></label>
         <label>设备<select v-model="filters.agent_id"><option value="">全部设备</option><option v-for="d in filterDevices" :key="d.id" :value="d.id">{{d.name}}</option></select></label>
         <label>站点<select v-model="filters.site"><option value="">全部站点</option><option value="MY">MY</option><option value="unknown">未知站点</option></select></label>
@@ -274,5 +274,5 @@ th{background:#f8fafc;color:var(--admin-muted);font-size:11px;font-weight:500}
 tbody tr:hover{background:#fbfcfe}
 td.mm-empty{white-space:normal}
 @media(max-width:1400px){.mm-cards{grid-template-columns:repeat(3,minmax(0,1fr))}.mm-filters label{flex-basis:150px}}
-@media(max-width:700px){.mm-tabs{gap:18px}.mm-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.mm-cards article{padding:12px}.mm-cards strong{font-size:21px}.mm-company-form{flex-direction:column;align-items:stretch}.mm-company-form label{display:grid;grid-template-columns:auto minmax(0,1fr);width:100%}.mm-company-form select{width:100%;min-width:0;flex:none}.mm-filters{padding:14px}.mm-filters label{flex-basis:calc(50% - 6px)}.mm-filters label:has(input[type=date]){flex-basis:100%}.mm-filters .primary{width:100%}.mm-section-title{padding:14px}.mm-chart{padding:16px 12px}.mm-inline{width:100%}.mm-inline select{flex:1;width:auto;min-width:0}.mm-inline .secondary{flex:none}}
+@media(max-width:700px){.mm-tabs{gap:18px}.mm-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.mm-cards article{padding:12px}.mm-cards strong{font-size:21px}.mm-company-form{flex-direction:column;align-items:stretch}.mm-company-form label{display:grid;grid-template-columns:auto minmax(0,1fr);width:100%}.mm-company-form select{width:100%;min-width:0;flex:none}.mm-filters{padding:14px}.mm-filters label{flex-basis:calc(50% - 6px)}.mm-filters .primary{width:100%}.mm-section-title{padding:14px}.mm-chart{padding:16px 12px}.mm-inline{width:100%}.mm-inline select{flex:1;width:auto;min-width:0}.mm-inline .secondary{flex:none}}
 </style>
