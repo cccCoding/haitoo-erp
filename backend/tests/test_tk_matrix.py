@@ -222,8 +222,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(snap['sku_count'],4);self.assertEqual(snap['views'],21)
         self.assertEqual(snap['window_start'],data['header']['window_start'])
         self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['products'][0]['sales_count'],1)
-        exported=list(csv.DictReader(io.StringIO(self.request('GET',f'/hub-v5/shops/{shop}/export').text.lstrip('\ufeff'))))
-        self.assertEqual(exported[0]['成交件数'],'1');self.assertEqual(exported[0]['曝光'],'100')
 
     def test_analysis_snapshot_preserves_verified_unavailable_metrics_and_coverage(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
@@ -238,8 +236,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(snap['known_impressions'],100);self.assertEqual(snap['known_clicks'],5)
         products=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['products']
         self.assertIsNone(products[0]['impressions']);self.assertIn('无记录',products[0]['traffic_reason'])
-        exported=list(csv.DictReader(io.StringIO(self.request('GET',f'/hub-v5/shops/{shop}/export').text.lstrip('\ufeff'))))
-        self.assertEqual(exported[0]['曝光'],'');self.assertIn('无记录',exported[0]['分析数据说明'])
 
     def test_existing_partial_analysis_snapshot_recalculates_summary_and_cards(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
@@ -269,7 +265,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertIsNone(bucket['impressions']);self.assertIsNone(bucket['clicks']);self.assertIsNone(bucket['ctr'])
         self.assertEqual(bucket['traffic_unknown'],2)
 
-    def test_analysis_gmv_uses_decimal_totals_and_exports_product_amounts(self):
+    def test_analysis_gmv_uses_decimal_totals_and_preserves_product_amounts(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         data=self.analysis_package()
         data['products'][0]['gmv']='12.34';data['products'][1]['gmv']='0.66'
@@ -278,8 +274,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(result.json()['gmv'],'13.00');self.assertEqual(result.json()['gmv_covered'],2)
         detail=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()
         self.assertEqual(detail['products'][0]['gmv'],'12.34')
-        exported=list(csv.DictReader(io.StringIO(self.request('GET',f'/hub-v5/shops/{shop}/export').text.lstrip('\ufeff'))))
-        self.assertEqual(exported[0]['GMV'],'12.34');self.assertEqual(exported[0]['GMV币种'],'MYR')
 
     def test_analysis_shop_gmv_keeps_all_products_total_separate_from_on_sale_subtotal(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
@@ -341,10 +335,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         metrics=self.request('GET','/hub-v5/shops/metrics').json()
         self.assertEqual(metrics['active'],2);self.assertEqual(metrics['views'],21);self.assertEqual(metrics['sku_count'],4)
         self.assertEqual(metrics['windows'],[]);self.assertIsNone(metrics['zero_impressions'])
-        export=self.request('GET',f'/hub-v5/shops/{shop}/export')
-        self.assertEqual(export.status_code,200,export.text)
-        self.assertIn('商家SKU',export.text);self.assertIn('S0-S',export.text)
-        self.assertEqual(len(export.text.strip().splitlines()),5)
 
     def test_management_snapshot_accepts_explicit_unknown_views_without_zero_fill(self):
         run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
@@ -907,16 +897,18 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         run,_=self.make_run();self.claim(run)
         self.assertEqual(self.request('GET','/hub-v5/environments?executable=ready').json()['total'],0)
 
-    def test_shop_export_scope_search_formula_and_window(self):
+    def test_shop_details_support_search_and_page_size_without_product_export(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
-        package=self.package();package['products'][0]['name']='=HYPERLINK("bad")'
+        package=self.analysis_package()
         self.assertEqual(self.upload(item,creds,package)[1].status_code,200)
-        response=self.request('GET',f'/hub-v5/shops/{shop}/export')
-        self.assertEqual(response.status_code,200,response.text)
-        self.assertIn("'=HYPERLINK",response.text);self.assertIn('MYR',response.text)
-        self.assertIn(package['header']['window_start'],response.text)
-        self.assertNotIn('HYPERLINK',self.request('GET',f'/hub-v5/shops/{shop}/export?q=absent').text)
-        self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/export',uid=5).status_code,404)
+        first=self.request('GET',f'/hub-v5/shops/{shop}/snapshots?page_size=1').json()
+        second=self.request('GET',f'/hub-v5/shops/{shop}/snapshots?page_size=1&page=2').json()
+        self.assertEqual(first['total'],2)
+        self.assertEqual(len(first['products']),1)
+        self.assertNotEqual(first['products'][0]['external_id'],second['products'][0]['external_id'])
+        found=self.request('GET',f'/hub-v5/shops/{shop}/snapshots',params={'q':first['products'][0]['external_id']}).json()
+        self.assertEqual(found['products'],first['products'])
+        self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/export').status_code,404)
 
     def test_unknown_timezone_is_validation_error(self):
         run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
@@ -1655,9 +1647,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 self.assertEqual(metrics['windows'][0]['impressions'],impressions)
                 history=self.request('GET','/hub-v5/runs',uid=uid,params={'environment_id':env['id']}).json()
                 self.assertEqual(history['total'],1)
-                exported=self.request('GET',f'/hub-v5/shops/{shop}/export',uid=uid)
-                self.assertEqual(exported.status_code,200,exported.text)
-                self.assertEqual('成员私有商品' in exported.text,uid==2)
                 exported=self.request('GET','/hub-v5/exports',uid=uid)
                 self.assertEqual(exported.status_code,200,exported.text)
                 self.assertIn(str(impressions),exported.text)

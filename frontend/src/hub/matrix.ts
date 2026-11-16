@@ -8,6 +8,14 @@ export const display=(v:unknown)=>v===null || v===undefined ? '—' : typeof v==
 export const percent=(v:number|null|undefined)=>v===null || v===undefined ? '—' : `${(v*100).toFixed(2)}%`
 export const filterParams=(filters:Record<string,unknown>)=>Object.fromEntries(Object.entries(filters).filter(([,value])=>value!==''&&value!==null&&value!==undefined))
 
+// 明细统一按 UTC+8 展示，避免受浏览器所在时区影响。
+export function matrixTime(value:string|null|undefined):string {
+ if(!value)return '—'
+ const date=new Date(value)
+ if(!Number.isFinite(date.getTime()))return '—'
+ return new Date(date.getTime()+8*60*60*1000).toISOString().slice(0,19).replace('T',' ')
+}
+
 // 展示校验字段和原因，不回显可能包含凭据的 input 或整个响应体。
 export function matrixRequestError(error:unknown):string {
  const response=(error as {response?:{status?:number;data?:{detail?:unknown}}}|null)?.response

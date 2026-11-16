@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {display,percent,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError} from '../src/hub/matrix.ts'
+import {display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError} from '../src/hub/matrix.ts'
+
+test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
+ assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
+ assert.equal(matrixTime('2026-11-12T05:50:00Z'),'2026-11-12 13:50:00')
+ assert.equal(matrixTime('2026-11-12T20:00:00Z'),'2026-11-13 04:00:00')
+ assert.equal(matrixTime(null),'—')
+})
 
 test('matrix request errors show validation fields and reasons without echoing submitted values',()=>{
  const message=matrixRequestError({response:{status:422,data:{detail:[

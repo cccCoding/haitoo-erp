@@ -682,27 +682,6 @@ def csv_value(value):
     return "'"+text if text.lstrip().startswith(("=","+","-","@","\t","\r")) else text
 
 
-@router.get("/shops/{identity}/export")
-def shop_export(identity:int,q:str="",actor=Depends(matrix_user),db=Depends(get_db)):
-    # 复用详情的权限边界；导出固定当前快照和当前商品搜索范围。
-    view=snapshots(identity,page=1,page_size=100,q=q,actor=actor,db=db)
-    snapshot=view['snapshot']
-    if not snapshot:s.fail("店铺尚无有效快照",404)
-    output=io.StringIO();writer=csv.writer(output)
-    writer.writerow(["商品ID","商品名称","在售","浏览次数","浏览次数说明","SKU数量","SKU ID","SKU规格","商家SKU","SKU库存","SKU原价","SKU促销价","币种","采集时间","曝光","点击","窗口开始","窗口结束","成交件数","分析数据说明","GMV","GMV币种"])
-    count=0
-    for part in db.scalars(select(MatrixPart).where(MatrixPart.kind=="collection",MatrixPart.parent_id==snapshot['id']).order_by(MatrixPart.number)):
-        for product in part.payload:
-            if q and q.casefold() not in (product['name']+product['external_id']).casefold():continue
-            for sku in product.get('skus') or [{}]:
-                writer.writerow([csv_value(v) for v in [product['external_id'],product['name'],product.get('active',True),product.get('views'),product.get('views_reason'),product.get('sku_count'),
-                    sku.get('external_id'),sku.get('name'),sku.get('seller_sku'),sku.get('stock'),sku.get('price'),sku.get('sale_price'),sku.get('currency',snapshot['currency']),
-                    snapshot['observed_at'],product.get('impressions'),product.get('clicks'),snapshot['window_start'],snapshot['window_end'],product.get('sales_count'),product.get('traffic_reason'),product.get('gmv'),snapshot['currency']]])
-            count+=1
-    s.audit(db,actor,"shop.export",identity,{"snapshot_id":snapshot['id'],"count":count});db.commit()
-    return Response("\ufeff"+output.getvalue(),media_type="text/csv; charset=utf-8",headers={"Content-Disposition":"attachment; filename=tk-shop-products.csv"})
-
-
 @router.get("/exports")
 def export(q:str="",site:str="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
     output=io.StringIO();writer=csv.writer(output)
