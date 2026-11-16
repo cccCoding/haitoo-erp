@@ -4,13 +4,13 @@ from types import SimpleNamespace
 from typing import Literal
 from datetime import date, datetime, time, timedelta
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
 from ..database import get_db
 from ..models import User, Role, HubAgent, Company
 from ..security import current_user, create_matrix_view_token
 from .api import matrix_admin, config as matrix_config, set_connection as set_device_connection, device_command as run_device_command
 from .installers import installers_impl, installer_download, installer_download_url
-from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment
+from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment, MatrixShop, MatrixEvent, MatrixAttempt, MatrixPlan, MatrixPlanVersion, MatrixFire
 from .schemas import MemberPermissionInput, ConnectionInput, DeviceCommand
 from . import service as s, permissions
 
@@ -228,3 +228,155 @@ def platform_installer_download(company_id:int,platform:str,arch:str,release_id:
 def platform_installer_download_url(company_id:int,platform:str,arch:str,release_id:int|None=None,
     distribution:Literal["signed","internal"]="signed",agent_id:int|None=None,actor=Depends(platform_actor),db=Depends(get_db)):
     return installer_download_url(platform,arch,release_id,distribution,agent_id,actor=actor,db=db)
+
+
+# 平台诊断仅允许只读查询，不借用成员令牌，不改变成员或本机的权限边界。
+def diagnostic_scope(db, actor, user_id=None, agent_id=None):
+    for model, identity in ((User, user_id), (HubAgent, agent_id)):
+        if identity:
+            row = db.get(model, identity)
+            if not row or row.company_id != actor.company_id:
+                s.fail("筛选对象不存在", 404)
+
+
+def diagnostic_dates(query, column, start, end):
+    if start and end and (end < start or (end-start).days > 365):
+        s.fail("请选择不超过366天的有效日期范围", 422)
+    if start:
+        query = query.where(column >= datetime.combine(start, time.min)-timedelta(hours=8))
+    if end:
+        query = query.where(column < datetime.combine(end+timedelta(days=1), time.min)-timedelta(hours=8))
+    return query
+
+
+def unresolved_items():
+    return or_(MatrixItem.status == "awaiting_attention",
+        (MatrixItem.status == "running") & (MatrixItem.stage == "waiting_verification"))
+
+
+def diagnostic_runs(db, actor, start=None, end=None, user_id=None, agent_id=None, site="", task="",
+                    status="", unresolved=False, q="", run_id=None, page=1, page_size=25):
+    diagnostic_scope(db, actor, user_id, agent_id)
+    query = select(MatrixRun.id).where(MatrixRun.company_id == actor.company_id)
+    if user_id: query = query.where(MatrixRun.owner_id == user_id)
+    if agent_id: query = query.where(MatrixRun.agent_id == agent_id)
+    if task: query = query.where(MatrixRun.frozen['config']['tasks'].contains(task))
+    if run_id: query = query.where(MatrixRun.id == run_id)
+    if status == "waiting_verification":
+        query = query.where(MatrixRun.id.in_(select(MatrixItem.run_id).where(
+            MatrixItem.company_id == actor.company_id, MatrixItem.status == "running", MatrixItem.stage == "waiting_verification")))
+    elif status:
+        query = query.where(MatrixRun.status == status)
+    if unresolved:
+        query = query.where(MatrixRun.status.in_(s.ACTIVE), or_(MatrixRun.status == "awaiting_attention",
+            MatrixRun.id.in_(select(MatrixItem.run_id).where(MatrixItem.company_id == actor.company_id, unresolved_items()))))
+    else:
+        query = diagnostic_dates(query, MatrixRun.created_at, start, end)
+    if q or site:
+        matches = select(MatrixItem.run_id).join(MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).outerjoin(
+            MatrixShop, MatrixShop.id == MatrixItem.shop_id).where(MatrixItem.company_id == actor.company_id)
+        if site:
+            env_site = func.coalesce(MatrixEnvironment.override_site, MatrixEnvironment.observed_site)
+            matches = matches.where(env_site.is_(None) if site == "unknown" else env_site == site)
+        if q:
+            matches = matches.where(or_(*[column.contains(q, autoescape=True) for column in (
+                MatrixEnvironment.name, MatrixEnvironment.container_code, MatrixEnvironment.serial, MatrixShop.name, MatrixShop.external_id)]))
+        query = query.where(MatrixRun.id.in_(matches))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    ordered = query.order_by(MatrixRun.created_at.asc(), MatrixRun.id.asc()) if unresolved else query.order_by(MatrixRun.id.desc())
+    ids = list(db.scalars(ordered.offset((page-1)*page_size).limit(page_size)))
+    records = {r.id:r for r in db.scalars(select(MatrixRun).where(MatrixRun.company_id == actor.company_id, MatrixRun.id.in_(ids)))}
+    counts = dict(db.execute(select(MatrixItem.run_id, func.count()).where(MatrixItem.company_id == actor.company_id,
+        MatrixItem.run_id.in_(ids)).group_by(MatrixItem.run_id)).all())
+    attention = dict(db.execute(select(MatrixItem.run_id, func.count()).where(MatrixItem.company_id == actor.company_id,
+        MatrixItem.run_id.in_(ids), unresolved_items()).group_by(MatrixItem.run_id)).all())
+    names = {u.id:u.name for u in db.scalars(select(User).where(User.company_id == actor.company_id))}
+    agents = {a.id:a.name for a in db.scalars(select(HubAgent).where(HubAgent.company_id == actor.company_id))}
+    items = []
+    for identity in ids:
+        run = records[identity]
+        issue = db.scalar(select(MatrixItem).where(MatrixItem.run_id == identity, MatrixItem.company_id == actor.company_id,
+            unresolved_items()).order_by(MatrixItem.id))
+        version = db.scalar(select(MatrixPlanVersion).where(MatrixPlanVersion.plan_id == run.plan_id, MatrixPlanVersion.revision == run.plan_revision))
+        items.append({"id":identity, "owner_id":run.owner_id, "owner_name":names.get(run.owner_id), "agent_id":run.agent_id,
+            "device_name":agents.get(run.agent_id), "plan_id":run.plan_id, "plan_name":version.payload.get('name') if version else None,
+            "tasks":run.frozen.get('config', {}).get('tasks', []), "status":run.status, "created_at":s.instant(run.created_at),
+            "completed_at":s.instant(run.completed_at), "environment_count":counts.get(identity, 0),
+            "attention_count":attention.get(identity, 0), "issue":issue.error or ('等待安全验证' if issue.stage == 'waiting_verification' else '等待人工核对平台结果') if issue else None,
+            "issue_item_id":issue.id if issue else None})
+    return {"items":items, "total":total, "page":page, "page_size":page_size, "as_of":s.instant(s.utcnow())}
+
+
+@platform_router.get("/companies/{company_id}/runs")
+def platform_runs(company_id:int, start:date|None=None, end:date|None=None,
+    user_id:int|None=Query(None,gt=0), agent_id:int|None=Query(None,gt=0),
+    site:Literal["","MY","ID","unknown"]="", task:Literal["","shop.collect","listing.catalog","promotion.flash_sale.renew"]="",
+    status:Literal["","queued","running","succeeded","failed","partial_success","awaiting_attention","cancelled","waiting_verification"]="",
+    unresolved:bool=False, q:str=Query("",max_length=200), run_id:int|None=Query(None,gt=0),
+    page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=50), actor=Depends(platform_actor), db=Depends(get_db)):
+    return diagnostic_runs(db, actor, start, end, user_id, agent_id, site, task, status, unresolved, q, run_id, page, page_size)
+
+
+def platform_run(db, actor, identity):
+    run = db.get(MatrixRun, identity)
+    if not run or run.company_id != actor.company_id: s.fail("运行不存在", 404)
+    return run
+
+
+@platform_router.get("/companies/{company_id}/runs/{identity}")
+def platform_run_detail(company_id:int, identity:int, actor=Depends(platform_actor), db=Depends(get_db)):
+    return s.run_view(db, platform_run(db, actor, identity))
+
+
+@platform_router.get("/companies/{company_id}/runs/{identity}/events")
+def platform_run_events(company_id:int, identity:int, after_seq:int=Query(0,ge=0), item_id:int|None=Query(None,gt=0),
+    actor=Depends(platform_actor), db=Depends(get_db)):
+    platform_run(db, actor, identity)
+    attempts = {a.id:a for a in db.scalars(select(MatrixAttempt).join(MatrixItem, MatrixItem.id == MatrixAttempt.item_id).where(
+        MatrixItem.run_id == identity, MatrixItem.company_id == actor.company_id))}
+    query = select(MatrixEvent).where(MatrixEvent.run_id == identity, MatrixEvent.seq > after_seq)
+    if item_id:
+        item = db.get(MatrixItem, item_id)
+        if not item or item.run_id != identity or item.company_id != actor.company_id: s.fail("执行项不存在", 404)
+        query = query.where(or_(MatrixEvent.attempt_id.in_([a.id for a in attempts.values() if a.item_id == item_id]),
+            MatrixEvent.payload['item_id'].as_integer() == item_id))
+    return [{"seq":e.seq,"kind":e.kind,"payload":e.payload,"created_at":s.instant(e.created_at),
+        "item_id":attempts[e.attempt_id].item_id if e.attempt_id in attempts else e.payload.get('item_id'),
+        "attempt_number":attempts[e.attempt_id].number if e.attempt_id in attempts else None}
+        for e in db.scalars(query.order_by(MatrixEvent.seq).limit(500))]
+
+
+@platform_router.get("/companies/{company_id}/fires")
+def platform_fires(company_id:int, start:date|None=None, end:date|None=None, user_id:int|None=Query(None,gt=0),
+    agent_id:int|None=Query(None,gt=0), plan_id:int|None=Query(None,gt=0),
+    status:Literal["","created","missed","waiting_device","skipped_busy","failed","preparing","cancelled_changed"]="",
+    page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=50), actor=Depends(platform_actor), db=Depends(get_db)):
+    diagnostic_scope(db, actor, user_id, agent_id)
+    query = select(MatrixFire.id).join(MatrixPlan, MatrixPlan.id == MatrixFire.plan_id).outerjoin(
+        MatrixPlanVersion, (MatrixPlanVersion.plan_id == MatrixFire.plan_id) & (MatrixPlanVersion.revision == MatrixFire.revision)
+    ).where(MatrixPlan.company_id == actor.company_id)
+    if user_id: query = query.where(MatrixPlan.owner_id == user_id)
+    if agent_id: query = query.where(func.coalesce(MatrixPlanVersion.payload['agent_id'].as_integer(), MatrixPlan.agent_id) == agent_id)
+    if plan_id:
+        plan = db.get(MatrixPlan, plan_id)
+        if not plan or plan.company_id != actor.company_id: s.fail("计划不存在", 404)
+        query = query.where(MatrixFire.plan_id == plan_id)
+    if status: query = query.where(MatrixFire.status == status)
+    query = diagnostic_dates(query, MatrixFire.fire_at, start, end)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    ids = list(db.scalars(query.order_by(MatrixFire.fire_at.desc(), MatrixFire.id.desc()).offset((page-1)*page_size).limit(page_size)))
+    items = []
+    for identity in ids:
+        fire = db.get(MatrixFire, identity)
+        plan = db.get(MatrixPlan, fire.plan_id)
+        version = db.scalar(select(MatrixPlanVersion).where(MatrixPlanVersion.plan_id == plan.id, MatrixPlanVersion.revision == fire.revision))
+        snapshot = version.payload if version else {}
+        owner, agent = db.get(User, plan.owner_id), db.get(HubAgent, snapshot.get('agent_id', plan.agent_id))
+        run = db.get(MatrixRun, fire.run_id) if fire.run_id else None
+        items.append({"id":fire.id,"plan_id":plan.id,"plan_name":snapshot.get('name', plan.name),"revision":fire.revision,
+            "owner_name":owner.name if owner else None,"device_name":agent.name if agent else None,
+            "fire_at":s.instant(fire.fire_at),"first_checked_at":s.instant(fire.first_checked_at),"checked_at":s.instant(fire.checked_at),
+            "status":fire.status,"reason":fire.reason or '历史记录未保存具体原因',"reason_code":fire.reason_code,
+            "will_retry":fire.status == 'waiting_device' and not plan.deleted and bool(plan.config.get('scheduled')) and plan.revision == fire.revision,
+            "run_id":fire.run_id,"run_status":run.status if run and run.company_id == actor.company_id else None})
+    return {"items":items,"total":total,"page":page,"page_size":page_size}

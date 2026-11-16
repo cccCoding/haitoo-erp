@@ -1230,6 +1230,31 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET','/hub-v5/plan-environments?agent_id=3').status_code,422)
         self.assertEqual(self.request('GET','/hub-v5/plan-environments?agent_id=1',uid=2).status_code,422)
 
+    def test_scheduler_records_offline_and_preflight_failure_evidence(self):
+        from fastapi import HTTPException
+        from app.hub_v5.worker import schedule_plan
+        from app.models import HubAgent
+        now = datetime.now(timezone.utc)
+        plan = self.plan(scheduled=True,time=now.astimezone(timezone(timedelta(hours=8))).strftime('%H:%M'))
+        with self.sessions() as db:
+            db.get(MatrixPlan,plan['id']).updated_at=now.replace(tzinfo=None)-timedelta(minutes=1)
+            db.get(HubAgent,1).last_seen_at=now.replace(tzinfo=None)-timedelta(minutes=5)
+            db.commit()
+            schedule_plan(db,plan['id'],now)
+            row=db.scalar(select(MatrixFire).where(MatrixFire.plan_id==plan['id']))
+            self.assertEqual(row.reason_code,'device_offline')
+            self.assertEqual(row.checked_at,now.replace(tzinfo=None))
+            self.assertIsNotNone(row.first_checked_at)
+            db.delete(row)
+            db.get(HubAgent,1).last_seen_at=now.replace(tzinfo=None)
+            db.commit()
+            with patch('app.hub_v5.service.preview',side_effect=HTTPException(422,'环境不属于执行设备')):
+                schedule_plan(db,plan['id'],now)
+            row=db.scalar(select(MatrixFire).where(MatrixFire.plan_id==plan['id']))
+            self.assertEqual(row.status,'failed')
+            self.assertEqual(row.reason,'环境不属于执行设备')
+            self.assertIsNone(row.run_id)
+
     def test_offline_schedule_is_missed_and_not_replayed(self):
         from app.hub_v5.worker import schedule_plan
         now=datetime.now(timezone.utc).replace(second=30,microsecond=0)
@@ -1776,7 +1801,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
         try:
             with engine.begin() as connection:
                 config = alembic_config(connection)
-                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261115_81'])
+                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261116_82'])
                 command.upgrade(config, '20261105_69')
                 connection.execute(text("INSERT INTO hub_runtime_locks "
                     "(id, company_id, container_code, task_id) VALUES (1, 1, 'legacy-env', 42)"))

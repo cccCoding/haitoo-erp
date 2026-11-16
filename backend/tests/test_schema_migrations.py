@@ -14,6 +14,19 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_matrix_diagnostics_migration_preserves_legacy_history(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, '20261115_81')
+            connection.execute(text("INSERT INTO matrix_fires (id, plan_id, revision, fire_at, status) VALUES (900, 1, 1, CURRENT_TIMESTAMP, 'missed')"))
+            command.upgrade(config, 'head')
+            row = connection.execute(text('SELECT status, checked_at, reason FROM matrix_fires WHERE id=900')).one()
+            self.assertEqual(row, ('missed', None, None))
+            indexes = {i['name']:i['column_names'] for i in inspect(connection).get_indexes('matrix_fires')}
+            self.assertEqual(indexes['ix_matrix_fire_history'], ['plan_id', 'fire_at'])
+            command.downgrade(config, '20261115_81')
+            self.assertEqual(connection.execute(text('SELECT status FROM matrix_fires WHERE id=900')).scalar_one(), 'missed')
+
     def test_category_site_migration_defaults_legacy_catalogs_to_my(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)

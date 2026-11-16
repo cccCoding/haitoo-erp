@@ -3,6 +3,7 @@ import {computed,nextTick,onMounted,onUnmounted,ref,watch} from 'vue'
 import {useRoute,useRouter} from 'vue-router'
 import axios from 'axios'
 import MatrixDevices from './hub/MatrixDevices.vue'
+import MatrixDiagnostics from './MatrixDiagnostics.vue'
 import TKMatrix from '../../frontend/src/hub/TKMatrix.vue'
 import MatrixDateRangePicker from './MatrixDateRangePicker.vue'
 import ConnectorReleases from './ConnectorReleases.vue'
@@ -12,7 +13,7 @@ const props=defineProps<{token:string;companies:{id:number;name:string;tk_matrix
 const emit=defineEmits<{unauthorized:[]}>()
 const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8001'})
 const route=useRoute(),router=useRouter()
-const tabs=[{id:'overview',name:'总览统计'},{id:'devices',name:'设备管理'},{id:'user',name:'用户视角'},{id:'releases',name:'连接器版本'}] as const
+const tabs=[{id:'overview',name:'总览'},{id:'issues',name:'异常中心'},{id:'runs',name:'运行记录'},{id:'devices',name:'设备管理'},{id:'user',name:'用户视角'},{id:'releases',name:'连接器版本'}] as const
 type TabId=typeof tabs[number]['id']
 const tab=computed<TabId>(()=>tabs.some(t=>t.id===route.query.tab)?String(route.query.tab) as TabId:'overview')
 const companyId=ref<number|null>(null)
@@ -21,6 +22,11 @@ const viewUserId=ref<number|null>(null),viewSession=ref<{token:string;user:any}|
 const viewUserSelect=ref<HTMLSelectElement|null>(null)
 let viewSeq=0
 const statsLoaded=ref(false)
+const diagnostics=ref<InstanceType<typeof MatrixDiagnostics>|null>(null),issuesPanel=ref<InstanceType<typeof MatrixDiagnostics>|null>(null)
+const issueCount=ref<number|null>(null),issueCountError=ref(''),issueCountLoading=ref(false)
+let issueCountSeq=0
+const runFilters=ref<Record<string,any>>({})
+const appliedStatsFilters=ref<Record<string,any>>({})
 const config=ref({enabled:false,listing_enabled:false})
 const busy=ref(false),loading=ref(false),error=ref(''),notice=ref('')
 const members=ref<any[]>([]),devices=ref<any[]>([]),deviceUser=ref('')
@@ -37,7 +43,7 @@ const cards=computed(()=>[
  {name:'环境 / 店铺',value:`${stats.value.current.environments??'—'} / ${stats.value.current.shops??'—'}`,hint:'店铺按身份去重'},
  {name:'运行次数',value:display(stats.value.summary.total),hint:'所选日期内创建的运行'},
  {name:'运行成功率',value:percent(stats.value.summary.success_rate),hint:'成功 / 已结束，不含取消'},
- {name:'待人工处理',value:display(stats.value.summary.awaiting_attention),hint:'所选日期内的当前状态'},
+ {name:'期内待人工',value:display(stats.value.summary.awaiting_attention),hint:'所选日期内的当前状态'},
 ])
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const companyBase=(id:number)=>`/admin/matrix/companies/${id}`
@@ -53,6 +59,10 @@ async function perform(fn:()=>Promise<void>){
   try{await fn()}catch(e){handle(e)}finally{busy.value=false}
 }
 function setTab(value:TabId){notice.value='';error.value='';void router.replace({query:{...route.query,tab:value}})}
+function openRuns(status='',userId?:number){
+  runFilters.value={...appliedStatsFilters.value,status,...(userId?{user_id:userId}:{})}
+  setTab('runs')
+}
 async function openMemberView(identity:number){
   notice.value='';error.value=''
   await router.replace({query:{...route.query,tab:'user',matrix_tab:'environments'}})
@@ -61,7 +71,25 @@ async function openMemberView(identity:number){
   await nextTick()
   viewUserSelect.value?.focus()
 }
-function resetCompanyData(){statsSeq++;devicesSeq++;loading.value=false;error.value='';notice.value='';statsLoaded.value=false;stats.value={current:{},summary:{},by_member:[],daily:[]};members.value=[];devices.value=[];deviceUser.value='';filters.value.user_id='';filters.value.agent_id=''}
+function resetCompanyData(){++issueCountSeq;issueCount.value=null;issueCountError.value='';issueCountLoading.value=false;runFilters.value={};appliedStatsFilters.value={};statsSeq++;devicesSeq++;loading.value=false;error.value='';notice.value='';statsLoaded.value=false;stats.value={current:{},summary:{},by_member:[],daily:[]};members.value=[];devices.value=[];deviceUser.value='';filters.value.user_id='';filters.value.agent_id=''}
+function updateIssueCount(value:number|null){
+  issueCount.value=value
+  issueCountError.value=value===null?'待处理数量暂时无法读取':''
+}
+async function loadIssueCount(){
+  const id=companyId.value,seq=++issueCountSeq
+  if(!id)return
+  issueCountLoading.value=true
+  try{
+    const {data}=await api.get(`${companyBase(id)}/runs`,{...auth(),params:{unresolved:true,page_size:1}})
+    if(!disposed&&seq===issueCountSeq&&id===companyId.value)updateIssueCount(data.total)
+  }catch(e:any){
+    if(!disposed&&seq===issueCountSeq&&id===companyId.value){
+      updateIssueCount(null)
+      if(e.response?.status===401)emit('unauthorized')
+    }
+  }finally{if(seq===issueCountSeq)issueCountLoading.value=false}
+}
 async function loadConfig(){
   const id=companyId.value
   if(!id)return
@@ -84,9 +112,10 @@ async function loadStats(){
   const seq=++statsSeq,id=companyId.value
   if(!id)return
   loading.value=true
+  const requestedFilters={...filters.value}
   try{
-    const {data}=await api.get(`${companyBase(id)}/statistics`,{...auth(),params:filterParams(filters.value)})
-    if(seq===statsSeq&&id===companyId.value&&!disposed){stats.value=data;statsLoaded.value=true}
+    const {data}=await api.get(`${companyBase(id)}/statistics`,{...auth(),params:filterParams(requestedFilters)})
+    if(seq===statsSeq&&id===companyId.value&&!disposed){stats.value=data;statsLoaded.value=true;appliedStatsFilters.value=requestedFilters}
   }finally{if(seq===statsSeq)loading.value=false}
 }
 async function loadCompany(){await Promise.all([loadConfig(),loadMembers(),loadDevices()])}
@@ -100,6 +129,9 @@ async function refresh(){
   if(tab.value==='releases'){await connectorReleases.value?.refresh();return}
   if(tab.value==='user'){await loadMembers();await loadUserView();return}
   if(!companyId.value)return
+  if(tab.value==='runs'){await diagnostics.value?.refresh();return}
+  if(tab.value==='issues'){await issuesPanel.value?.refresh();return}
+  if(tab.value==='overview')await loadIssueCount()
   if(tab.value==='devices')await perform(loadCompany)
   else await refreshCompany()
 }
@@ -137,21 +169,25 @@ watch(enabledCompanies,companies=>{
 },{immediate:true})
 watch(companyId,()=>{
   resetCompanyData();++viewSeq;viewUserId.value=null;viewSession.value=null;viewError.value='';viewLoading.value=false
+  if(companyId.value&&tab.value!=='issues')void loadIssueCount()
   if(tab.value==='releases'||!companyId.value)return
   // 切换公司不受上一家公司刷新中的 busy 限制；旧请求由序号丢弃。
   void loadCompanyData(tab.value==='overview').catch(handle)
 })
 watch(tab,value=>{
   if(value==='releases'||!companyId.value)return
+  if(value==='issues'){++issueCountSeq;issueCountLoading.value=false;return}
   if(value==='user'){void perform(loadMembers);return}
+  if(value==='runs'){void perform(loadCompany);return}
   if(value==='devices')void perform(loadCompany)
   else if(!statsLoaded.value)void loadCompanyData(true).catch(handle)
 })
 onMounted(()=>{
+  if(companyId.value&&tab.value!=='issues')void loadIssueCount()
   if(companyId.value&&tab.value!=='releases')void loadCompanyData(tab.value==='overview').catch(handle)
-  poll=setInterval(()=>{if(tab.value==='devices'&&!busy.value&&!disposed&&companyId.value)void loadDevices().catch(handle)},10000)
+  poll=setInterval(()=>{if(tab.value!=='issues'&&!issueCountLoading.value&&!disposed&&companyId.value)void loadIssueCount();if(tab.value==='devices'&&!busy.value&&!disposed&&companyId.value)void loadDevices().catch(handle)},10000)
 })
-onUnmounted(()=>{disposed=true;++viewSeq;if(poll)clearInterval(poll)})
+onUnmounted(()=>{disposed=true;++issueCountSeq;++viewSeq;if(poll)clearInterval(poll)})
 defineExpose({refresh})
 </script>
 <template>
@@ -170,7 +206,7 @@ defineExpose({refresh})
     </div>
   </div>
   <nav class="mm-tabs" aria-label="矩阵管理页面">
-    <button v-for="item in tabs" :key="item.id" type="button" :class="{active:tab===item.id}" :aria-current="tab===item.id?'page':undefined" @click="setTab(item.id)">{{item.name}}</button>
+    <button v-for="item in tabs" :key="item.id" type="button" :class="{active:tab===item.id}" :aria-current="tab===item.id?'page':undefined" @click="setTab(item.id)">{{item.name}}<span v-if="item.id==='issues'&&issueCount!==null&&issueCount>0" class="mm-issue-badge">{{issueCount}}</span></button>
   </nav>
   <p v-if="error" class="mm-feedback mm-error" role="alert">{{error}}</p>
   <p v-if="notice" class="mm-feedback mm-notice" role="status">{{notice}}</p>
@@ -187,18 +223,24 @@ defineExpose({refresh})
       <TKMatrix v-else-if="viewSession" :key="`${companyId}-${viewUserId}`" :token="viewSession.token" :user="viewSession.user" read-only tab-query-key="matrix_tab" @unauthorized="viewSession=null;viewError='用户视角会话已失效，请重新加载'"/>
       <p v-else class="panel mm-empty">请选择用户，查看该用户的 TK 矩阵。</p>
     </template>
+    <MatrixDiagnostics v-else-if="tab==='issues'&&companyId" :key="`issues-${companyId}`" ref="issuesPanel" :token="token" :company-id="companyId" :members="members" :devices="devices" issues @issue-count="updateIssueCount" @unauthorized="emit('unauthorized')"/>
+    <MatrixDiagnostics v-else-if="tab==='runs'&&companyId" :key="companyId" ref="diagnostics" :token="token" :company-id="companyId" :members="members" :devices="devices" :initial-filters="runFilters" @unauthorized="emit('unauthorized')"/>
     <template v-else-if="tab==='overview'">
+      <div class="panel mm-issue-summary">
+        <div><h2>当前待处理 <span>{{display(issueCount)}} 次运行</span></h2><p>全公司当前待人工处理与安全验证，不受统计日期影响。</p><p v-if="issueCountError" class="mm-issue-error" role="status">{{issueCountError}} <button type="button" class="mm-member-link" :disabled="issueCountLoading" @click="loadIssueCount">{{issueCountLoading?'刷新中…':'重试'}}</button></p></div>
+        <button type="button" class="secondary" @click="setTab('issues')">查看异常中心 →</button>
+      </div>
       <form class="panel mm-filters" @submit.prevent="perform(loadStats)">
         <MatrixDateRangePicker v-model:start="filters.start" v-model:end="filters.end" :disabled="busy||loading"/>
         <label>成员<select v-model="filters.user_id" @change="filters.agent_id=''"><option value="">全部成员</option><option v-for="m in members" :key="m.id" :value="m.id">{{m.name}}</option></select></label>
         <label>设备<select v-model="filters.agent_id"><option value="">全部设备</option><option v-for="d in filterDevices" :key="d.id" :value="d.id">{{d.name}}</option></select></label>
-        <label>站点<select v-model="filters.site"><option value="">全部站点</option><option value="MY">MY</option><option value="unknown">未知站点</option></select></label>
+        <label>站点<select v-model="filters.site"><option value="">全部站点</option><option value="MY">MY</option><option value="ID">ID</option><option value="unknown">未知站点</option></select></label>
         <label>任务类型<select v-model="filters.task"><option value="">全部类型</option><option value="shop.collect">店铺采集</option><option value="listing.catalog">自动上品</option><option value="promotion.flash_sale.renew">秒杀续期</option></select></label>
         <button class="primary" type="submit" :disabled="busy||loading">{{loading?'统计中…':'查询'}}</button>
       </form>
       <p v-if="statsLoaded&&stats.start" class="mm-range">当前运行统计：{{stats.start}} 至 {{stats.end}} · 按运行创建日期筛选（香港时间）</p>
       <div class="mm-cards">
-        <article v-for="c in cards" :key="c.name"><span>{{c.name}}</span><strong>{{c.value}}</strong><small>{{c.hint}}</small></article>
+        <article v-for="c in cards" :key="c.name"><span>{{c.name}}</span><strong><button v-if="['运行次数','期内待人工'].includes(c.name)" class="mm-member-link mm-card-link" :disabled="!statsLoaded" @click="openRuns(c.name==='期内待人工'?'awaiting_attention':'')">{{c.value}}</button><template v-else>{{c.value}}</template></strong><small>{{c.hint}}</small></article>
       </div>
       <section class="panel mm-panel">
         <div class="mm-section-title"><h2>每日运行</h2><small>按香港时间统计创建日期 · 设备与环境卡片显示当前状态</small></div>
@@ -211,7 +253,7 @@ defineExpose({refresh})
       </section>
       <section class="panel mm-panel">
         <div class="mm-section-title"><h2>成员执行统计</h2><small>成功率按成功 /（成功 + 失败 + 部分成功）计算；取消不计入分母</small></div>
-        <div class="mm-table-wrap"><table><thead><tr><th>成员</th><th>运行次数</th><th>排队中</th><th>执行中</th><th>成功</th><th>失败</th><th>部分成功</th><th>待人工</th><th>已取消</th><th>成功率</th></tr></thead><tbody><tr v-for="m in stats.by_member" :key="m.user_id"><td><button type="button" class="mm-member-link" :aria-label="`查看 ${m.name} 的用户视角`" @click="openMemberView(m.user_id)">{{m.name}}</button></td><td>{{m.total}}</td><td>{{m.queued}}</td><td>{{m.running}}</td><td>{{m.succeeded}}</td><td>{{m.failed}}</td><td>{{m.partial_success}}</td><td>{{m.awaiting_attention}}</td><td>{{m.cancelled}}</td><td>{{percent(m.success_rate)}}</td></tr><tr v-if="!stats.by_member.length"><td colspan="10" class="mm-empty">暂无符合筛选条件的运行</td></tr></tbody></table></div>
+        <div class="mm-table-wrap"><table><thead><tr><th>成员</th><th>运行次数</th><th>排队中</th><th>执行中</th><th>成功</th><th>失败</th><th>部分成功</th><th>待人工</th><th>已取消</th><th>成功率</th></tr></thead><tbody><tr v-for="m in stats.by_member" :key="m.user_id"><td><button type="button" class="mm-member-link" :aria-label="`查看 ${m.name} 的用户视角`" @click="openMemberView(m.user_id)">{{m.name}}</button></td><td><button class="mm-member-link" @click="openRuns('',m.user_id)">{{m.total}}</button></td><td><button class="mm-member-link" @click="openRuns('queued',m.user_id)">{{m.queued}}</button></td><td><button class="mm-member-link" @click="openRuns('running',m.user_id)">{{m.running}}</button></td><td><button class="mm-member-link" @click="openRuns('succeeded',m.user_id)">{{m.succeeded}}</button></td><td><button class="mm-member-link" @click="openRuns('failed',m.user_id)">{{m.failed}}</button></td><td><button class="mm-member-link" @click="openRuns('partial_success',m.user_id)">{{m.partial_success}}</button></td><td><button class="mm-member-link" @click="openRuns('awaiting_attention',m.user_id)">{{m.awaiting_attention}}</button></td><td><button class="mm-member-link" @click="openRuns('cancelled',m.user_id)">{{m.cancelled}}</button></td><td>{{percent(m.success_rate)}}</td></tr><tr v-if="!stats.by_member.length"><td colspan="10" class="mm-empty">暂无符合筛选条件的运行</td></tr></tbody></table></div>
       </section>
     </template>
     <template v-else-if="tab==='devices'">
@@ -229,6 +271,10 @@ defineExpose({refresh})
 .mm-tabs button{width:auto;margin:0 0 -1px;padding:0 2px;min-height:42px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--admin-muted);font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
 .mm-tabs button:hover{color:var(--admin-primary)}
 .mm-tabs button.active{border-bottom-color:var(--admin-primary);color:var(--admin-primary);font-weight:600}
+.mm-issue-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;margin-left:6px;padding:0 6px;border-radius:10px;background:#eff6ff;color:var(--admin-primary);font-size:11px;font-variant-numeric:tabular-nums}
+.mm-issue-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:16px 20px;margin-bottom:16px}
+.mm-issue-summary h2{margin:0;font-size:16px}.mm-issue-summary h2 span{margin-left:10px;color:var(--admin-primary);font-size:14px}
+.mm-issue-summary p{margin:8px 0 0;color:var(--admin-muted);font-size:12px;line-height:1.7}.mm-issue-summary p.mm-issue-error{color:#b4233b}
 .mm-feedback{margin:0 0 14px;padding:10px 14px;border-radius:8px;font-size:12px;line-height:1.7}
 .mm-error{background:#fff1f2;color:#b4233b}
 .mm-notice{background:#ecfdf5;color:#047857}
@@ -265,6 +311,7 @@ defineExpose({refresh})
 .mm-chart-day span{color:var(--admin-primary);font-size:11px}
 .mm-chart-day small{font-size:10px}
 .mm-member-link{width:auto;min-height:28px;margin:0;padding:2px 0;border:0;border-radius:2px;background:transparent;color:var(--admin-primary);font:inherit;text-align:left;cursor:pointer}
+.mm-card-link{font-size:inherit;font-weight:inherit;line-height:inherit}
 .mm-member-link:hover{text-decoration:underline}
 .mm-member-link:focus-visible{outline:2px solid var(--admin-primary);outline-offset:3px}
 .mm-table-wrap{max-width:100%;overflow:auto}

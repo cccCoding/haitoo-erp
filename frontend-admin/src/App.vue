@@ -14,7 +14,7 @@ const queueSettings = ref({ submit_interval_ms: 1000, result_interval_ms: 5000, 
 const loading = ref(false), saving = ref(''), error = ref('')
 const toast = ref(''), toastKind = ref<'ok' | 'error'>('ok')
 const refreshing = ref(false)
-const pageDescriptions: Record<string, string> = { overview: '查看平台规模、任务状态与队列健康情况', companies: '管理企业开通与管理员账号', models: '管理印花模型与任务提交参数', matrix: '按公司查看矩阵统计、管理设备并维护连接器版本', data: '跨公司查阅模板、创作素材、素材、产品和店铺数据' }
+const pageDescriptions: Record<string, string> = { overview: '查看平台规模、任务状态与队列健康情况', companies: '管理企业开通与管理员账号', models: '管理印花模型与任务提交参数', matrix: '按公司排查异常、运行与计划调度，管理设备及连接器版本', data: '跨公司查阅模板、创作素材、素材、产品和店铺数据' }
 const route = useRoute()
 const activePage = computed(() => route.name)
 const matrixManagement = ref<InstanceType<typeof MatrixManagement> | null>(null)

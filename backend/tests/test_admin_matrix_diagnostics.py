@@ -1,0 +1,111 @@
+"""平台矩阵排障的租户隔离、筛选、跨日期异常及调度证据。"""
+from datetime import datetime, timedelta
+from app.hub_v5.models import (MatrixRun, MatrixItem, MatrixEnvironment, MatrixShop, MatrixEvent,
+    MatrixPlan, MatrixPlanVersion, MatrixFire)
+import unittest
+from tests.test_supply_catalog import SupplyFixture, TEST_PASSWORD_HASH
+from app.hub_v5.api import router
+from app.hub_v5.management import platform_router
+from app.models import User, Role, HubAgent
+from app.security import create_access_token
+
+
+class AdminMatrixDiagnosticsTests(SupplyFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.app.include_router(router)
+        self.app.include_router(platform_router)
+        with self.sessions() as db:
+            admin = User(id=8,company_id=None,email='super@example.com',name='平台管理员',role=Role.SUPER_ADMIN,password_hash=TEST_PASSWORD_HASH)
+            db.add(admin)
+            db.commit()
+            self.tokens[8] = create_access_token(admin)
+
+    def seed_diagnostics(self):
+        now = datetime.utcnow()
+        with self.sessions() as db:
+            for identity, company, owner, status, stage, age in (
+                (101,1,1,'awaiting_attention','connection_lost',30),
+                (102,1,2,'running','waiting_verification',0),
+                (103,1,2,'failed','collect',0),
+                (104,1,1,'succeeded','completed',0),
+                (201,2,5,'awaiting_attention','connection_lost',40)):
+                db.add(HubAgent(id=identity,company_id=company,user_id=owner,name=f'设备{identity}',platform='macos',token_hash=str(identity).ljust(64,'0')))
+                db.add(MatrixEnvironment(id=identity,company_id=company,hub_identity='team',container_code=f'env-{identity}',
+                    name=f'环境{identity}',observed_site='MY'))
+                db.add(MatrixShop(id=identity,company_id=company,site='MY',external_id=f'shop-{identity}',name=f'店铺{identity}'))
+                db.add(MatrixRun(id=identity,company_id=company,owner_id=owner,agent_id=identity,plan_id=None,
+                    plan_revision=0,idempotency_key=str(identity),request_hash='hash',
+                    frozen={'config':{'tasks':['shop.collect']},'environments':[{'id':identity,'name':f'环境{identity}'}]},
+                    status=status,created_at=now-timedelta(days=age)))
+                db.add(MatrixItem(id=identity,company_id=company,run_id=identity,environment_id=identity,
+                    agent_id=identity,shop_id=identity,status=status,stage=stage,error='设备失联' if age else None))
+                db.add(MatrixEvent(run_id=identity,seq=1,source_id=str(identity),kind='step',payload={'item_id':identity,'message':f'事件{identity}'}))
+            db.add(MatrixPlan(id=101,company_id=1,owner_id=1,agent_id=104,name='当前计划名称',config={'scheduled':True},revision=2))
+            db.add(MatrixPlanVersion(plan_id=101,revision=1,payload={'name':'历史计划名称','agent_id':101}))
+            db.add(MatrixFire(id=101,plan_id=101,revision=1,fire_at=now,status='failed',reason_code='preflight_failed',
+                reason='环境已不可用',first_checked_at=now,checked_at=now))
+            db.add(MatrixFire(id=102,plan_id=101,revision=2,fire_at=now-timedelta(hours=1),status='waiting_device'))
+            db.add(MatrixPlan(id=201,company_id=2,owner_id=5,agent_id=201,name='其他公司计划',config={'scheduled':True},revision=1))
+            db.add(MatrixFire(id=201,plan_id=201,revision=1,fire_at=now,status='created',run_id=201))
+            db.commit()
+        return now
+
+    def get(self, suffix, company=1, uid=8):
+        response = self.request('GET',f'/admin/matrix/companies/{company}/{suffix}',uid=uid)
+        self.assertEqual(response.status_code,200,response.text)
+        return response.json()
+
+    def test_unresolved_is_company_scoped_and_ignores_creation_date(self):
+        now = self.seed_diagnostics()
+        date = (now+timedelta(hours=8)).date().isoformat()
+        data = self.get(f'runs?unresolved=true&start={date}&end={date}')
+        self.assertEqual([r['id'] for r in data['items']], [101,102])
+        self.assertEqual(data['total'],2)
+        self.assertEqual([r['attention_count'] for r in data['items']], [1,1])
+        self.assertEqual(self.get('runs?unresolved=true&user_id=2')['total'],1)
+        self.assertEqual(self.get('runs?status=waiting_verification')['items'][0]['id'],102)
+        self.assertEqual(self.get('runs?unresolved=true&page_size=1&page=2')['items'][0]['id'],102)
+        with self.sessions() as db:
+            db.get(MatrixRun,101).status='succeeded'
+            db.get(MatrixItem,101).status='succeeded'
+            db.commit()
+        self.assertEqual(self.get('runs?unresolved=true')['total'],1)
+
+    def test_run_filters_and_detail_events_do_not_depend_on_member_permissions(self):
+        now = self.seed_diagnostics()
+        date = (now+timedelta(hours=8)).date().isoformat()
+        data = self.get(f'runs?start={date}&end={date}&user_id=2&status=failed&task=shop.collect&site=MY&q=店铺103')
+        self.assertEqual([r['id'] for r in data['items']], [103])
+        self.assertEqual(self.get('runs?run_id=101')['total'],1)
+        self.assertEqual(self.get('runs?q=env-102')['items'][0]['id'],102)
+        self.assertEqual(self.get('runs?q=%25')['total'],0)
+        self.assertEqual(self.get('runs/103')['owner_id'],2)
+        self.assertEqual(self.get('runs/103/events?item_id=103')[0]['payload']['message'],'事件103')
+        self.assertEqual(self.get('runs/103/events?after_seq=1'),[])
+        for path in ('runs/201','runs/201/events','runs/103/events?item_id=201','runs?user_id=5','fires?plan_id=201'):
+            self.assertEqual(self.request('GET',f'/admin/matrix/companies/1/{path}',uid=8).status_code,404,path)
+        for path in ('runs','runs/101','runs/101/events','fires'):
+            for uid in (1,2,5):
+                self.assertEqual(self.request('GET',f'/admin/matrix/companies/1/{path}',uid=uid).status_code,403,path)
+        self.assertEqual(self.request('GET','/admin/matrix/companies/1/runs?status=invalid',uid=8).status_code,422)
+        self.assertEqual(self.request('GET','/admin/matrix/companies/1/fires?start=2026-11-16&end=2026-11-15',uid=8).status_code,422)
+
+    def test_fire_history_preserves_plan_revision_reason_and_missing_legacy_evidence(self):
+        self.seed_diagnostics()
+        data = self.get('fires')
+        self.assertEqual(data['total'],2)
+        first, legacy = data['items']
+        self.assertEqual(first['plan_name'],'历史计划名称')
+        self.assertEqual(first['reason'],'环境已不可用')
+        self.assertIsNotNone(first['checked_at'])
+        self.assertFalse(first['will_retry'])
+        self.assertIsNone(first['run_id'])
+        self.assertEqual(legacy['reason'],'历史记录未保存具体原因')
+        self.assertIsNone(legacy['checked_at'])
+        self.assertTrue(legacy['will_retry'])
+        self.assertEqual(self.get('fires?status=failed&plan_id=101')['total'],1)
+        self.assertEqual(self.get('fires?agent_id=101')['items'][0]['id'],101)
+        self.assertEqual(self.get('fires?agent_id=104')['items'][0]['id'],102)
+        self.assertEqual(self.get('fires?page_size=1&page=2')['items'][0]['id'],102)
+

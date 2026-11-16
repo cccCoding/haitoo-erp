@@ -2,7 +2,7 @@
 import {computed,ref,watch,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus} from './matrix'
-const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;resolving:boolean;notice:string}>()
+const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean}>()
 const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number]}>()
 const items=computed(()=>props.run.items||[])
 const verification=computed(()=>verificationItems(props.run))
@@ -58,7 +58,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
      <article v-for="item in selectedItems" :key="item.id" class="rv-result"><div class="rv-result-title"><div><h3>{{item.environment_name||`环境 #${item.environment_id}`}}</h3><p>{{item.shop?`${item.shop.name} / ${item.shop.site} / ${item.shop.external_id||'按环境归档'}`:'当次尚未识别店铺'}}</p></div><span class="rv-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span></div>
       <dl class="rv-result-fields"><div><dt>当前步骤</dt><dd>{{label(item.stage)}}</dd></div><div><dt>商品提交</dt><dd>{{label(item.submission)}}</dd></div><div><dt>数据采集</dt><dd>{{label(item.collection_status)}}</dd></div></dl>
       <div v-if="item.status!=='succeeded'&&item.error" class="rv-failure"><b>异常原因</b><p>{{item.error}}</p></div><p v-if="item.result?.listing" class="rv-listing-result">平台结果：{{listingSummary(item.result.listing)}}</p>
-      <p v-if="item.result?.flash_sale">秒杀续期：成功 {{item.result.flash_sale.succeeded||0}} · 失败 {{item.result.flash_sale.failed||0}} · 待核对 {{item.result.flash_sale.awaiting_attention||0}} · 跳过 {{item.result.flash_sale.skipped||0}}</p><button v-if="run.tasks?.includes('promotion.flash_sale.renew')" @click="emit('flash-sales',item.id)">查看秒杀活动明细</button>
+      <p v-if="item.result?.flash_sale">秒杀续期：成功 {{item.result.flash_sale.succeeded||0}} · 失败 {{item.result.flash_sale.failed||0}} · 待核对 {{item.result.flash_sale.awaiting_attention||0}} · 跳过 {{item.result.flash_sale.skipped||0}}</p><button v-if="flashSalesAvailable!==false&&run.tasks?.includes('promotion.flash_sale.renew')" @click="emit('flash-sales',item.id)">查看秒杀活动明细</button>
       <footer class="rv-result-footer"><details class="rv-attempts"><summary>执行尝试 · {{item.attempts?.length||0}} 次</summary><p v-for="attempt in item.attempts" :key="attempt.id">第 {{attempt.number}} 次 · {{label(attempt.status)}} · {{time(attempt.started_at)}}</p><p v-if="!item.attempts?.length">尚未开始执行</p></details><div><button @click="steps(item)">查看步骤 →</button><button v-if="canManage&&['awaiting_attention','failed','partial_success'].includes(item.status)" class="rv-primary" :disabled="busy" @click="emit('resolve',item)">处理问题</button></div></footer>
      </article><p v-if="!selectedItems.length&&!loading&&!error" class="rv-empty">暂无执行环境</p>
     </section>

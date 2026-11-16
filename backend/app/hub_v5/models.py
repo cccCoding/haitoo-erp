@@ -240,13 +240,17 @@ class MatrixCollection(TenantRow, Base):
 
 class MatrixFire(Base):
     __tablename__ = "matrix_fires"
-    __table_args__ = (UniqueConstraint("plan_id", "revision", "fire_at", name="uq_matrix_fire"),)
+    __table_args__ = (UniqueConstraint("plan_id", "revision", "fire_at", name="uq_matrix_fire"), Index("ix_matrix_fire_history", "plan_id", "fire_at"))
     id: Mapped[int] = mapped_column(primary_key=True)
     plan_id: Mapped[int] = mapped_column(Integer)
     revision: Mapped[int] = mapped_column(Integer)
     fire_at: Mapped[datetime] = mapped_column(DateTime)
     status: Mapped[str] = mapped_column(String(32))
     run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class MatrixAudit(TenantRow, Base):

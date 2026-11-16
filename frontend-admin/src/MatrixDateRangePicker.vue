@@ -16,7 +16,7 @@ function validateRange(start:string,end:string) {
   return ''
 }
 
-const props=defineProps<{start:string;end:string;disabled?:boolean}>()
+const props=defineProps<{start:string;end:string;disabled?:boolean;caption?:string}>()
 const emit=defineEmits<{'update:start':[string];'update:end':[string]}>()
 const root=ref<HTMLElement|null>(null),trigger=ref<HTMLButtonElement|null>(null),panel=ref<HTMLElement|null>(null)
 const open=ref(false),draftStart=ref(''),draftEnd=ref(''),hoverDate=ref(''),pickingEnd=ref(false)
@@ -30,7 +30,7 @@ const previewRange=computed(()=>{
   const start=draftStart.value,end=draftEnd.value || (pickingEnd.value ? hoverDate.value : '')
   return start && end ? [start,end].sort() : [start,start]
 })
-const display=computed(()=>props.start && props.end ? `${props.start}  至  ${props.end}` : '请选择运行日期范围')
+const display=computed(()=>props.start && props.end ? `${props.start}  至  ${props.end}` : `请选择${props.caption||'运行日期'}范围`)
 function monthLabel(month:string) { const [year,value]=month.split('-'); return `${year} 年 ${Number(value)} 月` }
 function reposition() {
   if (!open.value || !trigger.value || !panel.value) return
@@ -110,11 +110,11 @@ onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);window.
 
 <template>
   <div ref="root" class="matrix-range-field">
-    <span class="matrix-range-label">运行日期</span>
-    <button ref="trigger" class="matrix-range-trigger" type="button" aria-label="运行日期范围" aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="show" @keydown.esc.prevent="close()"><span aria-hidden="true">▦</span><span :class="{'is-placeholder':!start || !end}">{{display}}</span><span aria-hidden="true">⌄</span></button>
+    <span class="matrix-range-label">{{caption||'运行日期'}}</span>
+    <button ref="trigger" class="matrix-range-trigger" type="button" :aria-label="`${caption||'运行日期'}范围`" aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="show" @keydown.esc.prevent="close()"><span aria-hidden="true">▦</span><span :class="{'is-placeholder':!start || !end}">{{display}}</span><span aria-hidden="true">⌄</span></button>
   </div>
   <Teleport to="body">
-    <div v-if="open" ref="panel" v-dialog-focus="{close}" class="matrix-range-panel" :style="panelStyle" role="dialog" aria-modal="true" aria-label="选择运行日期范围" @keydown.esc.stop.prevent="close()">
+    <div v-if="open" ref="panel" v-dialog-focus="{close}" class="matrix-range-panel" :style="panelStyle" role="dialog" aria-modal="true" :aria-label="`选择${caption||'运行日期'}范围`" @keydown.esc.stop.prevent="close()">
       <aside class="matrix-range-presets" aria-label="快捷日期范围"><button v-for="item in rangePresets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
       <div class="matrix-range-main">
         <div class="matrix-range-inputs"><label>开始日期<input v-model="draftStart" type="date" aria-label="开始日期" @change="edited('start')"/></label><span aria-hidden="true">→</span><label>结束日期<input v-model="draftEnd" type="date" aria-label="结束日期" @change="edited('end')"/></label></div>
