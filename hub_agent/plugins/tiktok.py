@@ -1,5 +1,6 @@
 """马来西亚跨境店只读页面适配。入口按站点与店铺类型定义。"""
 import asyncio
+import json
 import re
 from playwright.async_api import TimeoutError as BrowserTimeout, expect
 from datetime import datetime, timedelta
@@ -59,6 +60,33 @@ SKUS_PATH='/api/v1/product/local/product/skus/list'
 # 只保留正常页面使用的业务参数；不复制签名、令牌、Cookie或指纹。
 BUSINESS_QUERY={'is_need_target_stock','page_number','page_size','product_sort_fields','product_sort_types',
     'same_product_page_size','sku_number','tab_id','locale','language','oec_seller_id','seller_id','aid','app_name','device_platform'}
+
+
+def response_shape(value):
+    """只记录已知字段的类型及数量，不上传任意响应内容或店铺数据。"""
+    if isinstance(value,list):return f'list[{len(value)}]'
+    if not isinstance(value,dict):return type(value).__name__
+    fields={}
+    for key in ('products','product_list','items','list','records','result','page_number','total_product_count','total','count'):
+        if key not in value:continue
+        item=value[key]
+        if key in ('page_number','total_product_count','total','count') and type(item) is int and 0<=item<=100000:
+            fields[key]=item
+        else:fields[key]=f'list[{len(item)}]' if isinstance(item,list) else type(item).__name__
+    return {'field_count':len(value),**fields}
+
+
+def request_diagnostic(path,params,result):
+    """供ERP步骤日志使用，受事件500字符上限约束；不保留URL查询串。"""
+    payload=result.get('data')
+    code=payload.get('code') if isinstance(payload,dict) else None
+    if not (type(code) is int and abs(code)<=10**12 or code=='0'):code=type(code).__name__
+    info={'path':path,'http':result.get('status'),'code':code,
+          'envelope':type(payload).__name__,'data':response_shape(payload.get('data') if isinstance(payload,dict) else None)}
+    for key in ('page_number','page_size','sku_number','tab_id'):
+        value=str(params.get(key,''))
+        if re.fullmatch(r'[0-9]{1,6}',value):info[key]=value
+    return ('TikTok接口诊断 '+json.dumps(info,ensure_ascii=False,separators=(',',':')))[:500]
 
 
 def product_response(response,site):
@@ -355,9 +383,12 @@ async def collect(page,site,identity,check_stop,progress):
                 }finally{clearTimeout(timer)}
             }""",{'origin':'https://'+config['api_host'],'path':path,'params':params,'body':body})
             payload=result.get('data')
+            state['last_request_diagnostic']=request_diagnostic(path,params,result)
             if result.get('status')==200 and isinstance(payload,dict) and payload.get('code') in (0,'0'):return payload.get('data')
             if attempt==0 and await wait_verification():continue
-            code=payload.get('code') if isinstance(payload,dict) else '非JSON响应'
+            await progress('collection_api_diagnostic',state['last_request_diagnostic'])
+            code=payload.get('code') if isinstance(payload,dict) else None
+            if not (type(code) is int and abs(code)<=10**12 or code=='0'):code='缺失或非标准'
             raise RuntimeError(f'TikTok商品接口读取失败（HTTP {result.get("status")}，code {code}），请检查当前环境的登录或安全验证')
     try:
         await wait_verification()
@@ -377,7 +408,9 @@ async def collect(page,site,identity,check_stop,progress):
         while True:
             params['page_number']=str(page_number)
             data=await request(PRODUCTS_PATH,params)
-            if not isinstance(data,dict) or not isinstance(data.get('products'),list):raise RuntimeError('商品列表接口结构无法识别')
+            if not isinstance(data,dict) or not isinstance(data.get('products'),list):
+                await progress('collection_api_diagnostic',state['last_request_diagnostic'])
+                raise RuntimeError('商品列表接口结构无法识别，请查看前一条TikTok接口诊断日志')
             count=data.get('total_product_count')
             if not isinstance(count,int) or isinstance(count,bool) or not 0<=count<=100000:raise RuntimeError('商品接口未返回有效在售总数')
             if total is None:
