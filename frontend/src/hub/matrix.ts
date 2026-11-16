@@ -16,6 +16,35 @@ export function matrixTime(value:string|null|undefined):string {
  return new Date(date.getTime()+8*60*60*1000).toISOString().slice(0,19).replace('T',' ')
 }
 
+// 环境列表的两类任务独立展示；任务终态不能抹掉历史完成时间。
+export function operationDisplay(operation:any, kind:'listing'|'collection') {
+ const op=operation||{}, at=op.last_success_at
+ const full=at?matrixTime(at):''
+ const short=full&&full!=='—'?full.slice(5,16):''
+ const history=short?`上次${op.last_success_partial?'部分成功':'成功'}：${short}`:''
+ const result=(text:string,tone='',detail=history)=>({text,tone,detail,title:[text,full?`上次${op.last_success_partial?'部分成功':'成功'}：${full}`:'',op.error||''].filter(Boolean).join('；')})
+ const done=kind==='listing'?op.submission==='confirmed':op.collection_status==='committed'
+ if(done){
+  if(op.partial)return result('部分成功','awaiting_attention',short?`完成于 ${short}`:'')
+  return result(short||'已完成','succeeded','')
+ }
+ if(kind==='listing'&&op.submission==='unknown')return result('结果未知','awaiting_attention')
+ if(kind==='listing'&&op.submission==='rejected')return result('平台拒绝','failed')
+ if(kind==='collection'&&op.collection_status==='validation_failed')return result('校验失败','failed')
+ if(['failed','cancelled','awaiting_attention','partial_success'].includes(op.status))return result(op.status==='partial_success'?'未完成':label(op.status),op.status==='cancelled'?'':'failed')
+ if(op.status==='queued')return result('排队中','running')
+ if(op.status==='running'){
+  const common:Record<string,string>={checking_environment:'检查环境',starting_environment:'启动环境',connecting_browser:'连接浏览器',environment_ready:'环境已就绪',waiting_login:'等待人工登录',waiting_verification:'等待安全验证'}
+  const listing:Record<string,string>={waiting_supply:'等待货盘',generating_file:'生成文件',file_ready:'文件就绪',downloading_file:'下载文件',file_verified:'等待导入',opening_upload:'打开上传页',logged_in:'等待上传',checking_language:'检查页面语言',switching_language:'切换页面语言',verifying_language:'核对页面语言',language_ready:'等待上传',closing_account_menu:'准备上传',account_menu_closed:'准备上传',upload_parsing:'上传解析中',upload_parsed:'准备导入',submission_pending:'提交中',listing_receipt:'核对回执'}
+  const collection:Record<string,string>={opening_shop:'打开店铺',collecting:'正在采集',collecting_products:'采集商品及SKU',collection_count:'读取商品数量',opening_product_analysis:'打开商品分析',collecting_product_analysis:'采集商品分析',collecting_product_analysis_missing:'补查商品分析',opening_orders:'读取订单',collection_orders:'读取订单',collection_checked:'采集完成',collection_api_diagnostic:'正在采集',uploading:'上传中',validating_collection:'校验中'}
+  let stage=common[op.stage]||(kind==='listing'?listing:collection)[op.stage]
+  if(!stage)stage=kind==='collection'?'等待前置步骤':'执行中'
+  if(kind==='listing'&&op.submission==='request_sent'&&!listing[op.stage]&&!common[op.stage])stage='等待平台结果'
+  return result(stage,op.stage==='waiting_verification'?'awaiting_attention':'running')
+ }
+ return result(short||(kind==='listing'?'未上品':'未采集'),short?'succeeded':'','')
+}
+
 // 展示校验字段和原因，不回显可能包含凭据的 input 或整个响应体。
 export function matrixRequestError(error:unknown):string {
  const response=(error as {response?:{status?:number;data?:{detail?:unknown}}}|null)?.response

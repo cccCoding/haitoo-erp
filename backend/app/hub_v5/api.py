@@ -294,7 +294,8 @@ def environments(q: str = "", site: str = "", group: str = "", agent_id: int | N
             for v in exact_values:
                 if v in {env.name, env.container_code, env.serial}: matches.setdefault(v, []).append(env.id)
     groups = db.scalars(s.environment_query(db, actor).order_by(None).with_only_columns(MatrixEnvironment.group_name).distinct().order_by(MatrixEnvironment.group_name)).all()
-    return {"groups": groups, "items": [s.env_view(db,e,actor) for e in envs], "total": count, "page": page, "page_size": page_size,
+    operations = s.operation_views(db, [e.id for e in envs], actor)
+    return {"groups": groups, "items": [s.env_view(db,e,actor,operations[e.id]) for e in envs], "total": count, "page": page, "page_size": page_size,
         "unmatched": [v for v in exact_values if v not in matches], "duplicates": {v: ids for v,ids in matches.items() if len(ids)>1}}
 
 

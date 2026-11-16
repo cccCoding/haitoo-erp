@@ -9,7 +9,7 @@ from sqlalchemy import select, func, or_, and_, String
 from fastapi import HTTPException
 from .. import hub
 from ..security import validate_supply_user_access
-from ..models import Company, User, Role, HubAgent, HubUploadTask, HubRuntimeLock, SupplyStrategy, TiktokCategoryCatalog
+from ..models import Company, User, Role, HubAgent, HubUploadTask, HubRuntimeLock, SupplyStrategy, SupplyJob, TiktokCategoryCatalog
 from ..supply_common import digest, validate_strategy, eligible_materials, template_version
 from ..tiktok_export import catalog_listing_options
 from .models import *
@@ -178,7 +178,54 @@ def own_snapshot(db, actor, shop_id):
         .order_by(MatrixCollection.committed_at.desc(), MatrixCollection.id.desc()).limit(1))
 
 
-def env_view(db, env, actor):
+def operation_views(db, environment_ids, actor):
+    """按任务类型读取最近进度和历史成功记录，按当前账号与本机设备隔离。"""
+    views = {identity: {} for identity in environment_ids}
+    if not views:
+        return views
+    for name, task in (("listing", "listing.catalog"), ("collection", "shop.collect")):
+        base = select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).where(
+            MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id,
+            MatrixRun.owner_id == actor.id, MatrixItem.environment_id.in_(environment_ids),
+            MatrixRun.frozen["config"]["tasks"].cast(String).contains('"' + task + '"'))
+        if db.info.get("matrix_local_agent_id"):
+            base = base.where(MatrixItem.agent_id == db.info["matrix_local_agent_id"])
+        success = MatrixItem.submission == "confirmed" if name == "listing" else MatrixItem.collection_status == "committed"
+        for historical in (False, True):
+            if historical:
+                completed_at = HubUploadTask.completed_at if name == "listing" else MatrixCollection.committed_at
+                query = base.where(success).join(HubUploadTask, HubUploadTask.id == MatrixItem.upload_task_id) if name == "listing" else base.where(success).join(
+                    MatrixCollection, and_(MatrixCollection.item_id == MatrixItem.id, MatrixCollection.status == "committed"))
+                ranked = query.where(completed_at.is_not(None)).with_only_columns(MatrixItem.id,
+                    func.row_number().over(partition_by=MatrixItem.environment_id,
+                        order_by=(completed_at.desc(), MatrixItem.id.desc())).label("position")).subquery()
+                latest = select(ranked.c.id).where(ranked.c.position == 1)
+            else:
+                latest = base.with_only_columns(func.max(MatrixItem.id)).group_by(MatrixItem.environment_id)
+            collection_id = select(func.max(MatrixCollection.id)).where(
+                MatrixCollection.item_id == MatrixItem.id, MatrixCollection.status == "committed").correlate(MatrixItem).scalar_subquery()
+            rows = db.execute(select(MatrixItem, HubUploadTask, MatrixCollection, SupplyJob.state).outerjoin(
+                HubUploadTask, HubUploadTask.id == MatrixItem.upload_task_id).outerjoin(
+                MatrixCollection, MatrixCollection.id == collection_id).outerjoin(
+                SupplyJob, SupplyJob.id == MatrixItem.supply_job_id
+            ).where(MatrixItem.id.in_(latest))).all()
+            for item, upload, collection, supply_state in rows:
+                view = views[item.environment_id].setdefault(name, {})
+                receipt = item.result.get("listing", {})
+                partial = bool(receipt.get("rejected")) or (
+                    receipt.get("accepted_count") is not None and receipt.get("imported_count") is not None
+                    and receipt["accepted_count"] < receipt["imported_count"])
+                if historical:
+                    completed = upload.completed_at if name == "listing" and upload else collection.committed_at if collection else None
+                    view.update(last_success_at=instant(completed), last_success_partial=partial if name == "listing" else False)
+                else:
+                    view.update(item_view(item), partial=partial if name == "listing" else False)
+                    if name == "listing" and item.stage == "waiting_supply" and supply_state in {"queued", "running", "retry_wait"}:
+                        view["stage"] = "generating_file"
+    return views
+
+
+def env_view(db, env, actor, operations=None):
     from .collections import snapshot_view
     agents = db.scalars(select(HubAgent).join(MatrixAccess, MatrixAccess.agent_id == HubAgent.id).where(MatrixAccess.environment_id == env.id,
         MatrixAccess.available.is_(True), HubAgent.company_id == actor.company_id, HubAgent.is_active.is_(True),
@@ -195,7 +242,8 @@ def env_view(db, env, actor):
         "account_names": env.account_names, "hub_identity": env.hub_identity, "observed_at": instant(env.observed_at),
         "shop": {"id": shop.id, "external_id": shop.external_id, "name": shop.name} if shop else None,
         "devices": [device_view(db, a) for a in agents], "latest_item": item_view(item) if item else None,
-        "snapshot": snapshot_view(db, snap) if snap else None}
+        "snapshot": snapshot_view(db, snap) if snap else None,
+        "operations": operations if operations is not None else operation_views(db, [env.id], actor)[env.id]}
 
 
 def item_view(item):

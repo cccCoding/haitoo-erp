@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError} from '../src/hub/matrix.ts'
+import {operationDisplay,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError} from '../src/hub/matrix.ts'
 
 test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
  assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
@@ -142,4 +142,28 @@ test('verification reminders follow active stages and clear on resume or termina
  assert.equal(needsVerification(item),false)
  assert.equal(runDisplayStatus(run),'failed')
  assert.equal(itemDisplayStatus(item),'failed')
+})
+
+test('operation cells show history independently and keep it during queued, failed and cancelled attempts',()=>{
+ const last_success_at='2026-11-15T10:30:00Z'
+ assert.equal(operationDisplay(null,'listing').text,'未上品')
+ assert.equal(operationDisplay(null,'collection').text,'未采集')
+ assert.equal(operationDisplay({last_success_at},'listing').text,'11-15 18:30')
+ for(const [status,text] of [['queued','排队中'],['failed','失败'],['cancelled','已取消'],['awaiting_attention','待人工处理']]){
+  const cell=operationDisplay({status,last_success_at},'collection')
+  assert.equal(cell.text,text)
+  assert.equal(cell.detail,'上次成功：11-15 18:30')
+  assert.match(cell.title,/2026-11-15 18:30:00/)
+ }
+})
+test('operation cells show only their own stages and completed business results override whole-task failures',()=>{
+ assert.equal(operationDisplay({status:'running',stage:'waiting_supply'},'listing').text,'等待货盘')
+ assert.equal(operationDisplay({status:'running',stage:'waiting_supply'},'collection').text,'等待前置步骤')
+ assert.equal(operationDisplay({status:'running',stage:'collecting_products'},'collection').text,'采集商品及SKU')
+ assert.equal(operationDisplay({status:'running',stage:'validating_collection',collection_status:'staged'},'collection').text,'校验中')
+ assert.equal(operationDisplay({status:'failed',submission:'confirmed',last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'11-15 18:30')
+ assert.equal(operationDisplay({status:'partial_success',submission:'confirmed',partial:true,last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'部分成功')
+ assert.equal(operationDisplay({status:'running',submission:'unknown'},'listing').text,'结果未知')
+ assert.equal(operationDisplay({status:'running',stage:'waiting_verification'},'collection').text,'等待安全验证')
+ assert.equal(operationDisplay({status:'failed',collection_status:'committed',last_success_at:'2026-11-15T10:30:00Z'},'collection').text,'11-15 18:30')
 })

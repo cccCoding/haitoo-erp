@@ -1617,6 +1617,49 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET','/hub-v5/admin/devices?user_id=2').status_code,404)
         self.assertTrue(all(d['user_id']==1 for d in self.request('GET','/hub-v5/admin/devices').json()['items']))
 
+    def test_environment_operations_keep_independent_history_and_owner_device_scope(self):
+        run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
+        cid,response=self.upload(item,creds,self.package())
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'}).status_code,200)
+        with self.sessions() as db:
+            completed=db.get(MatrixCollection,cid).committed_at.replace(tzinfo=timezone.utc).isoformat()
+        new,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']))
+        listed=self.request('GET','/hub-v5/environments').json()['items'][0]['operations']
+        self.assertEqual(listed['collection']['id'],item)
+        self.assertEqual(listed['collection']['last_success_at'],completed)
+        self.assertEqual(listed['listing']['id'],new['items'][0]['id'])
+        self.assertEqual(listed['listing']['status'],'queued')
+        self.assertNotIn('last_success_at',listed['listing'])
+        with self.sessions() as db:
+            latest=db.get(MatrixItem,new['items'][0]['id'])
+            latest.submission='confirmed';latest.status='partial_success'
+            latest.result={'listing':{'accepted_count':6,'imported_count':10}}
+            task=HubUploadTask(company_id=1,created_by=1,export_filename='history.xlsx',completed_at=datetime(2026,11,15,10,30))
+            db.add(task);db.flush();latest.upload_task_id=task.id
+            db.commit()
+        next_run,_=self.make_run()
+        with self.sessions() as db:
+            latest=db.get(MatrixItem,next_run['items'][0]['id']);latest.status='cancelled'
+            db.get(MatrixRun,next_run['id']).status='cancelled';db.commit()
+        listed=self.request('GET','/hub-v5/environments').json()['items'][0]['operations']
+        self.assertEqual(listed['listing']['last_success_at'],'2026-11-15T10:30:00+00:00')
+        self.assertTrue(listed['listing']['partial'])
+        self.assertTrue(listed['listing']['last_success_partial'])
+        self.assertEqual(listed['collection']['status'],'cancelled')
+        self.assertEqual(listed['collection']['last_success_at'],completed)
+        with self.sessions() as db:
+            actor=db.get(User,1)
+            db.info['matrix_local_agent_id']=2
+            self.assertEqual(s.operation_views(db,[self.env],actor)[self.env],{})
+            db.info.pop('matrix_local_agent_id')
+            db.get(MatrixRun,run['id']).owner_id=3
+            db.get(MatrixRun,new['id']).owner_id=3
+            db.commit()
+        listed=self.request('GET','/hub-v5/environments').json()['items'][0]['operations']
+        self.assertNotIn('listing',listed)
+        self.assertNotIn('last_success_at',listed['collection'])
+
     def test_collected_filter_matches_saved_snapshots_across_list_metrics_and_exports(self):
         own,_=self.make_run();item,creds=self.claim(own);shop=self.bind(item,creds)
         _,result=self.upload(item,creds,self.package())
