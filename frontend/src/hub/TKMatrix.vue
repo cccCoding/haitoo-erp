@@ -409,7 +409,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   <div v-if="tab==='data'" class="mx-summary mx-data-summary"><b>经营数据总览</b><button :disabled="busy" @click="download">导出 CSV</button><button :disabled="busy" @click="refresh">刷新数据</button></div>
   <div v-if="tab==='data'" class="mx-cards"><article v-for="[name,value,share,tone] in cards" :key="name" :class="tone"><span>{{name}}</span><strong>{{value}}</strong><small v-if="share">{{share}}</small></article></div>
   <section v-if="tab!=='automation'" class="mx-panel">
-    <div v-if="verificationRuns.length" class="mx-verification" role="alert"><b>⚠ 需要人工安全验证</b><p>请在对应执行设备的 HubStudio 环境完成 TikTok 验证，完成后任务自动继续，最多等待 10 分钟。</p><button v-for="r in verificationRuns" :key="r.id" :disabled="busy" @click="openRun(r)">查看 #{{r.id}} · {{verificationItems(r).map((i:any)=>i.environment_name||`环境 #${i.environment_id}`).join('、')}}</button></div>
+    <div v-if="verificationRuns.length" class="mx-verification" role="alert"><b>⚠ 需要人工完成验证码或安全验证</b><p>请在对应执行设备的 HubStudio 环境完成 TikTok 邮箱/短信验证码或安全验证，完成后任务自动继续，最多等待 10 分钟。</p><button v-for="r in verificationRuns" :key="r.id" :disabled="busy" @click="openRun(r)">查看 #{{r.id}} · {{verificationItems(r).map((i:any)=>i.environment_name||`环境 #${i.environment_id}`).join('、')}}</button></div>
     <div v-if="tab==='environments'" class="mx-summary"><b>环境列表</b><span>共 {{total}} 个环境 · {{runSummary.running||0}} 项运行中 · {{runSummary.awaiting_attention||0}} 项待人工</span><button :disabled="busy" @click="refresh">刷新数据</button></div>
     <form class="mx-filters" @submit.prevent="applyFilters">
       <input v-model="filters.q" class="mx-filter-search" aria-label="搜索环境或店铺" placeholder="搜索环境、编号、店铺或账号"/>

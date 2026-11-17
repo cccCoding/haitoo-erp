@@ -108,11 +108,21 @@ def capture_context(page,site):
     return state
 
 
-async def open_environment(page,site,check_stop,progress):
+async def open_environment(page,site,check_stop,progress,login_session=None):
     config=profile(site)
     capture_context(page,site)
     await progress('opening_shop','正在打开所选环境的商品管理页')
     await page.goto(config['url'],wait_until='domcontentloaded',timeout=60000)
+    if login_session is not None:
+        await login_session.wait(page,check_stop,progress)
+        # 登录可能落到首页，重新打开任务入口以捕获当前环境的商品接口。
+        if urlsplit(page.url).path != '/product/manage':
+            await page.goto(config['url'],wait_until='domcontentloaded',timeout=60000)
+            await login_session.wait(page,check_stop,progress)
+        if not allowed(page.url,site) or urlsplit(page.url).path != '/product/manage':
+            raise RuntimeError('登录后未进入目标站点的商品管理页，请核对环境')
+        await page.get_by_role('tab',name=re.compile(r'^(?:在售|Live|On sale)\s*[\d,]+$',re.I)).wait_for(state='visible',timeout=30000)
+        return
     for tick in range(600):
         await check_stop()
         if 'login' not in page.url.lower():

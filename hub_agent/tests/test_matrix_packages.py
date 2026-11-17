@@ -322,6 +322,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(kwargs['page'],page)
             self.assertEqual(kwargs['upload_url'],tiktok.profile('MY')['upload_url'])
             self.assertEqual(kwargs['expected_count'],10)
+            self.assertEqual(kwargs['login_session'].container_code,'env-7')
             self.assertEqual(destination.read_bytes(),content)
             page.url=kwargs['upload_url']
             await kwargs['on_upload_ready']()
@@ -396,8 +397,9 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             browser=SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(return_value=page))],close=AsyncMock())
             manager=MagicMock();manager.__aenter__=AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))));manager.__aexit__=AsyncMock(return_value=False)
             hub=SimpleNamespace(environments=AsyncMock(return_value=[{'container_code':'env-7'}]),start=AsyncMock(return_value=9222))
-            with patch('matrix_runtime.HubstudioClient',return_value=hub),patch('matrix_runtime.async_playwright',return_value=manager),self.assertLogs('matrix_runtime',level='WARNING') as logs:
+            with patch('matrix_runtime.HubstudioClient',return_value=hub),patch('matrix_runtime.async_playwright',return_value=manager),patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock) as open_page,self.assertLogs('matrix_runtime',level='WARNING') as logs:
                 await runtime.execute()
+            open_page.assert_awaited_once()
             report=client.post.await_args.kwargs['json']
             self.assertEqual(report['status'],'failed');self.assertIn('sdk.indexOf is not a function',report['message'])
             for text in [report['message'],*logs.output]:

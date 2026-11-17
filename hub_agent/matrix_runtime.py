@@ -15,6 +15,7 @@ from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
 from error_diagnostics import execution_error, safe_text
 from plugins import tiktok, flash_sales
+from seller_login import SellerLogin
 
 logger=logging.getLogger(__name__)
 
@@ -24,8 +25,9 @@ def digest(value):
 
 
 class MatrixRuntime:
-    def __init__(self,host,root,save_config,upload):
+    def __init__(self,host,root,save_config,upload,attempt_login=None):
         self.host,self.root,self.save_config,self.upload=host,Path(root),save_config,upload
+        self.attempt_login=attempt_login
         self.root.mkdir(parents=True,exist_ok=True)
         self.install_uuid=host.config.setdefault('install_uuid',str(uuid.uuid4()));save_config(host.config)
         host.state['matrix_hub_identity']=host.config.get('matrix_hub_identity')
@@ -207,8 +209,10 @@ class MatrixRuntime:
                     # 按任务、站点固定适配器；插件未覆盖的采集站点使用内置实现。
                     adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site)
                     collector=self.adapter('shop.collect',site) if 'shop.collect' in tasks else None
-                    if not set(tasks)&{'listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect'}:
-                        await tiktok.open_environment(page,site,self.check_stop,self.progress)
+                    login_session=SellerLogin(hub,claim['environment']['container_code'],self.attempt_login)
+                    # 内置上品在上传页检查登录；插件及其他任务由宿主预先完成登录。
+                    if 'listing.catalog' not in tasks or hasattr(adapter,'upload'):
+                        await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session)
                     target=await self.client.post(self.path('environment-target'),json=self.credentials())
                     identity=target['identity']
                     await self.progress('environment_ready',f"目标环境已就绪：{claim['environment']['name']}，按环境归档执行结果")
@@ -248,7 +252,7 @@ class MatrixRuntime:
                         elif adapter is tiktok:
                             result=await self.upload(port,destination,before_import=before_import,on_upload_ready=upload_ready,
                                 on_progress=self.progress,expected_count=file['expected_count'],site=site,page=page,
-                                upload_url=tiktok.profile(site)['upload_url'],check_stop=self.check_stop)
+                                upload_url=tiktok.profile(site)['upload_url'],check_stop=self.check_stop,login_session=login_session)
                         else:
                             account=await hub.bound_account(claim['environment']['container_code'])
                             result=await self.upload(port,destination,before_import=before_import,account=account,on_progress=self.progress,
@@ -282,7 +286,7 @@ class MatrixRuntime:
                             raise RuntimeError('秒杀续期存在待核对活动，请查看活动明细')
                     if 'shop.collect' in tasks and item.get('collection_status') != 'committed':
                         if set(tasks)&{'listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect'}:
-                            await tiktok.open_environment(page,site,self.check_stop,self.progress)
+                            await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session)
                         package=await collector.collect(page,site,identity,self.check_stop,self.progress)
                         journal={**journal,'identity':identity,'collection':package};atomic(journal_path,journal)
                         await self.progress('uploading','采集完成，正在校验并提交固定数据包')

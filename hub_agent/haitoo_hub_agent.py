@@ -568,7 +568,7 @@ async def expand_upload_steps(page, check_stop=None):
     return True
 
 
-async def wait_for_upload_page(page, on_login_required=None, account=None, upload_url=BULK_UPLOAD_URL, check_stop=None):
+async def wait_for_upload_page(page, on_login_required=None, account=None, upload_url=BULK_UPLOAD_URL, check_stop=None, login_session=None, on_progress=None):
     """等待人工登录；在明确出现上传控件前不上传或提交。"""
     login_deadline = None
     return_to_upload = False
@@ -576,6 +576,9 @@ async def wait_for_upload_page(page, on_login_required=None, account=None, uploa
     login_attempted = False
     while True:
         if check_stop:await check_stop()
+        if login_session is not None:
+            if await login_session.wait(page, check_stop, lambda stage, message: progress(on_progress, stage, message)):
+                return_to_upload = True
         if login_deadline is not None and time.monotonic() >= login_deadline:
             raise RuntimeError("等待 TikTok 登录超时（10 分钟），尚未上传或提交；请登录后核对并重试")
         try:
@@ -617,7 +620,7 @@ async def wait_for_upload_page(page, on_login_required=None, account=None, uploa
         await asyncio.sleep(1)
 
 
-async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None, on_login_required=None, on_upload_ready=None, account=None, on_progress=None, expected_count=None, site=None, page=None, upload_url=None, check_stop=None):
+async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None, on_login_required=None, on_upload_ready=None, account=None, on_progress=None, expected_count=None, site=None, page=None, upload_url=None, check_stop=None, login_session=None):
     """上传后点击一次导入，明确导入成功才完成；未知结果交由人工核对。"""
     if xlsx_path.suffix.lower() != ".xlsx":
         raise RuntimeError("TikTok 批量上传仅支持 .xlsx 文件，尚未上传")
@@ -643,11 +646,11 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                     upload_url = "https://seller-id.tokopedia.com/product/batch/publish?entry-from=hub&shop_region=ID&step=2"
             await progress(on_progress, 'opening_upload', '正在打开所选环境的批量上传页')
             await open_bulk_upload(page, upload_url)
-            await wait_for_upload_page(page, on_login_required, account, upload_url, check_stop)
+            await wait_for_upload_page(page, on_login_required, account, upload_url, check_stop, login_session, on_progress)
             await progress(on_progress, "logged_in", "TikTok 已登录，批量上传页已就绪；尚未上传")
             operation = "通过账号菜单检查上传页语言"
             await ensure_simplified_chinese(page, on_progress)
-            await wait_for_upload_page(page, on_login_required, account, upload_url, check_stop)
+            await wait_for_upload_page(page, on_login_required, account, upload_url, check_stop, login_session, on_progress)
             if on_upload_ready:
                 await on_upload_ready()
             operation = "上传 XLSX"
@@ -742,7 +745,7 @@ class AgentRuntime:
         self.synced_monotonic = None
         self.last_sync_attempt = 0
         self.import_possible = False
-        self.matrix = MatrixRuntime(self, APP_SUPPORT_PATH / "matrix", save_config, upload_and_import)
+        self.matrix = MatrixRuntime(self, APP_SUPPORT_PATH / "matrix", save_config, upload_and_import, attempt_account_login)
         self.state["install_uuid"] = self.matrix.install_uuid
         self.connector = ConnectorServer(self.state, PORTAL_URL, port=STATUS_PORT)
 

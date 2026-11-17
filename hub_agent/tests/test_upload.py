@@ -890,6 +890,33 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         submit.click.assert_not_awaited()
         self.assertEqual(page.goto.await_count, 2)
 
+    async def test_shared_login_session_returns_to_upload_before_using_file(self):
+        manager, submit, file_input, page = self.controls()
+        page.url = 'https://seller.tiktokshopglobalselling.com/account/login'
+        session = MagicMock()
+        checks = 0
+        async def finish_login(*_):
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                file_input.set_input_files.assert_not_awaited()
+                page.import_button.click.assert_not_awaited()
+                page.url = 'https://seller.tiktokshopglobalselling.com/'
+                return True
+            return False
+        session.wait = AsyncMock(side_effect=finish_login)
+        async def navigate(url, **_):
+            if checks:page.url = url
+        page.goto.side_effect = navigate
+        with patch.object(self.agent, 'async_playwright', return_value=manager):
+            await self.agent.upload_and_import(1234, Path(self.temp.name) / 'test.xlsx',
+                login_session=session, check_stop=AsyncMock())
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertEqual(page.url, self.agent.BULK_UPLOAD_URL)
+        file_input.set_input_files.assert_awaited_once()
+        page.import_button.click.assert_awaited_once()
+        submit.click.assert_not_awaited()
+
     async def test_login_timeout_never_uploads_or_submits(self):
         manager, submit, file_input, page = self.controls()
         page.url = "https://seller.tiktokshopglobalselling.com/account/login"

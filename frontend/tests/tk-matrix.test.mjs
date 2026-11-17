@@ -164,6 +164,6 @@ test('operation cells show only their own stages and completed business results 
  assert.equal(operationDisplay({status:'failed',submission:'confirmed',last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'11-15 18:30')
  assert.equal(operationDisplay({status:'partial_success',submission:'confirmed',partial:true,last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'部分成功')
  assert.equal(operationDisplay({status:'running',submission:'unknown'},'listing').text,'结果未知')
- assert.equal(operationDisplay({status:'running',stage:'waiting_verification'},'collection').text,'等待安全验证')
+ assert.equal(operationDisplay({status:'running',stage:'waiting_verification'},'collection').text,'等待人工验证')
  assert.equal(operationDisplay({status:'failed',collection_status:'committed',last_success_at:'2026-11-15T10:30:00Z'},'collection').text,'11-15 18:30')
 })

@@ -34,7 +34,7 @@ export function operationDisplay(operation:any, kind:'listing'|'collection') {
  if(['failed','cancelled','awaiting_attention','partial_success'].includes(op.status))return result(op.status==='partial_success'?'未完成':label(op.status),op.status==='cancelled'?'':'failed')
  if(op.status==='queued')return result('排队中','running')
  if(op.status==='running'){
-  const common:Record<string,string>={checking_environment:'检查环境',starting_environment:'启动环境',connecting_browser:'连接浏览器',environment_ready:'环境已就绪',waiting_login:'等待人工登录',waiting_verification:'等待安全验证'}
+  const common:Record<string,string>={checking_environment:'检查环境',starting_environment:'启动环境',connecting_browser:'连接浏览器',environment_ready:'环境已就绪',auto_login:'正在自动登录',login_submitted:'等待登录确认',waiting_login:'等待人工登录',waiting_verification:'等待人工验证'}
   const listing:Record<string,string>={waiting_supply:'等待货盘',generating_file:'生成文件',file_ready:'文件就绪',downloading_file:'下载文件',file_verified:'等待导入',opening_upload:'打开上传页',logged_in:'等待上传',checking_language:'检查页面语言',switching_language:'切换页面语言',verifying_language:'核对页面语言',language_ready:'等待上传',closing_account_menu:'准备上传',account_menu_closed:'准备上传',upload_parsing:'上传解析中',upload_parsed:'准备导入',submission_pending:'提交中',listing_receipt:'核对回执'}
   const collection:Record<string,string>={opening_shop:'打开店铺',collecting:'正在采集',collecting_products:'采集商品及SKU',collection_count:'读取商品数量',opening_product_analysis:'打开商品分析',collecting_product_analysis:'采集商品分析',collecting_product_analysis_missing:'补查商品分析',opening_orders:'读取订单',collection_orders:'读取订单',collection_checked:'采集完成',collection_api_diagnostic:'正在采集',uploading:'上传中',validating_collection:'校验中'}
   let stage=common[op.stage]||(kind==='listing'?listing:collection)[op.stage]
@@ -129,7 +129,7 @@ Object.assign(statusLabels,{opening_shop:'打开商品管理页',environment_rea
 
 Object.assign(statusLabels,{collection_count:'读取在售商品总数'})
 
-Object.assign(statusLabels,{waiting_verification:'等待人工安全验证'})
+Object.assign(statusLabels,{auto_login:'正在自动登录',login_submitted:'等待登录确认',waiting_verification:'等待人工验证'})
 
 export function sortMatrixRows<T>(rows:T[],key:string,direction:'asc'|'desc'|null):T[]{
  if(!key||!direction)return rows
