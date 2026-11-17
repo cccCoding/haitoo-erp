@@ -687,6 +687,32 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             db.get(HubAgent,2).user_id=2;db.commit()
         self.assertEqual(self.request('GET',f'/hub-v5/runs?environment_id={self.env}',uid=2).json()['total'],0)
 
+    def test_history_exposes_actual_attempt_time_and_stop_stage_without_batch_end(self):
+        envs=self.sync(1,[{'container_code':'env-1','name':'测试环境','site':'MY'},
+                         {'container_code':'env-2','name':'第二环境','site':'MY'}],version=1999999999)
+        run,_=self.make_run(ids=envs);item,creds=self.claim(run)
+        response=self.ar('POST',f'/agent/items/{item}/events',json={**creds,'source_id':'last-progress','stage':'collecting_products','message':'正在读取商品'})
+        self.assertEqual(response.status_code,200,response.text)
+        response=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'cancelled','message':'用户停止本次执行'})
+        self.assertEqual(response.status_code,200,response.text)
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()
+        first,queued=detail['items']
+        self.assertIsNone(detail['completed_at'])
+        self.assertEqual(first['execution']['stop_stage'],'collecting_products')
+        self.assertIsNotNone(first['execution']['started_at'])
+        self.assertIsNotNone(first['execution']['ended_at'])
+        self.assertEqual(first['error'],'用户停止本次执行')
+        self.assertEqual(queued['execution'],{'started_at':None,'ended_at':None,'stop_stage':None})
+        # 老记录未保存结束前的阶段时，使用该次尝试最后一条阶段日志。
+        with self.sessions() as db:
+            event=db.scalar(select(MatrixEvent).where(MatrixEvent.run_id==run['id'],MatrixEvent.kind=='item.result'))
+            self.assertEqual(event.payload['stage'],'collecting_products')
+            event.payload={k:v for k,v in event.payload.items() if k!='stage'}
+            db.commit()
+        history=self.request('GET','/hub-v5/runs',params={'environment_id':first['environment_id']}).json()['items'][0]
+        self.assertEqual(history['items'][0]['execution']['stop_stage'],'collecting_products')
+        self.assertIsNotNone(history['items'][0]['execution']['ended_at'])
+
     def test_shop_history_includes_other_environments_with_same_stable_shop(self):
         envs=self.sync(1,[{'container_code':'env-1','name':'测试环境','group_name':'分组A','site':'MY'},
             {'container_code':'env-2','name':'第二环境','group_name':'分组A','site':'MY'}],version=1999999999)
@@ -1118,6 +1144,64 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         self.assertIn("'=HYPERLINK",response.text)
         self.assertNotIn('None',response.text)
+
+    def test_cancel_queued_history_item_does_not_stop_other_environments(self):
+        envs=self.sync(1,[{'container_code':'env-1','name':'测试环境','site':'MY'},
+                         {'container_code':'env-2','name':'第二环境','site':'MY'}],version=1999999999)
+        run,_=self.make_run(ids=envs)
+        active,creds=self.claim(run)
+        pending=run['items'][1]['id']
+        path=f'/hub-v5/run-items/{pending}/cancel'
+        for _ in range(2):
+            response=self.request('POST',path,json={})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()['status'],'cancelled')
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()
+        self.assertFalse(detail['stop_requested'])
+        self.assertEqual(detail['status'],'running')
+        self.assertEqual([i['status'] for i in detail['items']],['running','cancelled'])
+        self.assertFalse(self.ar('POST',f'/agent/items/{active}/renew',json=creds).json()['stop_requested'])
+        self.assertEqual(self.ar('POST',f'/agent/items/{pending}/claim',json={}).status_code,409)
+        with self.sessions() as db:
+            events=db.scalars(select(MatrixEvent).where(MatrixEvent.run_id==run['id'],MatrixEvent.kind=='item.result')).all()
+            self.assertEqual(len(events),1)
+            self.assertEqual(events[0].payload['item_id'],pending)
+
+    def test_cancel_queued_history_item_is_owner_and_device_scoped(self):
+        run,_=self.make_run();item=run['items'][0]['id'];path=f'/hub-v5/run-items/{item}/cancel'
+        for uid in (2,5):
+            response=self.request('POST',path,uid=uid,json={})
+            self.assertEqual(response.status_code,404,response.text)
+        response=self.client.post(path,json={},headers={'Authorization':f'Bearer {self.tokens[1]}',
+            'X-Matrix-Install-UUID':str(__import__('uuid').UUID(int=2))})
+        self.assertEqual(response.status_code,404,response.text)
+        self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}").json()['status'],'queued')
+        response=self.request('POST',path,json={})
+        self.assertEqual(response.status_code,200,response.text)
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()
+        self.assertEqual(detail['status'],'cancelled')
+        self.assertIsNotNone(detail['completed_at'])
+
+    def test_cancelling_a_queued_retry_does_not_reuse_previous_attempt_duration(self):
+        run,_=self.make_run();item,creds=self.claim(run)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'网络中断'}).status_code,200)
+        self.assertEqual(self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry'}).status_code,200)
+        response=self.request('POST',f'/hub-v5/run-items/{item}/cancel',json={})
+        self.assertEqual(response.status_code,200,response.text)
+        execution=self.request('GET',f"/hub-v5/runs/{run['id']}").json()['items'][0]['execution']
+        self.assertIsNone(execution['started_at'])
+        self.assertIsNone(execution['ended_at'])
+        self.assertEqual(execution['stop_stage'],'queued')
+
+    def test_cancel_queued_history_item_rejects_a_claim_race(self):
+        run,_=self.make_run();item,creds=self.claim(run)
+        response=self.request('POST',f'/hub-v5/run-items/{item}/cancel',json={})
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn('任务状态已变化',response.json()['detail'])
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()
+        self.assertEqual(detail['items'][0]['status'],'running')
+        self.assertFalse(detail['stop_requested'])
+        self.assertFalse(self.ar('POST',f'/agent/items/{item}/renew',json=creds).json()['stop_requested'])
 
     def test_stop_does_not_fake_active_cancellation(self):
         run,_=self.make_run();item,creds=self.claim(run)

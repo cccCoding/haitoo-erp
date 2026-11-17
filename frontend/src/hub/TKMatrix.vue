@@ -333,6 +333,23 @@ async function cancelQueuedRun(target:any){
   notice.value=runs.value.find(r=>r.id===target.id)?.status==='cancelled'?`运行 #${target.id} 已取消`:`运行 #${target.id} 已请求停止，正在等待设备安全结束`
  })
 }
+const historyCancellingItem=ref<number|null>(null)
+async function cancelHistoryItem(target:any,item:any){
+ if(busy.value||!canManageRun(target)||item.status!=='queued'||target.stop_requested)return
+ historyError.value=''
+ await perform(async()=>{
+  historyCancellingItem.value=item.id
+  try{
+   await api.post(`/hub-v5/run-items/${item.id}/cancel`,{},auth())
+   await Promise.all([loadHistory(),loadRuns(),loadRows()])
+  }catch(e){
+   handle(e)
+   const message=matrixRequestError(e)
+   await loadHistory()
+   historyError.value=message
+  }finally{historyCancellingItem.value=null}
+ })
+}
 async function logs(){if(dialog.value==='run')await viewer.load()}
 async function copyLogs(){
  const id=run.value?.id,scope=runItemId.value
@@ -423,7 +440,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   </div>
   </template>
 </section>
-<MatrixRunHistory v-if="dialog==='history'&&access.enabled" :scope="historyScope" :runs="historyRuns" :total="historyTotal" :page="historyPage" :loading="historyLoading" :error="historyError" :scroll-top="historyScroll" @close="close" @refresh="loadHistory" @page="changeHistoryPage" @scroll="historyScroll=$event" @open="(value,itemId)=>openRun(value,itemId,true)"><template #legacy><slot name="legacy"/></template></MatrixRunHistory>
+<MatrixRunHistory v-if="dialog==='history'&&access.enabled" :scope="historyScope" :runs="historyRuns" :total="historyTotal" :page="historyPage" :loading="historyLoading" :error="historyError" :scroll-top="historyScroll" :busy="busy" :can-manage="canManageRun" :cancelling-item-id="historyCancellingItem" @cancel="cancelHistoryItem" @close="close" @refresh="loadHistory" @page="changeHistoryPage" @scroll="historyScroll=$event" @open="(value,itemId)=>openRun(value,itemId,true)"><template #legacy><slot name="legacy"/></template></MatrixRunHistory>
 <MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null&&!flashEnvironment" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
 <template #resolution><MatrixAttentionPanel :install-uuid="readOnly?undefined:localIdentity" v-if="resolution.item" :key="resolution.item.id" :token="token" :item-id="resolution.item.id" @changed="resolutionChanged" @close="dialog='run';logs()" @unauthorized="emit('unauthorized')"/></template>
 </MatrixRunViewer>

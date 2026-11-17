@@ -167,3 +167,44 @@ export function listingSummary(listing:any):string {
  const total=listing.imported_count ?? ((listing.accepted?.length ?? 0)+(listing.rejected?.length ?? 0))
  return `成功 ${accepted} / 导入 ${total}`
 }
+
+// 运行历史按本环境结果展示，取消原因与身份信息分开处理。
+
+const taskNames:Record<string,string>={
+ 'listing.catalog':'自动上品','promotion.flash_sale.renew':'秒杀续期',
+ 'promotion.flash_sale.collect':'同步秒杀活动','shop.collect':'店铺采集',
+}
+export const historyTaskName=(tasks:string[]=[])=>Object.keys(taskNames).filter(task=>tasks.includes(task)).map(task=>taskNames[task]).join(' + ')||'—'
+
+export function historyStatus(run:any,scope:any){
+ if(!scope)return runDisplayStatus(run)
+ const exact=(run.items||[]).filter((item:any)=>item.environment_id===scope.id)
+ const items=exact.length?exact:run.items||[]
+ const statuses=new Set(items.map(itemDisplayStatus))
+ return statuses.size===1?itemDisplayStatus(items[0]):items.length?'mixed':'unknown'
+}
+export const historyStatusText=(status:string)=>status==='mixed'?'多项结果':statusLabels[status]||status||'—'
+
+export function historyCancellation(item:any,run:any){
+ if(item.status!=='cancelled')return ''
+ if(item.error)return item.error
+ if(run.stop_requested&&!item.execution?.started_at&&!item.attempts?.length)return '排队期间取消，尚未开始执行'
+ return '未记录取消原因，请查看详情'
+}
+
+export function historyStopStage(item:any){
+ if(!['failed','cancelled','partial_success','awaiting_attention'].includes(item.status))return ''
+ const stage=item.execution?.stop_stage
+ if(stage)return statusLabels[stage]||'其他阶段，请查看执行步骤'
+ if(!item.execution?.started_at&&!item.attempts?.length)return '尚未开始执行'
+ return '未记录，请查看详情'
+}
+
+export function historyDuration(item:any,now=Date.now()){
+ const start=Date.parse(item.execution?.started_at||'')
+ const end=item.execution?.ended_at?Date.parse(item.execution.ended_at):item.status==='running'?now:NaN
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<start)return ''
+ const seconds=Math.floor((end-start)/1000)
+ const duration=seconds>=3600?`${Math.floor(seconds/3600)}小时${Math.floor(seconds%3600/60)}分`:seconds>=60?`${Math.floor(seconds/60)}分${seconds%60}秒`:`${seconds}秒`
+ return `${item.status==='running'?'已执行':'耗时'} ${duration}`
+}

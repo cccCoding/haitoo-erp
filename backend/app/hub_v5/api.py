@@ -486,6 +486,35 @@ def stop(identity:int, actor=Depends(matrix_user), db=Depends(get_db)):
     s.audit(db,actor,"run.stop",identity,{}); s.recompute(db,run); db.commit(); return {"status":"stop_requested"}
 
 
+@router.post("/run-items/{identity}/cancel")
+def cancel_queued_item(identity:int, actor=Depends(matrix_user), db=Depends(get_db)):
+    s.guard(db, actor.company_id)
+    item = s.owned(db, MatrixItem, identity, actor)
+    run = s.run_access(db, actor, item.run_id, manage=True)
+    s.require_local_agent(db, run.agent_id)
+    if item.status == "cancelled":
+        return s.item_view(item)
+    if item.status != "queued":
+        s.fail("任务状态已变化，仅排队中的任务可以取消，请刷新记录")
+    if item.submission in {"request_sent", "unknown"}:
+        s.fail("提交结果未知，须先核对提交结果")
+    item.status, item.stage, item.error = "cancelled", "cancelled", "用户取消排队任务"
+    for row in db.scalars(select(MatrixAllocation).where(
+        MatrixAllocation.item_id == identity, MatrixAllocation.state.in_(("reserved", "prepared")))):
+        row.state = "released"
+    if item.upload_task_id and item.submission == "not_started":
+        task = db.get(HubUploadTask, item.upload_task_id)
+        if task and task.status == "queued":
+            task.status, task.stage, task.completed_at = "cancelled", "cancelled", s.utcnow()
+            task.claim_token = task.lease_expires_at = None
+    s.release_guard(db, item)
+    s.event(db, item, "item.result", {"status":"cancelled", "stage":"queued", "message":item.error})
+    s.audit(db, actor, "item.cancel", identity, {"reason":"queued"})
+    s.recompute(db, run)
+    db.commit()
+    return s.item_view(item)
+
+
 @router.get("/agent/queue")
 def queue(agent=Depends(agent_auth), db=Depends(get_db)):
     s.sweep(db, agent.company_id)

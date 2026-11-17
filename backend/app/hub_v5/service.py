@@ -519,9 +519,29 @@ def run_view(db, run, item_ids=None):
     attempts = db.scalars(select(MatrixAttempt).where(MatrixAttempt.item_id.in_([i.id for i in items])).order_by(MatrixAttempt.item_id, MatrixAttempt.number)).all()
     shops = {shop.id: shop for shop in db.scalars(select(MatrixShop).where(MatrixShop.id.in_([i.shop_id for i in items if i.shop_id])))}
     frozen_envs = {e["id"]: e for e in run.frozen.get("environments", [])}
+    current_attempts = {a.id: a for a in attempts if any(i.attempt_id == a.id for i in items)}
+    latest_events = select(func.max(MatrixEvent.id)).where(
+        MatrixEvent.run_id == run.id, MatrixEvent.attempt_id.in_(current_attempts),
+        MatrixEvent.kind.in_(("progress", "claimed", "item.result"))
+    ).group_by(MatrixEvent.attempt_id, MatrixEvent.kind)
+    execution_events = {(e.attempt_id, e.kind): e for e in db.scalars(
+        select(MatrixEvent).where(MatrixEvent.id.in_(latest_events)))} if current_attempts else {}
     views = []
     for item in items:
         view = item_view(item)
+        attempt = current_attempts.get(item.attempt_id)
+        progress = execution_events.get((item.attempt_id, "progress")) or execution_events.get((item.attempt_id, "claimed"))
+        result = execution_events.get((item.attempt_id, "item.result"))
+        if result and result.payload.get("status") != item.status:
+            result = None
+        stopped = item.status in TERMINAL or item.status == "awaiting_attention"
+        stop_stage = (result.payload.get("stage") if result else None) or (progress.payload.get("stage") if progress else None)
+        not_started = item.status == "queued" or (item.status == "cancelled" and stop_stage == "queued")
+        view["execution"] = {
+            "started_at": instant(attempt.started_at) if attempt and not not_started else None,
+            "ended_at": instant(result.created_at) if result and stopped and not not_started else None,
+            "stop_stage": stop_stage if stopped else None,
+        }
         env = frozen_envs.get(item.environment_id, {})
         shop = shops.get(item.shop_id)
         view.update(environment_name=env.get("name"), container_code=env.get("container_code"),
@@ -739,6 +759,7 @@ def report(db, agent, item_id, payload):
         message=(f"秒杀续期已完成 {item.result.get('flash_sale',{}).get('succeeded',0)} 个，受阻 {len(blocked)} 个："+'；'.join(b['reason'] for b in blocked))[:500]
     elif tasks==['promotion.flash_sale.renew'] and payload.status=='succeeded' and flash_summary.get('complete'):
         message=f"秒杀活动检查完成：已续期 {flash_summary.get('succeeded',0)} 个，失败 {flash_summary.get('failed',0)} 个，跳过 {flash_summary.get('skipped',0)} 个"
+    final_stage = item.stage
     item.status, item.error = requested, None if requested == "succeeded" else message or None
     if requested == "awaiting_attention" and item.submission == "request_sent": item.submission = "unknown"
     item.stage = requested
@@ -753,6 +774,6 @@ def report(db, agent, item_id, payload):
     if requested != "awaiting_attention": release_guard(db, item)
     if item.submission == "not_started" and requested in {"failed", "cancelled"}:
         for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state.in_(["reserved", "prepared"]))): row.state = "released"
-    event(db, item, "item.result", {"status": requested, "message": message})
+    event(db, item, "item.result", {"status": requested, "message": message, "stage": final_stage})
     recompute(db, run); db.commit()
     return item_view(item)
