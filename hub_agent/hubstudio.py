@@ -6,6 +6,7 @@ import httpx
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 import re
+from error_diagnostics import safe_text, response_detail
 
 
 def api_error(path, payload, reason):
@@ -17,10 +18,7 @@ def api_error(path, payload, reason):
             fields.append(f"{key}={value}")
     message = payload.get("message") or payload.get("msg")
     if isinstance(message, str):
-        message = re.sub(r"https?://[^\s\x27\x22<>]+", "[URL已隐藏]", message)
-        message = re.sub(r"(?i)Bearer\s+[^\s,;\x27\x22]+", "Bearer [已隐藏]", message)
-        message = re.sub(r"(?i)((?:\w*(?:token|password|secret|cookie)\w*)[\x27\x22]?\s*[:=]\s*)(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27|[^\s,;]+)", r"\1[已隐藏]", message)
-        fields.append("提示=" + " ".join(message.split())[:300])
+        fields.append("提示=" + safe_text(message,300))
     return RuntimeError("；".join(fields))
 
 
@@ -47,8 +45,11 @@ class HubstudioClient:
     async def post(self, path, body):
         async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
             response = await client.post(self.endpoint + path, json=body, headers={"Accept-Language": "zh-CN"})
-            response.raise_for_status()
-            payload = response.json()
+            if response.is_error:
+                raise api_error(path, {}, f"请求失败 HTTP {response.status_code}；{response_detail(response)}")
+            try:payload = response.json()
+            except ValueError:
+                raise api_error(path, {}, f"HTTP {response.status_code} 响应不是有效 JSON") from None
         if not isinstance(payload, dict):
             raise api_error(path, {}, "响应格式不正确")
         if payload.get("code") not in (0, "0"):
@@ -146,7 +147,9 @@ class HubstudioClient:
         data = await self.post("/api/v1/browser/start", {"containerCode": container_code, "shouldCloseTabsOnOpen": False})
         if data.get("statusCode", "0") not in (0, "0") or not data.get("debuggingPort"):
             raise api_error("/api/v1/browser/start", data, "未成功启动环境或未返回 debuggingPort")
-        port = int(data["debuggingPort"])
+        try:port = int(data["debuggingPort"])
+        except (TypeError, ValueError):
+            raise api_error("/api/v1/browser/start", {}, "返回的 debuggingPort 不是有效整数") from None
         if not 1 <= port <= 65535:
             raise RuntimeError("HubStudio 返回无效调试端口")
         return port

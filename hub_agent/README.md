@@ -138,6 +138,10 @@ npm run build --prefix frontend
 
 日志统一使用 UTF-8：macOS 默认 `~/Library/Logs/HaitooHubAgent/agent.log`，Windows 默认 `%LOCALAPPDATA%\HaitooHubAgent\agent.log`；本机调试使用对应 API 的隔离子目录。日志可能包含平台页面信息，排错时不要公开原文中的敏感数据。
 
+任务失败优先查看 ERP「运行详情」中的异常原因及对应步骤日志。错误摘要保留具体操作、接口路径、HTTP 状态、业务错误码和服务端提供的提示；服务端未提供原因或返回非 JSON 时会明确说明，不推断为登录失效。网络错误区分连接失败、连接超时和等待响应超时。令牌、密码、Cookie、URL 查询参数和配对码会脱敏，不记录完整请求体或响应体。
+
+环境同步、心跳、任务领取和授权失败可通过托盘状态及本机日志定位；成功恢复后清除对应临时错误。自动更新在 ERP 保留分类错误码及处理指导，具体校验或网络原因查看本机日志。若错误报告未能送达 ERP，本机日志会同时保留原始任务错误和报告发送错误；ERP 上的连接失联提示无法代替这部分本机记录。
+
 具体平台验收状态见 [验证记录](../docs/tk-matrix-validation.md)，签名与快照契约见 [TK 矩阵设计](../docs/tk-matrix-upgrade-design.md)。
 
 ## 更新失败后的人工处理

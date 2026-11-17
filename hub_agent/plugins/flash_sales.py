@@ -8,6 +8,10 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, parse_qs
 from playwright.async_api import TimeoutError as BrowserTimeout
 from .tiktok import site_timezone, BUSINESS_QUERY
+from error_diagnostics import execution_error, safe_text
+import logging
+
+logger = logging.getLogger(__name__)
 
 TASK = 'promotion.flash_sale.renew'
 COLLECT_TASK = 'promotion.flash_sale.collect'
@@ -242,14 +246,15 @@ class MerchantFlashPage:
         }''',{'path':path,'origin':'https://'+API_HOST,'params':params,'body':body,'method':method})
         data=result.get('data')
         if not isinstance(data,dict) or result.get('status')!=200:
-            raise PageBlocked('平台接口响应无法确认（HTTP %s），请核对登录与操作结果'%result.get('status'))
+            message=safe_text(data.get('message') or data.get('msg') or '',250) if isinstance(data,dict) else '响应不是有效 JSON 对象'
+            raise PageBlocked(f'平台 {method} {path} 响应无法确认（HTTP {result.get("status")}）；{message}；请核对登录与操作结果')
         code=data.get('code')
         if isinstance(code,bool) or not isinstance(code,(str,int)) or not re.fullmatch(r'-?\d+',str(code)):
             raise PageBlocked('平台响应缺少明确业务结果码，不能确认操作结果')
         if code not in (0,'0'):
-            message=str(data.get('message') or data.get('msg') or '')[:250]
-            if mutation:raise PlatformRejected(f'平台明确拒绝请求（code={data.get("code")}）：{message}')
-            raise PageBlocked(f'活动接口读取失败（code={data.get("code")}）：{message}')
+            message=safe_text(data.get('message') or data.get('msg') or '',250)
+            if mutation:raise PlatformRejected(f'平台明确拒绝请求 {method} {path}（code={data.get("code")}）：{message}')
+            raise PageBlocked(f'活动接口读取失败 {method} {path}（code={data.get("code")}）：{message}')
         payload=data.get('data',{})
         if not isinstance(payload,dict):raise PageBlocked('平台接口数据结构无法确认')
         return payload
@@ -499,7 +504,7 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
             await checkpoint('published',new_activity_id=new_id,starts_at=start.isoformat(),ends_at=end.isoformat(),evidence=evidence)
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
-            detail=f'{type(exc).__name__}: {str(exc)}'[:440] or '执行中断'
+            detail=execution_error(exc,440)
             try:
                 if stage in {'terminate_intent','publish_intent'}:
                     if isinstance(exc,PlatformRejected) or not ui.last_write_sent:
@@ -512,7 +517,8 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
                     await rpc(f'{rid}/step',{'stage':'failed','error':detail})
                 elif stage in {'unknown','draft_confirmed','copy_intent'}:
                     await rpc(f'{rid}/step',{'stage':stage,'error':detail})
-            except Exception:pass
+            except Exception as report_exc:
+                logger.error('活动 %s 异常状态未送达；原始错误=%s；报告错误=%s',record['external_id'],detail,execution_error(report_exc))
             await progress('flash_attention',f"活动 {record['external_id']} 未完成：{detail}")
             if isinstance(exc,(PageBlocked,asyncio.CancelledError)) or stage in {'created','terminate_intent','publish_intent'} and not isinstance(exc,PlatformRejected):raise
     return await rpc('complete',{})

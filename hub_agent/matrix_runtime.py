@@ -4,10 +4,8 @@ import hashlib
 import json
 import logging
 import math
-import re
 import time
 import uuid
-from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 import httpx
@@ -15,25 +13,10 @@ from playwright.async_api import async_playwright
 from hubstudio import HubstudioClient
 from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
+from error_diagnostics import execution_error, safe_text
 from plugins import tiktok, flash_sales
 
 logger=logging.getLogger(__name__)
-
-
-def execution_error(exc,limit=500):
-    """保留排查所需的错误，去掉 URL 查询和认证秘密后再传回 ERP 或日志。"""
-    def clean_url(match):
-        try:
-            value=urlsplit(match.group())
-            host=value.hostname or ''
-            if ':' in host:host='['+host+']'
-            if value.port:host+=':'+str(value.port)
-            return value.scheme+'://'+host+value.path
-        except ValueError:return '[URL]'
-    detail=re.sub(r'https?://[^\s\x27\x22<>]+',clean_url,str(exc))
-    detail=re.sub(r'(?i)Bearer\s+[^\s,;\x27\x22]+','Bearer [已隐藏]',detail)
-    detail=re.sub(r'(?i)((?:claim_token|access_token|password|secret|cookie)[\x27\x22]?\s*[:=]\s*[\x27\x22]?)[^\s,;\x27\x22]+',r'\1[已隐藏]',detail)
-    return (type(exc).__name__+': '+' '.join(detail.splitlines()))[:limit]
 
 
 def digest(value):
@@ -187,10 +170,15 @@ class MatrixRuntime:
 
     async def try_next(self):
         try:
-            return await self.run_next()
+            result=await self.run_next()
+            self.host.state.pop('queue_error',None)
+            return result
         except Exception as exc:
             if getattr(exc,'status',None)==401:self.host.state['login_required']=True
-            logger.warning('矩阵领取暂不可用 error_type=%s',type(exc).__name__)
+            detail=execution_error(exc)
+            self.host.state['queue_error']=detail
+            self.host.state['status']='矩阵领取暂不可用：'+detail
+            logger.warning('矩阵领取暂不可用：%s',detail)
             return False
 
     async def execute(self):
@@ -212,6 +200,7 @@ class MatrixRuntime:
             await self.progress('connecting_browser','环境已启动，正在连接浏览器')
             async with async_playwright() as playwright:
                 browser=await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
+                if not browser.contexts:raise RuntimeError('HubStudio 浏览器没有可用上下文，请检查目标环境是否已关闭或断开')
                 page=await browser.contexts[0].new_page();keep=False
                 try:
                     site=claim['environment']['site']
@@ -309,7 +298,9 @@ class MatrixRuntime:
             if not self.lost_lease:
                 status='awaiting_attention' if submitted and not listing_confirmed else 'partial_success' if listing_confirmed or collection_committed else 'cancelled' if isinstance(exc,asyncio.CancelledError) else 'failed'
                 message='已停止，请查看阶段和平台结果' if isinstance(exc,asyncio.CancelledError) else execution_error(exc)
-                with suppress(Exception):await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
+                try:await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
+                except Exception as report_exc:
+                    logger.error('矩阵结果报告未送达 item=%s；原始结果=%s；报告错误=%s',item['id'],message,execution_error(report_exc))
             logger.warning('矩阵环境项结束 item=%s detail=%s',item['id'],execution_error(exc,1500))
 
     async def check_updates(self):
@@ -377,6 +368,9 @@ class MatrixRuntime:
             try:
                 await self.client.post(f"/hub-v5/agent/attention-checks/{claim['id']}/report", json={
                     'claim_token': claim['claim_token'], 'fencing': claim['fencing'], **report})
+            except Exception as exc:
+                logger.error('人工核验结果未送达 check=%s item=%s；原始结果=%s；报告错误=%s',claim['id'],item['id'],safe_text(report.get('message','')),execution_error(exc))
+                raise
             finally:
                 self.attention_claim = None
                 self.host.state['matrix_active_item'] = None

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import platform
 import random
@@ -15,6 +16,9 @@ from package_security import verify_manifest, unpack_verified, verify_directory,
 from plugin_manager import load_plugin
 from update_recovery import record_failure, retry_failed, launch_error
 from runtime_settings import connector_port
+from error_diagnostics import execution_error
+
+logger = logging.getLogger(__name__)
 
 BUILD_INFO = json.loads(Path(__file__).with_name('agent-version.json').read_text(encoding='utf-8'))
 VERSION = BUILD_INFO['version']
@@ -127,6 +131,7 @@ def forward(root):
     try:
         entry = installed_entry(root, manifest)
     except Exception as exc:
+        logger.error('已安装更新版本无法通过启动校验，准备恢复：%s', execution_error(exc))
         quarantine(root, manifest['sha256'])
         record_failure(root, manifest, 'NATIVE_SIGNATURE_FAILED' if isinstance(exc, NativeSignatureError) else 'PACKAGE_VALIDATION_FAILED', info.get('release_id'))
         previous = read(root / 'previous-agent.json', {})
@@ -134,7 +139,8 @@ def forward(root):
             try:
                 entry = installed_entry(root, previous['manifest'])
                 atomic(pointer, previous)
-            except Exception:
+            except Exception as previous_exc:
+                logger.error('上一版本也无法通过启动校验，使用内置版本：%s', execution_error(previous_exc))
                 pointer.unlink(missing_ok=True)
                 return False
         else:
@@ -146,6 +152,7 @@ def forward(root):
     try:
         subprocess.Popen(launcher(entry) + [current_command()[-1]], env=clean_env(), close_fds=True)
     except OSError as exc:
+        logger.error('已安装更新版本无法启动：%s', execution_error(exc))
         quarantine(root, manifest['sha256']); record_failure(root, manifest, launch_error(exc), info.get('release_id'))
         previous = read(root / 'previous-agent.json', {})
         if 'manifest' in previous:atomic(pointer, previous)
@@ -207,16 +214,19 @@ class UpdateManager:
                     return False
                 await asyncio.to_thread(installed_entry, self.root, manifest)
             except (NativeSignatureError, UpdateChannelError) as exc:
+                logger.error('更新激活校验失败：%s', execution_error(exc))
                 quarantine(self.root, manifest['sha256']); self.prepared = None
                 (self.root / 'staged-agent.json').unlink(missing_ok=True)
                 self.state = record_failure(self.root, manifest, 'NATIVE_SIGNATURE_FAILED' if isinstance(exc, NativeSignatureError) else 'UPDATE_CHANNEL_MISMATCH', row['id'])
                 return False
-            except ValueError:
+            except ValueError as exc:
+                logger.error('更新激活包校验失败：%s', execution_error(exc))
                 quarantine(self.root, manifest['sha256']); self.prepared = None
                 (self.root / 'staged-agent.json').unlink(missing_ok=True)
                 self.state = record_failure(self.root, manifest, 'PACKAGE_VALIDATION_FAILED', row['id'])
                 return False
-            except Exception:
+            except Exception as exc:
+                logger.warning('更新激活前查询发布状态失败：%s', execution_error(exc))
                 self.next_activation = time.monotonic() + 60
                 self.state = {'status': 'retry', 'error_code': 'RELEASE_CHECK_FAILED', 'target_version': manifest['version']}
                 return False
@@ -225,6 +235,7 @@ class UpdateManager:
             try:
                 subprocess.Popen(current_command()[:-1] + ['apply-update', '--transaction', str(transaction)], env=clean_env(), close_fds=True)
             except OSError as exc:
+                logger.error('更新进程无法启动：%s', execution_error(exc))
                 transaction.unlink(missing_ok=True); (self.root/'staged-agent.json').unlink(missing_ok=True)
                 self.prepared=None; quarantine(self.root,manifest['sha256'])
                 self.state=record_failure(self.root,manifest,launch_error(exc),row['id'])
@@ -259,8 +270,8 @@ class UpdateManager:
                     try:
                         plugins = await self.client.request('GET', '/hub-v5/agent/releases', params=params)
                         rows += [r for r in plugins if r['manifest']['kind'] == 'plugin']
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning('插件更新列表读取失败；继续检查连接器更新：%s', execution_error(exc))
                 blocked = read(self.root / 'blocked-releases.json', [])
                 highwater = read(self.root / 'release-highwater.json', {})
                 plugin_highwater = read(self.root / 'plugin-highwater.json', {})
@@ -301,10 +312,12 @@ class UpdateManager:
                             else:
                                 staging.replace(directory)
                         except (NativeSignatureError, UpdateChannelError) as exc:
+                            logger.error('更新包原生签名或渠道校验失败：%s', execution_error(exc))
                             quarantine(self.root, manifest['sha256'])
                             self.state = record_failure(self.root, manifest, 'NATIVE_SIGNATURE_FAILED' if isinstance(exc, NativeSignatureError) else 'UPDATE_CHANNEL_MISMATCH', row['id'])
                             return False
-                        except (ValueError, UnicodeError, zipfile.BadZipFile):
+                        except (ValueError, UnicodeError, zipfile.BadZipFile) as exc:
+                            logger.error('更新包解压或完整性校验失败：%s', execution_error(exc))
                             quarantine(self.root, manifest['sha256'])
                             self.state = record_failure(self.root, manifest, 'PACKAGE_VALIDATION_FAILED', row['id']) if kind=='agent' else {'status':'rejected','error_code':'PACKAGE_VALIDATION_FAILED'}
                             return False
@@ -319,14 +332,16 @@ class UpdateManager:
                         atomic(pointer, {'manifest': manifest})
                         try:
                             load_plugin(self.root, trust, platform_name, arch)
-                        except Exception:
+                        except Exception as exc:
+                            logger.error('新插件加载失败，正在恢复旧插件：%s', execution_error(exc))
                             if previous is None: pointer.unlink(missing_ok=True)
                             else: atomic(pointer, previous)
                             quarantine(self.root, manifest['sha256']); raise ValueError('插件加载失败')
                         if previous is not None: atomic(self.root / 'previous-plugin.json', previous)
                         atomic(self.root / 'plugin-highwater.json', {'plugin':manifest['version']})
                         self.state = {'status': 'plugin_installed', 'plugin_version': manifest['version']}
-                    except ValueError:
+                    except ValueError as exc:
+                        logger.error('更新清单或包校验失败 kind=%s：%s', kind, execution_error(exc))
                         quarantine(self.root, manifest['sha256'])
                         self.state = record_failure(self.root, manifest, 'PACKAGE_VALIDATION_FAILED', row['id']) if kind=='agent' else {'status':'rejected','error_code':'PACKAGE_VALIDATION_FAILED'}
                         return False
@@ -334,7 +349,8 @@ class UpdateManager:
                 if self.state['status'] == 'checking': self.state = {'status': 'up_to_date'}
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                logger.warning('更新检查或下载失败：%s', execution_error(exc))
                 self.failures += 1
                 self.next_check = time.monotonic() + min(60 * 2 ** min(self.failures - 1, 4), 900) + random.uniform(0, 15)
                 self.state = {'status': 'retry', 'error_code': 'DOWNLOAD_OR_NETWORK_FAILED'}
@@ -448,6 +464,7 @@ def apply_update(transaction):
         try:
             _apply_update(transaction)
         except Exception as exc:
+            logger.error('连接器更新事务失败：%s', execution_error(exc,1500))
             data = read(transaction, {})
             if not data: return
             # 父进程仍在运行时不额外启动副本，下一次启动会重新处理事务。

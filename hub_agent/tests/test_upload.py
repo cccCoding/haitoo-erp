@@ -37,6 +37,12 @@ class HubstudioClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'statusCode=2002.*环境启动失败'):
             await client.start('env-4')
 
+    async def test_invalid_debugging_port_names_the_bad_response_field(self):
+        client = HubstudioClient('local')
+        client.post = AsyncMock(return_value={'debuggingPort': 'not-a-port'})
+        with self.assertRaisesRegex(RuntimeError, 'browser/start.*debuggingPort.*整数'):
+            await client.start('env-4')
+
     async def test_invalid_api_response_has_explicit_error(self):
         for payload in ([], {'code': 0, 'data': None}):
             transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
@@ -109,6 +115,48 @@ class HubstudioClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class UploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_erp_errors_include_endpoint_status_and_safe_public_reason(self):
+        for response in (httpx.Response(409, json={'detail': '环境被占用 token=private', 'data': {'password': 'private'}}),
+                         httpx.Response(502, text='<html>private proxy response</html>'),
+                         httpx.Response(200, text='private invalid json'),
+                         httpx.Response(422, json={'detail': [{'input': 'private', 'msg': 'bad'}]})):
+            transport = httpx.MockTransport(lambda request: response)
+            http = httpx.AsyncClient(transport=transport)
+            with patch.object(self.agent.httpx, 'AsyncClient', return_value=http):
+                with self.assertRaises(self.agent.ERPRequestError) as caught:
+                    await self.agent.ERPClient('https://api.haitorok.com', 'private').post('/hub-v5/agent/heartbeat', json={})
+            message = str(caught.exception)
+            self.assertIn('/hub-v5/agent/heartbeat', message)
+            self.assertIn(f'HTTP {response.status_code}', message)
+            self.assertNotIn('private', message)
+            if response.status_code == 409:self.assertIn('环境被占用', message)
+
+    async def test_sync_network_failure_records_target_and_reason_in_state_and_log(self):
+        runtime = self.agent.AgentRuntime({})
+        runtime.client = MagicMock()
+        error = httpx.ReadTimeout('', request=httpx.Request('GET', 'https://api.test/hub-v5/agent/config?token=private'))
+        runtime.client.request = AsyncMock(side_effect=error)
+        with patch.object(self.agent, 'logger') as log:
+            await runtime.sync()
+        self.assertIn('等待响应超时', runtime.state['sync_error'])
+        self.assertIn('/hub-v5/agent/config', runtime.state['sync_error'])
+        self.assertNotIn('private', str(log.mock_calls))
+        self.assertIn('ReadTimeout', str(log.mock_calls))
+
+    async def test_task_report_failure_preserves_original_and_delivery_errors(self):
+        runtime = self.agent.AgentRuntime({})
+        runtime.client = MagicMock()
+        runtime.client.report = AsyncMock(side_effect=[{}, {}, {}, RuntimeError('ERP报告不可用 token=private')])
+        claim = {'task': {'id': 12, 'export_filename': 'test.xlsx'}, 'claim_token': 'private', 'hubstudio': {'container_code': 'env'}}
+        with patch.object(self.agent.HubstudioClient, 'bound_account', AsyncMock(side_effect=RuntimeError('未配置绑定账号'))), \
+             patch.object(self.agent.HubstudioClient, 'start', AsyncMock(side_effect=RuntimeError('环境被员工使用'))), \
+             patch.object(self.agent, 'logger') as log:
+            await runtime.execute(claim)
+        detail = str(log.mock_calls)
+        self.assertIn('环境被员工使用', detail)
+        self.assertIn('ERP报告不可用', detail)
+        self.assertNotIn('private', detail)
+
     async def test_log_writer_uses_utf8_with_windows_default_encoding(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(

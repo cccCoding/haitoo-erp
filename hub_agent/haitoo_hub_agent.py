@@ -29,6 +29,7 @@ from hubstudio import HubstudioClient, seller_url
 from connector import ConnectorServer, ERPRequestError
 from runtime_settings import validate_erp_url, debug_scope, connector_port
 from matrix_runtime import MatrixRuntime
+from error_diagnostics import execution_error, response_detail
 from playwright.async_api import async_playwright, expect, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 
 SERVICE_NAME = "haitoo-hub-agent"
@@ -110,12 +111,10 @@ class ERPClient:
             headers = {**self.headers, "X-Hub-Protocol": "5" if path.startswith("/hub-v5/") else "4"}
             response = await client.request(method, self.base_url + path, headers=headers, **kwargs)
             if response.is_error:
-                try:
-                    message = response.json().get("detail")
-                except ValueError:
-                    message = None
-                raise ERPRequestError(response.status_code, message if isinstance(message, str) else "ERP 请求失败，请检查连接和版本")
-            return response.json()
+                raise ERPRequestError(response.status_code, f"ERP {method} {path} HTTP {response.status_code}；{response_detail(response)}")
+            try:return response.json()
+            except ValueError:
+                raise ERPRequestError(response.status_code, f"ERP {method} {path} HTTP {response.status_code} 响应不是有效 JSON") from None
 
     async def post(self, path, **kwargs):
         return await self.request("POST", path, **kwargs)
@@ -137,18 +136,19 @@ class ERPClient:
             async with httpx.AsyncClient(timeout=120) as client:
                 async with client.stream(method, self.base_url + path, headers={**self.headers, "X-Hub-Protocol": "5"}, **kwargs) as response:
                     if response.is_error:
-                        raise ERPRequestError(response.status_code, "固定文件不可用或领取已失效")
+                        await response.aread()
+                        raise ERPRequestError(response.status_code, f"固定文件下载 {method} {path} HTTP {response.status_code}；{response_detail(response)}")
                     size = 0
                     with temporary.open("wb") as stream:
                         async for chunk in response.aiter_bytes():
                             size += len(chunk)
                             if size > expected_size:
-                                raise RuntimeError("下载文件大小不一致")
+                                raise RuntimeError(f"下载文件大小不一致：已接收 {size} 字节，预期 {expected_size} 字节")
                             stream.write(chunk)
                             if on_progress:
                                 on_progress(size, expected_size)
                     if size != expected_size:
-                        raise RuntimeError("下载文件不完整")
+                        raise RuntimeError(f"下载文件不完整：已接收 {size} 字节，预期 {expected_size} 字节")
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)
@@ -157,7 +157,7 @@ class ERPClient:
         async with httpx.AsyncClient(timeout=120) as client:
             response = await client.get(f"{self.base_url}/hub-agent/tasks/{task_id}/file", headers=self.headers, params={"claim_token": claim_token})
             if response.is_error:
-                raise ERPRequestError(response.status_code, "任务文件下载失败或领取已失效")
+                raise ERPRequestError(response.status_code, f"任务 #{task_id} 文件下载 HTTP {response.status_code}；{response_detail(response)}")
             destination.write_bytes(response.content)
 
     async def report(self, task_id, claim_token, status, stage, message=None):
@@ -723,9 +723,9 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
             result = "导入结果未知，请核对 TikTok 页面" if import_started else "尚未点击导入，请核对 TikTok 页面"
             raise RuntimeError(f"{operation}超时：未识别到明确的控件或本次导入成功结果；{result}") from exc
         except PlaywrightError as exc:
-            logger.exception("TikTok 自动上品在%s发生 Playwright 异常（仅本机日志）", operation)
+            logger.error("TikTok 自动上品在%s失败：%s", operation, execution_error(exc,1500))
             result = "导入结果未知，请核对 TikTok 页面" if import_started else "尚未点击导入，请核对登录状态和页面"
-            raise RuntimeError(f"{operation}失败（{type(exc).__name__}）；{result}，详细原因见本机日志") from exc
+            raise RuntimeError(f"{operation}失败；{result}；{execution_error(exc,300)}") from None
 
 
 class AgentRuntime:
@@ -782,9 +782,9 @@ class AgentRuntime:
                     self.synced_monotonic = time.monotonic()
             except Exception as exc:
                 self.synced_monotonic = None
-                self.state["sync_error"] = str(exc) if isinstance(exc, (ERPRequestError, RuntimeError)) else "同步失败，请检查 ERP 和 HubStudio Local API 连接"
+                self.state["sync_error"] = execution_error(exc)
                 self.state["hub_connected"] = False
-                logger.error("环境同步失败（保留上次完整快照）")
+                logger.error("环境同步失败（保留上次完整快照）：%s", self.state["sync_error"])
 
     async def execute(self, claim):
         task, token = claim["task"], claim["claim_token"]
@@ -800,7 +800,7 @@ class AgentRuntime:
                 available = int(bool(account.password))
                 message = f"已成功读取 HubStudio 当前环境绑定账号（本次 {available}/1 个账号有密码；本机可用 {available}）；2FA 密钥{'可用' if account.otp_secret else '为空'}"
             except Exception as exc:
-                message = str(exc) if isinstance(exc, RuntimeError) else "HubStudio 绑定账号读取失败，请检查 Local API 连接和权限"
+                message = 'HubStudio 绑定账号读取失败：'+execution_error(exc,350)
                 message += "；未使用凭据，将等待人工登录"
             logger.info("任务 #%s：%s", task_id, message)
             await self.client.report(task_id, token, "running", "reading_account", message)
@@ -835,26 +835,23 @@ class AgentRuntime:
                 logger.info("任务 #%s：%s", task_id, message)
                 try:
                     await self.client.report(task_id, token, "awaiting_attention", "manually_aborted", message)
-                except Exception:
-                    logger.error("任务 #%s 中止报告未送达；等待租约超时后人工核对", task_id)
+                except Exception as report_exc:
+                    logger.error("任务 #%s 中止报告未送达：%s；等待租约超时后人工核对", task_id,execution_error(report_exc))
                 self.state["status"] = f"任务 #{task_id}：已中止，等待人工核对"
                 raise
             self.state["status"] = f"任务 #{task_id}：连接或领取失效，请人工核对"
             raise
         except Exception as exc:
-            message = str(exc)[:500] if isinstance(exc, (RuntimeError, ERPRequestError)) else "执行失败，导入结果未知，请核对 TikTok 页面"
+            message = execution_error(exc)
             logger.error("任务 #%s 需要人工处理：%s（异常类型：%s）", task_id, message, type(exc).__name__)
-            # Playwright 原始错误可能含页面或请求敏感信息，不把完整内容发到 ERP。
-            if isinstance(exc, PlaywrightError):
-                logger.exception("任务 #%s Playwright 原始异常（仅本机日志）", task_id)
             try:
                 duplicate = isinstance(exc, DuplicateUploadError)
                 data_error = isinstance(exc, ImportDataError)
                 if duplicate:
                     self.state["paused"] = True
                 await self.client.report(task_id, token, "failed" if duplicate or data_error else "awaiting_attention", "duplicate_file" if duplicate else "import_data_error" if data_error else "manual_attention", message)
-            except Exception:
-                logger.error("任务 #%s 异常报告未送达；等待租约超时后人工核对", task_id)
+            except Exception as report_exc:
+                logger.error("任务 #%s 异常报告未送达：%s；等待租约超时后人工核对", task_id,execution_error(report_exc))
             if isinstance(exc, ImportDataError):
                 self.state["status"] = f"任务 #{task_id}：失败：上传成功，添加商品失败（数据错误），请人工查看处理"
             else:
@@ -869,6 +866,7 @@ class AgentRuntime:
                 await self.matrix.heartbeat()
                 self.last_heartbeat = time.monotonic()
                 self.state["erp_connected"] = True
+                self.state.pop("heartbeat_error",None)
             except Exception as exc:
                 self.state["erp_connected"] = False
                 self.matrix.enabled = False
@@ -879,7 +877,8 @@ class AgentRuntime:
                     self.execution.cancel()
                 if isinstance(exc, ERPRequestError) and exc.status == 401:
                     self.state["login_required"] = True
-                logger.error("ERP 心跳失败，正在重试")
+                self.state["heartbeat_error"] = execution_error(exc)
+                logger.error("ERP 心跳失败，正在重试：%s",self.state["heartbeat_error"])
             await asyncio.sleep(15)
 
     async def sync_loop(self):
@@ -898,9 +897,9 @@ class AgentRuntime:
                     self.last_sync_attempt = 0
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    logger.warning("ERP 授权暂未完成，一分钟后重试")
-                    self.state["status"] = "等待在 ERP 矩阵页面完成授权"
+                except Exception as exc:
+                    logger.warning("ERP 授权暂未完成，一分钟后重试：%s",execution_error(exc))
+                    self.state["status"] = "ERP 授权未完成："+execution_error(exc)
                     await asyncio.sleep(60)
             await asyncio.sleep(1)
 
@@ -935,12 +934,14 @@ class AgentRuntime:
                 try:
                     config = await client.request("GET", "/hub-v5/agent/config")
                 except ERPRequestError as exc:
+                    logger.warning('启动时读取 ERP 配置失败：%s',execution_error(exc))
                     if exc.status != 401:
                         self.client = client
-                        self.state.update(login_required=False, status="等待 ERP 连接恢复")
-                except Exception:
+                        self.state.update(login_required=False, status="等待 ERP 连接恢复："+execution_error(exc))
+                except Exception as exc:
                     self.client = client
-                    self.state.update(login_required=False, status="等待 ERP 连接恢复")
+                    self.state.update(login_required=False, status="等待 ERP 连接恢复："+execution_error(exc))
+                    logger.warning('启动时读取 ERP 配置失败：%s',execution_error(exc))
                 else:
                     self.client = client
                     self.state.update(user=config["user"], login_required=False, erp_connected=True)
@@ -966,7 +967,7 @@ class AgentRuntime:
                 elif self.matrix.enabled and await self.matrix.try_next():
                     continue
                 else:
-                    self.state["status"] = self.state.get("matrix_status") or "在线，等待 ERP 任务"
+                    self.state["status"] = next((f'{label}：{self.state[key]}' for key,label in (('heartbeat_error','心跳失败'),('sync_error','同步失败'),('queue_error','领取失败')) if self.state.get(key)),None) or self.state.get("matrix_status") or "在线，等待 ERP 任务"
                 await asyncio.sleep(POLL_SECONDS)
         finally:
             for task in background:
@@ -1024,8 +1025,9 @@ def run_tray(config):
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(runtime.run())
-        except OSError:
-            logger.error("连接器端口被占用，请检查是否已经运行")
+        except Exception as exc:
+            runtime.state['status']='连接器运行中断：'+execution_error(exc)
+            logger.error("连接器运行中断：%s",execution_error(exc,1500))
     def quit_app(icon, _):
         def stop():
             runtime.state["stop"] = True
@@ -1060,7 +1062,8 @@ def run_tray(config):
             configure(enabled, bootstrap_command())
             runtime.config["autostart"] = enabled; save_config(runtime.config)
         except Exception as exc:
-            runtime.state["status"] = str(exc)
+            runtime.state["status"] = '登录自启设置失败：'+execution_error(exc)
+            logger.error('登录自启设置失败：%s',execution_error(exc))
     def update_status(_):
         from updater import VERSION
         state = runtime.matrix.updater.reported_state() if runtime.matrix.updater else {}
@@ -1089,8 +1092,8 @@ async def run_console(config):
     try:
         await AgentRuntime(config).run()
     except OSError as exc:
-        logger.error("连接器端口 %s 无法启动，请检查是否已有连接器运行", STATUS_PORT)
-        raise RuntimeError("连接器启动失败") from exc
+        logger.error("连接器运行失败（健康端口 %s）：%s", STATUS_PORT,execution_error(exc))
+        raise RuntimeError("连接器运行失败："+execution_error(exc)) from None
 
 
 async def register(args) -> None:
@@ -1145,8 +1148,8 @@ def main() -> None:
                 migrate_legacy()
                 config["startup_migrated"] = True; save_config(config)
             configure(config.get("autostart", True), bootstrap_command())
-        except Exception:
-            logger.warning("登录自启设置失败，请从托盘重试")
+        except Exception as exc:
+            logger.warning("登录自启设置失败，请从托盘重试：%s",execution_error(exc))
     if args.command == "register":
         asyncio.run(register(args))
     elif args.command == "pair":
@@ -1156,7 +1159,8 @@ def main() -> None:
     elif args.command == "console":
         try:
             asyncio.run(run_console(load_config()))
-        except Exception:
+        except Exception as exc:
+            logger.error('控制台运行失败：%s',execution_error(exc,1500))
             # 错误已由控制台模式用中文说明并写入日志；避免 PyInstaller 再输出一份 Python 堆栈。
             sys.exit(1)
     else:
