@@ -936,6 +936,41 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(found['products'],first['products'])
         self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/export').status_code,404)
 
+    def test_shop_details_sort_all_products_before_paging_with_unknowns_last(self):
+        run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
+        package=self.analysis_package()
+        self.assertEqual(self.upload(item,creds,package)[1].status_code,200)
+        path=f'/hub-v5/shops/{shop}/snapshots'
+        snapshot_id=self.request('GET',path).json()['snapshot']['id']
+        with self.sessions() as db:
+            part=db.scalar(select(MatrixPart).where(MatrixPart.kind=='collection',MatrixPart.parent_id==snapshot_id))
+            products=[]
+            for index,value in enumerate((9,100,0,None,100)):
+                product=copy.deepcopy(package['products'][0])
+                product.update(external_id=f'product-{index}',name='可搜索商品',
+                    **{key:value for key in ('sales_count','views','clicks')},
+                    gmv=str(value) if value is not None else None,
+                    impressions=(3,100,100,None,1000)[index])
+                product['clicks']=(1,33,0,None,33)[index]
+                products.append(product)
+            part.payload=products;db.commit()
+        expected={
+            'sales_count':[1,4,0,2,3], 'gmv':[1,4,0,2,3], 'views':[1,4,0,2,3],
+            'impressions':[4,1,2,0,3], 'clicks':[1,4,0,2,3], 'ctr':[0,1,4,2,3],
+        }
+        for key,indices in expected.items():
+            with self.subTest(sort_by=key):
+                ids=[]
+                for page in (1,2,3):
+                    response=self.request('GET',path,params={'sort_by':key,'page_size':2,'page':page,'q':'可搜索'})
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json()['total'],5)
+                    ids.extend(p['external_id'] for p in response.json()['products'])
+                self.assertEqual(ids,[f'product-{i}' for i in indices])
+        default=self.request('GET',path).json()['products']
+        self.assertEqual([p['external_id'] for p in default],['product-1','product-4','product-0','product-2','product-3'])
+        self.assertEqual(self.request('GET',path,params={'sort_by':'name'}).status_code,422)
+
     def test_unknown_timezone_is_validation_error(self):
         run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
         package=self.package();package['header']['timezone']='Invalid/Zone'

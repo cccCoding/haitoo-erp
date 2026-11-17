@@ -2,6 +2,7 @@
 import csv
 import io
 import secrets
+from typing import Literal
 from uuid import UUID
 from urllib.parse import quote
 from decimal import Decimal
@@ -699,11 +700,20 @@ def metrics(q:str="",site:str="",group:str="",agent_id:int|None=None,status:str=
 
 
 @router.get("/shops/{identity}/snapshots")
-def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),q:str="",actor=Depends(matrix_user),db=Depends(get_db)):
+def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),q:str="",
+    sort_by:Literal['sales_count','gmv','views','impressions','clicks','ctr']='sales_count',actor=Depends(matrix_user),db=Depends(get_db)):
     if not db.scalar(s.environment_query(db,actor).where(MatrixEnvironment.shop_id==identity).limit(1)):s.fail("店铺不存在",404)
     row=s.own_snapshot(db,actor,identity)
     if not row:return {"snapshot":None,"products":[],"total":0}
     values=[p for part in db.scalars(select(MatrixPart).where(MatrixPart.kind=="collection",MatrixPart.parent_id==row.id).order_by(MatrixPart.number)) for p in part.payload if not q or q.casefold() in (p["name"]+p["external_id"]).casefold()]
+    def sort_key(product):
+        if sort_by == 'ctr':
+            impressions, clicks = product.get('impressions'), product.get('clicks')
+            value = Decimal(str(clicks)) / Decimal(str(impressions)) if impressions is not None and impressions > 0 and clicks is not None else None
+        else:
+            value = product.get(sort_by)
+        return (value is None, -Decimal(str(value)) if value is not None else Decimal(0))
+    values.sort(key=sort_key)
     return {"snapshot":c.snapshot_view(db,row),"products":values[(page-1)*page_size:page*page_size],"total":len(values)}
 
 
