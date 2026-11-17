@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from seller_login import SellerLogin
-from hubstudio import HubAccount
+from hubstudio import HubAccount, HubAccountError
 from plugins import tiktok
 
 
@@ -64,6 +64,14 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
                 self.attempt.assert_not_awaited()
                 self.assertEqual(self.progress.await_args.args[0], 'waiting_login')
                 self.assertNotIn('private-password', str(self.progress.mock_calls))
+
+    async def test_binding_validation_failure_preserves_fixed_reason(self):
+        self.hub.bound_account.side_effect = HubAccountError('无法唯一匹配环境绑定的平台账号，未使用凭据')
+        async def advance(_):self.complete()
+        with patch('seller_login.asyncio.sleep', side_effect=advance):
+            await self.session.wait(self.page, self.stop, self.progress)
+        self.assertIn('无法唯一匹配', self.progress.await_args.args[1])
+        self.attempt.assert_not_awaited()
 
     async def test_failed_login_is_not_retried(self):
         self.attempt.return_value = False

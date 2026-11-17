@@ -71,6 +71,28 @@ class HubstudioClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("shop@example.com", repr(account))
         self.assertEqual(client.post.await_args_list[0].args[1]["containerCodes"], ["10"])
 
+    async def test_optional_account_name_accepts_null_missing_and_empty(self):
+        for bound_name in (None, ''):
+            for detail_name in (None, ''):
+                with self.subTest(bound_name=bound_name, detail_name=detail_name):
+                    client = HubstudioClient('local')
+                    client.post = AsyncMock(side_effect=[
+                        {'list': [{'containerCode': 10, 'accounts': [{'name': bound_name, 'accountName': 'shop@example.com'}]}]},
+                        {'list': [{'name': detail_name, 'accountName': 'shop@example.com', 'accountPassword': 'private', 'siteName': 'TikTok', 'domainName': None}], 'total': 1}])
+                    account = await client.bound_account('10')
+                    self.assertEqual(account.password, 'private')
+                    self.assertNotIn('name', client.post.await_args.args[1])
+
+    async def test_unnamed_binding_still_rejects_ambiguous_or_named_accounts(self):
+        record = {'name': None, 'accountName': 'shop@example.com', 'accountPassword': 'private', 'siteName': 'TikTok'}
+        for records in ([record, dict(record)], [{**record, 'name': 'Other'}]):
+            client = HubstudioClient('local')
+            client.post = AsyncMock(side_effect=[
+                {'list': [{'containerCode': 10, 'accounts': [{'accountName': 'shop@example.com'}]}]},
+                {'list': records, 'total': len(records)}])
+            with self.assertRaisesRegex(RuntimeError, '唯一匹配'):
+                await client.bound_account('10')
+
     async def test_unbound_or_duplicate_or_foreign_accounts_are_rejected(self):
         for bound in ([], [{"name": "Shop", "accountName": "a"}, {"name": "Other", "accountName": "b"}]):
             client = HubstudioClient("local")

@@ -30,6 +30,10 @@ class HubAccount:
     login_url: str
 
 
+class HubAccountError(RuntimeError):
+    """只包含固定的账号绑定校验说明，可安全显示给操作人。"""
+
+
 def seller_url(url):
     parsed = urlsplit(url)
     host = parsed.hostname or ""
@@ -99,46 +103,51 @@ class HubstudioClient:
         data = await self.post("/api/v1/env/list", {"containerCodes": [container_code], "current": 1, "size": 200})
         environments = data.get("list")
         if not isinstance(environments, list):
-            raise RuntimeError("HubStudio 环境账号响应格式不正确")
+            raise HubAccountError("HubStudio 环境账号响应格式不正确")
         matches = [e for e in environments if isinstance(e, dict) and str(e.get("containerCode")) == container_code]
         if len(matches) != 1:
-            raise RuntimeError("无法唯一确认任务环境，未读取账号凭据")
+            raise HubAccountError("无法唯一确认任务环境，未读取账号凭据")
         bound = matches[0].get("accounts")
         if not isinstance(bound, list) or len(bound) != 1 or not isinstance(bound[0], dict):
-            raise RuntimeError("任务环境没有唯一绑定账号，请核对 HubStudio 绑定关系")
+            raise HubAccountError("任务环境没有唯一绑定账号，请核对 HubStudio 绑定关系")
         account_name, name = bound[0].get("accountName"), bound[0].get("name")
-        if not isinstance(account_name, str) or not account_name.strip() or not isinstance(name, str):
-            raise RuntimeError("环境绑定账号缺少明确的账号及名称，未读取凭据")
+        if not isinstance(account_name, str) or not account_name.strip() or (name is not None and not isinstance(name, str)):
+            raise HubAccountError("环境绑定账号缺少明确的账号或名称格式不正确，未读取凭据")
+        # 名称是可选备注，未填写时 Local API 返回 null；仍须精确匹配。
+        name = '' if name is None else name
         accounts, total = [], None
         for current in range(1, 101):
-            data = await self.post("/api/v1/account/list", {"accountName": account_name, "name": name, "current": current, "size": 200})
+            query = {"accountName": account_name, "current": current, "size": 200}
+            if name:query['name'] = name
+            data = await self.post("/api/v1/account/list", query)
             items, count = data.get("list"), data.get("total")
             if not isinstance(items, list) or not isinstance(count, int) or isinstance(count, bool) or count < 0:
-                raise RuntimeError("HubStudio 平台账号分页响应不完整")
+                raise HubAccountError("HubStudio 平台账号分页响应不完整")
             if total is None:
                 total = count
             if count != total or (not items and len(accounts) != total):
-                raise RuntimeError("HubStudio 平台账号分页发生变化或不完整")
+                raise HubAccountError("HubStudio 平台账号分页发生变化或不完整")
             accounts.extend(items)
             if len(accounts) == total:
                 break
             if len(accounts) > total:
-                raise RuntimeError("HubStudio 平台账号分页响应不完整")
+                raise HubAccountError("HubStudio 平台账号分页响应不完整")
         else:
-            raise RuntimeError("HubStudio 平台账号超过查询上限")
-        exact = [a for a in accounts if isinstance(a, dict) and a.get("accountName") == account_name and a.get("name") == name]
+            raise HubAccountError("HubStudio 平台账号超过查询上限")
+        exact = [a for a in accounts if isinstance(a, dict) and a.get("accountName") == account_name
+                 and ('' if a.get('name') is None else a.get('name')) == name]
         if len(exact) != 1:
-            raise RuntimeError("无法唯一匹配环境绑定的平台账号，未使用凭据")
+            raise HubAccountError("无法唯一匹配环境绑定的平台账号，未使用凭据")
         account = exact[0]
         domain = account.get("domainName")
         if domain:
             if not isinstance(domain, str) or not seller_url(domain):
-                raise RuntimeError("环境绑定账号的网址不是受支持的 TikTok 卖家地址，未使用凭据")
+                raise HubAccountError("环境绑定账号的网址不是受支持的 TikTok 卖家地址，未使用凭据")
             login_url = domain
         elif "tiktok" in str(account.get("siteName", "")).lower():
             login_url = "https://seller.tiktokglobalshop.com/"
         else:
-            raise RuntimeError("无法确认绑定账号属于 TikTok 卖家平台，未使用凭据")
+            raise HubAccountError("无法确认绑定账号属于 TikTok 卖家平台，未使用凭据")
         password, otp = account.get("accountPassword"), account.get("otpSecret")
         return HubAccount(account_name, password if isinstance(password, str) and password else None,
                           otp if isinstance(otp, str) and otp else None, login_url)

@@ -3,7 +3,7 @@ import asyncio
 import re
 import time
 from playwright.async_api import Error as BrowserError
-from hubstudio import seller_url
+from hubstudio import seller_url, HubAccountError
 
 
 async def verification_visible(page):
@@ -54,6 +54,8 @@ class SellerLogin:
                     await progress('auto_login', '登录已失效，正在读取当前环境绑定账号并尝试邮箱密码登录')
                     try:
                         account = await self.hub.bound_account(self.container_code)
+                    except HubAccountError as exc:
+                        stage, message = 'waiting_login', f'读取绑定账号失败：{exc}；请人工登录，最多等待10分钟'
                     except Exception:
                         # Local API 异常可能携带账号数据，不回传原始内容。
                         stage, message = 'waiting_login', '无法读取当前环境唯一绑定的 TikTok 账号，请核对绑定关系与账号读取权限并人工登录；最多等待10分钟'
