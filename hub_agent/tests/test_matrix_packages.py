@@ -220,6 +220,77 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             client.request.assert_awaited_once()
 
 class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_two_environment_batch_starts_each_environment_and_isolates_failures(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from matrix_runtime import MatrixRuntime
+
+        for failed in (None, 3, 4):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as temp:
+                claims = {n: {'item': {'id': n, 'run_id': 88, 'result': {}, 'submission': 'not_started'},
+                    'claim_token': 'a' * 32, 'fencing': 1, 'tasks': ['shop.collect'],
+                    'environment': {'id': n, 'site': 'MY', 'name': f'女装{n}', 'container_code': f'env-{n}'}}
+                    for n in (3, 4)}
+                pending = [3, 4]
+                reports, order = {}, []
+
+                async def request(method, path):
+                    return {'items': [{'id': n, 'result': {}} for n in pending]}
+
+                async def post(path, **kwargs):
+                    n = int(path.split('/items/')[1].split('/')[0])
+                    if path.endswith('/claim'):
+                        self.assertIsNone(runtime.claim)
+                        pending.remove(n)
+                        order.append(('claim', n))
+                        return claims[n]
+                    if path.endswith('/environment-target'):
+                        return {'identity': {'environment_id': n, 'site': 'MY'}}
+                    if path.endswith('/report'):
+                        reports[n] = kwargs['json']
+                        order.append(('report', n))
+                    return {}
+
+                async def start(code):
+                    n = int(code.split('-')[1])
+                    order.append(('start', n))
+                    if n == failed:
+                        raise RuntimeError('HubStudio /api/v1/browser/start code=1001 测试启动拒绝')
+                    return 9200 + n
+
+                client = SimpleNamespace(post=AsyncMock(side_effect=post), request=AsyncMock(side_effect=request))
+                host = SimpleNamespace(config={}, state={}, client=client, synced_monotonic=time.monotonic())
+                runtime = MatrixRuntime(host, temp, lambda c: None, AsyncMock())
+                runtime.enabled = True
+                runtime.run_attention = AsyncMock(return_value=False)
+                runtime.progress = AsyncMock()
+                runtime.check_stop = AsyncMock()
+                runtime.upload_collection = AsyncMock()
+                pages = [SimpleNamespace(close=AsyncMock()) for _ in range(2)]
+                browser = SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(side_effect=pages))], close=AsyncMock())
+                manager = MagicMock()
+                manager.__aenter__ = AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))))
+                manager.__aexit__ = AsyncMock(return_value=False)
+                hub = SimpleNamespace(environments=AsyncMock(return_value=[{'container_code': f'env-{n}'} for n in (3, 4)]), start=AsyncMock(side_effect=start))
+                with patch('matrix_runtime.HubstudioClient', return_value=hub), patch('matrix_runtime.async_playwright', return_value=manager), \
+                        patch('matrix_runtime.tiktok.open_environment', new_callable=AsyncMock), \
+                        patch('matrix_runtime.tiktok.collect', new_callable=AsyncMock, return_value={'header': {}, 'products': []}):
+                    self.assertTrue(await runtime.run_next())
+                    self.assertTrue(await runtime.run_next())
+                    self.assertFalse(await runtime.run_next())
+                self.assertEqual(order, [('claim', 3), ('start', 3), ('report', 3), ('claim', 4), ('start', 4), ('report', 4)])
+                for n in (3, 4):
+                    self.assertEqual(reports[n]['status'], 'failed' if n == failed else 'succeeded')
+                if failed:
+                    self.assertIn('code=1001', reports[failed]['message'])
+                self.assertEqual(runtime.upload_collection.await_count, 2 if failed is None else 1)
+                self.assertIsNone(runtime.claim)
+                self.assertIsNone(host.state['matrix_active_item'])
+                browser.close.assert_not_awaited()
+                for page in pages[:2 if failed is None else 1]:
+                    page.close.assert_awaited_once()
+
     async def test_builtin_listing_uses_cross_border_page_and_submission_callback(self):
         await self.check_builtin_listing(['listing.catalog'])
 

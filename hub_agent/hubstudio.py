@@ -8,6 +8,22 @@ from urllib.parse import urlsplit
 import re
 
 
+def api_error(path, payload, reason):
+    """只保留错误码和脱敏提示，不把含账号、代理凭据的响应数据写入日志。"""
+    fields = [f"HubStudio Local API {path} {reason}"]
+    for key in ("code", "statusCode"):
+        value = payload.get(key)
+        if isinstance(value, (str, int)) and re.fullmatch(r"-?\d{1,12}", str(value)):
+            fields.append(f"{key}={value}")
+    message = payload.get("message") or payload.get("msg")
+    if isinstance(message, str):
+        message = re.sub(r"https?://[^\s\x27\x22<>]+", "[URL已隐藏]", message)
+        message = re.sub(r"(?i)Bearer\s+[^\s,;\x27\x22]+", "Bearer [已隐藏]", message)
+        message = re.sub(r"(?i)((?:\w*(?:token|password|secret|cookie)\w*)[\x27\x22]?\s*[:=]\s*)(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27|[^\s,;]+)", r"\1[已隐藏]", message)
+        fields.append("提示=" + " ".join(message.split())[:300])
+    return RuntimeError("；".join(fields))
+
+
 @dataclass
 class HubAccount:
     account_name: str = field(repr=False)
@@ -33,8 +49,12 @@ class HubstudioClient:
             response = await client.post(self.endpoint + path, json=body, headers={"Accept-Language": "zh-CN"})
             response.raise_for_status()
             payload = response.json()
-        if payload.get("code") not in (0, "0") or not isinstance(payload.get("data"), dict):
-            raise RuntimeError("HubStudio Local API 请求失败，请检查客户端登录及 API 服务")
+        if not isinstance(payload, dict):
+            raise api_error(path, {}, "响应格式不正确")
+        if payload.get("code") not in (0, "0"):
+            raise api_error(path, payload, "请求失败")
+        if not isinstance(payload.get("data"), dict):
+            raise api_error(path, payload, "响应缺少有效 data")
         return payload["data"]
 
     async def environments(self):
@@ -125,7 +145,7 @@ class HubstudioClient:
     async def start(self, container_code: str) -> int:
         data = await self.post("/api/v1/browser/start", {"containerCode": container_code, "shouldCloseTabsOnOpen": False})
         if data.get("statusCode", "0") not in (0, "0") or not data.get("debuggingPort"):
-            raise RuntimeError("HubStudio 未成功启动环境或未返回 debuggingPort")
+            raise api_error("/api/v1/browser/start", data, "未成功启动环境或未返回 debuggingPort")
         port = int(data["debuggingPort"])
         if not 1 <= port <= 65535:
             raise RuntimeError("HubStudio 返回无效调试端口")

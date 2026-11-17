@@ -17,6 +17,34 @@ from hubstudio import HubstudioClient, HubAccount
 
 
 class HubstudioClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_failure_keeps_code_and_message_without_response_secrets(self):
+        response = {"code": 1001, "msg": "已达到可打开环境数量上限 password='hidden password' otpSecret=hidden-otp https://local.test/?token=hidden-query",
+                    "data": {"accountPassword": "hidden-data"}}
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=response))
+        http = httpx.AsyncClient(transport=transport)
+        with patch('hubstudio.httpx.AsyncClient', return_value=http):
+            with self.assertRaises(RuntimeError) as caught:
+                await HubstudioClient('http://127.0.0.1:6873').start('env-4')
+        detail = str(caught.exception)
+        self.assertIn('/api/v1/browser/start', detail)
+        self.assertIn('code=1001', detail)
+        self.assertIn('已达到可打开环境数量上限', detail)
+        self.assertNotIn('hidden', detail)
+
+    async def test_start_failure_keeps_nested_status_code_and_message(self):
+        client = HubstudioClient('local')
+        client.post = AsyncMock(return_value={'statusCode': '2002', 'message': '环境启动失败'})
+        with self.assertRaisesRegex(RuntimeError, 'statusCode=2002.*环境启动失败'):
+            await client.start('env-4')
+
+    async def test_invalid_api_response_has_explicit_error(self):
+        for payload in ([], {'code': 0, 'data': None}):
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+            http = httpx.AsyncClient(transport=transport)
+            with patch('hubstudio.httpx.AsyncClient', return_value=http):
+                with self.assertRaisesRegex(RuntimeError, '/api/v1/browser/start.*响应'):
+                    await HubstudioClient('http://127.0.0.1:6873').start('env-4')
+
     async def test_environment_snapshot_shows_accounts_without_credentials(self):
         client = HubstudioClient("local")
         client.post = AsyncMock(return_value={"list": [{"containerCode": 10, "accounts": [
