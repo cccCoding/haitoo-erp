@@ -436,7 +436,7 @@ def history_items(db, actor, environment_id):
 
 
 @router.get("/runs")
-def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=50), environment_id: int | None = Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), environment_id: int | None = Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
     query = select(MatrixRun).where(MatrixRun.company_id == actor.company_id)
     query=query.where(MatrixRun.owner_id == actor.id)
     if db.info.get("matrix_local_agent_id"):
