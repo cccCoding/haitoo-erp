@@ -1,10 +1,10 @@
 """协议5输入白名单；秘密、代码和任意执行地址不属于业务参数。"""
 from datetime import datetime
 import json
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, field_validator, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, StringConstraints, field_validator, field_serializer, model_validator
 
 
 class Input(BaseModel):
@@ -317,8 +317,8 @@ class CollectionInput(AttemptInput):
 
 class ProductSKU(Input):
     external_id: str | None = Field(default=None, min_length=1, max_length=120)
-    name: str | None = Field(default=None, max_length=500)
-    seller_sku: str | None = Field(default=None, max_length=500)
+    name: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None, max_length=500)
+    seller_sku: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None, max_length=500)
     stock: int = Field(ge=0)
     price: str = Field(max_length=40, pattern=r"^\d+(?:\.\d{1,4})?$")
     sale_price: str | None = Field(default=None, max_length=40, pattern=r"^\d+(?:\.\d{1,4})?$")
@@ -327,7 +327,8 @@ class ProductSKU(Input):
 
 class Product(Input):
     external_id: str = Field(min_length=1, max_length=120)
-    name: str = Field(default="", max_length=500)
+    # 原始采集文本参与整包摘要，不能沿用表单输入的首尾空白清理。
+    name: Annotated[str, StringConstraints(strip_whitespace=False)] = Field(default="", max_length=500)
     impressions: int | None = Field(default=None, ge=0)
     clicks: int | None = Field(default=None, ge=0)
     traffic_reason: Literal["商品分析接口按商品ID查询无记录"] | None = None

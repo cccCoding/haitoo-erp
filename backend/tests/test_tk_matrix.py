@@ -1053,6 +1053,27 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('PUT',path+'/parts/0',json={**creds,'products':[]}).status_code,409)
         self.assertEqual(self.ar('POST',path+'/commit',json=creds).status_code,422)
 
+    def test_collection_preserves_product_and_sku_whitespace_across_three_parts(self):
+        run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
+        package=self.package(count=426)
+        product=package['products'][412]
+        product['name']=' 商品名称 \u3000'
+        product['skus']=[{'external_id':'sku-412','name':' 颜色 - 尺码\t','seller_sku':' SKU-412 ',
+            'stock':1,'price':'12.50','currency':'MYR'}]
+        response=self.ar('POST',f'/agent/items/{item}/collections',json={**creds,
+            'content_hash':digest(package),'part_count':3,'header':package['header']})
+        self.assertEqual(response.status_code,200,response.text)
+        cid=response.json()['id'];path=f'/agent/items/{item}/collections/{cid}'
+        for number in range(3):
+            response=self.ar('PUT',f'{path}/parts/{number}',json={**creds,'products':package['products'][number*200:(number+1)*200]})
+            self.assertEqual(response.status_code,200,response.text)
+        response=self.ar('POST',path+'/commit',json=creds)
+        self.assertEqual(response.status_code,200,response.text)
+        with self.sessions() as db:
+            saved=db.scalar(select(MatrixPart).where(MatrixPart.kind=='collection',MatrixPart.parent_id==cid,MatrixPart.number==2)).payload[12]
+            self.assertEqual(saved,product)
+            self.assertEqual(db.get(MatrixCollection,cid).status,'committed')
+
     def test_listing_frozen_combinations_and_unknown_submission(self):
         plan=self.plan(listing=True);run,_=self.make_run(plan);item,creds=self.claim(run);self.bind(item,creds)
         prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds);self.assertEqual(prep.status_code,200,prep.text)
