@@ -103,6 +103,8 @@ nav a.active { background: var(--admin-primary); color: #fff; box-shadow: 0 4px 
 .queue-metrics article:last-child { border-right: 0; }
 .queue-metrics span, .queue-metrics small { display: block; color: var(--admin-muted); font-size: 11px; line-height: 1.7; }
 .queue-metrics b { display: block; margin: 8px 0; font-size: 25px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.image-queue-metrics { border-top: 1px solid var(--admin-border); }
+.queue-model-converting { display: block; margin-top: 4px; color: var(--admin-muted); }
 .queue-model-table, .company-table { overflow-x: auto; }
 .queue-model-head, .queue-model-row { display: grid; grid-template-columns: minmax(180px,1fr) minmax(180px,1.4fr) repeat(3,minmax(65px,.5fr)); min-width: 650px; gap: 16px; align-items: center; padding: 13px 24px; font-size: 12px; }
 .queue-model-head, .company-head { background: #f8fafc; color: var(--admin-muted); font-size: 11px; font-weight: 500; }

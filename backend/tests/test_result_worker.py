@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from PIL import Image
 
-from app import ai_providers, image_files, main, result_worker as worker, task_jobs
+from app import ai_providers, image_convert_worker, image_files, main, result_worker as worker, task_jobs
 from app.ai_providers import ProviderError, ProviderRateLimitError, ProviderTaskTerminalError
 from app.credentials import encrypt_secret
 from app.database import Base
@@ -268,46 +268,44 @@ class ResultDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.addCleanup(self.engine.dispose)
 
-    def add_task(self, provider='grsai'):
+    def add_task(self, provider='grsai', provider_task_id='provider-1'):
         with self.sessions() as db:
             task = PodTask(company_id=1, template_id=1, created_by=1, task_type='sku_image',
-                status=TaskStatus.RUNNING, provider=provider, provider_task_id='provider-1', provider_model='nano',
+                status=TaskStatus.RUNNING, provider=provider, provider_task_id=provider_task_id, provider_model='nano',
                 parameters={'print_urls': ['https://example.com/print.png']}, result_urls=[], result_map=[])
             db.add(task)
             db.commit()
             return task.id
 
     async def test_concurrent_pipeline_with_independent_database_connections(self):
-        ids = [self.add_task() for _ in range(15)]
+        ids = [self.add_task(provider_task_id=f'provider-{i}') for i in range(15)]
         starts, finishes = [], []
-        slow_storage = asyncio.Event()
-        first_storage = asyncio.Event()
+        release_first_poll = asyncio.Event()
+        first_poll_started = asyncio.Event()
         async def poll(provider, external_id, key, **kwargs):
             self.assertEqual(key, 'member-key')
             starts.append(time.monotonic())
+            if external_id == 'provider-0':
+                first_poll_started.set()
+                await release_first_poll.wait()
             await asyncio.sleep(.015)
+            finishes.append(external_id)
             return ['https://example.com/result.png']
-        async def persist(urls, company, task_id):
-            if task_id == ids[0]:
-                first_storage.set()
-                await slow_storage.wait()
-            finishes.append(task_id)
-            return ['https://img.example/saved.png']
         async with httpx.AsyncClient() as client:
             scheduler = worker.ResultScheduler(client)
-            with patch.object(task_jobs, 'poll_async_generation', side_effect=poll), patch.object(task_jobs, 'persist_generated_images', side_effect=persist):
+            with patch.object(task_jobs, 'poll_async_generation', side_effect=poll):
                 running = asyncio.create_task(scheduler.run())
                 try:
-                    await asyncio.wait_for(first_storage.wait(), 2)
+                    await asyncio.wait_for(first_poll_started.wait(), 2)
                     await until(lambda: len(finishes) == 14)
                     self.assertIn(ids[0], scheduler.active)
                     self.assertEqual(len(starts), 15)
-                    slow_storage.set()
+                    release_first_poll.set()
                     await until(lambda: not scheduler.active)
                 finally:
                     await stop(running)
         with self.sessions() as db:
-            self.assertTrue(all(db.get(PodTask, task_id).status == TaskStatus.AWAITING_SELECTION for task_id in ids))
+            self.assertTrue(all(db.get(PodTask, task_id).status == TaskStatus.PROCESSING_IMAGES for task_id in ids))
 
     async def test_deleted_or_finished_task_is_removed_and_does_not_query(self):
         task_id = self.add_task()
@@ -340,7 +338,7 @@ class ResultDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(urls, ['https://img.example/saved.png'])
         self.assertFalse(checked_out)
 
-    async def test_no_database_connection_during_network_or_storage_and_timing(self):
+    async def test_no_database_connection_during_query_and_result_is_enqueued(self):
         task_id = self.add_task()
         checked_out = set()
         event.listen(self.engine, 'checkout', lambda connection, record, proxy: checked_out.add(id(connection)))
@@ -350,26 +348,26 @@ class ResultDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(kwargs['client'], client)
             await asyncio.sleep(.005)
             return ['https://example.com/result.png']
-        async def persist(*args):
-            self.assertFalse(checked_out)
-            return ['https://img.example/saved.png']
         metrics = worker.QueryMetrics()
         last = {}
         async with httpx.AsyncClient() as client:
-            with patch.object(task_jobs, 'poll_async_generation', side_effect=poll), patch.object(task_jobs, 'persist_generated_images', side_effect=persist):
+            with patch.object(task_jobs, 'poll_async_generation', side_effect=poll), patch.object(task_jobs, 'persist_generated_images') as persist:
                 result = await worker.process_result(task_id, client=client, metrics=metrics,
                     enqueued_at=time.monotonic() - .01, last_polls=last)
-        self.assertEqual(result, 'succeeded')
-        self.assertIn('persist_ms', metrics.timings)
+        persist.assert_not_called()
+        self.assertEqual(result, 'queued_conversion')
+        self.assertIn('enqueue_ms', metrics.timings)
         self.assertIn('query_ms', metrics.timings)
         self.assertIn('queue_wait_ms', metrics.timings)
         self.assertNotIn('poll_gap_ms', metrics.timings)
         self.assertEqual(metrics.requests, 1)
         with self.sessions() as db:
-            self.assertEqual(db.get(PodTask, task_id).status, TaskStatus.AWAITING_SELECTION)
-            self.assertEqual(db.get(PodTask, task_id).result_urls, ['https://img.example/saved.png'])
+            task = db.get(PodTask, task_id)
+            self.assertEqual(task.status, TaskStatus.PROCESSING_IMAGES)
+            self.assertEqual(task.result_urls, [])
+            self.assertEqual(task.provider_result_urls, ['https://example.com/result.png'])
 
-    async def test_pending_failure_isolation_terminal_and_storage_failure(self):
+    async def test_pending_failure_isolation_terminal_and_enqueue_failure(self):
         for error, expected in ((None, 'pending'), (httpx.ReadTimeout('slow'), 'retry'),
                                 (ProviderError('server 503'), 'retry'),
                                 (ProviderTaskTerminalError('rejected'), 'failed')):
@@ -383,11 +381,11 @@ class ResultDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.get(PodTask, task_id).status,
                     TaskStatus.FAILED if expected == 'failed' else TaskStatus.RUNNING)
         task_id = self.add_task()
-        with patch.object(task_jobs, 'poll_async_generation', new=AsyncMock(return_value=['remote'])), patch.object(task_jobs, 'persist_generated_images', new=AsyncMock(side_effect=RuntimeError('storage offline'))):
+        with patch.object(task_jobs, 'poll_async_generation', new=AsyncMock(return_value=['remote'])), patch.object(image_convert_worker, 'enqueue', side_effect=RuntimeError('database offline')):
             self.assertEqual(await worker.process_result(task_id), 'retry')
         with self.sessions() as db:
             self.assertEqual(db.get(PodTask, task_id).status, TaskStatus.RUNNING)
-            self.assertIn('转存临时失败', db.get(PodTask, task_id).failure_reason)
+            self.assertIn('图片处理入队临时失败', db.get(PodTask, task_id).failure_reason)
 
     async def test_old_query_cannot_overwrite_changed_provider_task(self):
         task_id = self.add_task()
@@ -441,11 +439,13 @@ class ResultDatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.sessions() as db:
             user = db.get(User, 1)
             updated = main.update_task_queue_settings(TaskQueueSettingUpdate(
-                submit_interval_ms=50, result_interval_ms=10, result_concurrency=8), user=user, db=db)
+                submit_interval_ms=50, result_interval_ms=10, result_concurrency=8,
+                image_conversion_concurrency=3, image_download_mbps=12, image_upload_mbps=4), user=user, db=db)
             self.assertEqual(updated['result_concurrency'], 8)
             legacy = main.update_task_queue_settings(TaskQueueSettingUpdate(
                 submit_interval_ms=50, result_interval_ms=10), user=user, db=db)
             self.assertEqual(legacy['result_concurrency'], 8)
+            self.assertEqual((legacy['image_conversion_concurrency'], legacy['image_download_mbps'], legacy['image_upload_mbps']), (3, 12, 4))
             self.assertEqual(legacy['result_interval_ms'], 10)
 
 

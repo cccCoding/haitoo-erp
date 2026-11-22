@@ -320,6 +320,23 @@ sudo ./deploy/tencent.sh exec -T api python scripts/white_image_statistics.py \
 ./deploy/local.sh exec -T api python scripts/white_image_statistics.py
 ```
 
+## 增量拉取创作素材到本机
+
+在本机项目根目录执行，用生产后端 API 地址和超级管理员账号登录。默认归档全部公司，可重复传入 `--company-id` 只拉取指定公司。
+
+```bash
+.venv/bin/python backend/scripts/pull_creative_resources.py --api-url https://api.haitoro.com
+
+.venv/bin/python backend/scripts/pull_creative_resources.py \
+  --api-url https://api.haitoro.com --company-id 3 --output output/creative-resources-company-3
+```
+
+密码由终端隐藏输入，也可通过环境变量 `HAITOO_CREATIVE_SYNC_TOKEN` 提供已有的超级管理员访问令牌。API 地址以生产部署的 `VITE_API_URL` 为准。
+
+默认输出目录为 `output/creative-resources`。每家公司按 ID 建目录，`prompts/` 保存创作要求 JSON，`white-images/` 保存白底图 JSON 和原图，JSON 的 `local_file` 指向同目录的图片。同步读取管理端「创作素材」当前可见的记录，线上删除后仍保留已归档的文件。
+
+首次全量拉取。再次使用同一目录时，按公司和素材类型从上次已同步的最新更新时间往前回读五分钟，拉取新增和更新的记录，跳过已保存的原图。每次执行在终端显示分页进度和新增或更新、跳过、下载、失败数量。失败会返回非零状态，重新执行可继续。使用 `--full-scan` 可重新检查旧记录并补齐丢失的原图。归档目录绑定来源 API，不同环境使用不同输出目录。
+
 ## 按白底图统计 SKU 生成图平均大小
 
 独立只读脚本 `backend/scripts/white_image_generation_statistics.py` 仅统计 SKU 图任务，不包含轮播图或首图。每个白底图历史版本一行，包含公司、白底图 ID／名称、所属创作人 ID／姓名及信息来源、模板、白底图链接及大小／读取状态、关联生成图总数、取样数量、成功／无法读取数量、生成图平均大小及读取状态。
@@ -493,7 +510,9 @@ export R2_PUBLIC_BASE_URL='https://img.haitoro.com'
 
 ### Grsai 直存候选图片
 
-默认保持服务器转存。启用直存时，Grsai 写入独立候选桶，系统只读取元数据；采用后由 `image-prepare-worker` 调用 R2 内部复制至正式桶，不经过服务器下载、上传图片正文，也不做内容哈希或完整解码校验。本地上传、普通外链导入仍完整校验并按内容去重。用户主动下载图片与 ZIP 不受影响。
+默认保持服务器转存。启用直存时，Grsai 将原图写入独立候选桶。作图成功后，`result-worker` 将结果交给 `image-convert-worker`，任务显示「图片处理中」。转换 Worker 下载并校验原图，每张最多编码一次 WebP；编码或保存 WebP 失败时使用可用原图。整单图片可用后进入待审核。直存的 WebP 写入候选桶，采用后由 `image-prepare-worker` 在 R2 内部复制到正式桶。非直存将转换结果或回退原图按内容去重后写入正式桶。
+
+在超级管理员后台「模型管理」配置图片处理并发及下载、上传限速。默认 2 张并发、下载 8 Mbps、上传 2 Mbps，所有图片处理任务共享各方向的正文传输额度。转换 Worker 每套环境运行一个实例，使用 MySQL 租约和对象检查点恢复处理中断。可在 Admin 概览查看积压、回退数量和处理前后图片体积。
 
 在同一 Cloudflare 账号和 jurisdiction 下建立独立 pending 桶，绑定独立 HTTPS 图片域名，配置全桶对象 30 天删除、域名短缓存（建议 5 分钟）；正式图片前缀不配置自动删除。仅向 Grsai 提供 pending 桶的对象读写凭据。ERP 另配可访问 pending 和正式图片两个桶的对象读写凭据，保留旧 R2 凭据及其他私有导出桶权限。
 

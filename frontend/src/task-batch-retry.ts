@@ -21,7 +21,7 @@ export function taskBatchRetryError(error: unknown): string {
 }
 
 export function createTaskBatchRetrier(options: {
-  submit: (taskIds: number[]) => Promise<{ total: number }>
+  submit: (taskIds: number[], regenerate: boolean) => Promise<{ total: number }>
   onSucceeded: (taskIds: number[]) => void
   refresh: () => Promise<void>
   onMessage: (message: string) => void
@@ -29,7 +29,7 @@ export function createTaskBatchRetrier(options: {
 }) {
   let running = false
 
-  async function run(selectedIds: readonly number[]) {
+  async function run(selectedIds: readonly number[], regenerate = false) {
     if (running) return
     // 点击时复制并去重，后续勾选变化和列表轮询不会改变本轮范围。
     const taskIds = [...new Set(selectedIds)]
@@ -45,7 +45,7 @@ export function createTaskBatchRetrier(options: {
         const batch = taskIds.slice(start, start + TASK_RETRY_BATCH_SIZE)
         let result: { total: number }
         try {
-          result = await options.submit(batch)
+          result = await options.submit(batch, regenerate)
         } catch (error) {
           const prefix = succeeded ? `已将 ${succeeded} 个失败任务重新入队；后续批次已停止。` : ''
           options.onMessage(prefix + taskBatchRetryError(error))

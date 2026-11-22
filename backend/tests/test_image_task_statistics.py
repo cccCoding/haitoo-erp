@@ -49,11 +49,12 @@ class ImageTaskStatisticsTests(unittest.TestCase):
         self.assertEqual([row.cells()[-1] for row in rows[:3]], ["33.33%"] * 3)
 
     def test_every_status_counts_and_does_not_control_adoption(self):
+        status_count = len(TaskStatus)
         for kind in ("sku_image", "carousel", "main_image"):
             for status in TaskStatus:
                 self.add_task(task_type=kind, status=status, selected_result_url=None)
                 self.add_task(task_type=kind, status=status, selected_result_url="selected")
-        self.assertEqual([(row.total, row.adopted) for row in self.report()[:3]], [(10, 5)] * 3)
+        self.assertEqual([(row.total, row.adopted) for row in self.report()[:3]], [(2 * status_count, status_count)] * 3)
 
     def test_materials_do_not_change_adoption_or_duplicate_counts(self):
         task_id = self.add_task(selected_result_url=None)

@@ -3,14 +3,13 @@
 .model-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 24px; padding: 24px; background: white; border: 1px solid var(--admin-border); border-radius: var(--admin-radius) var(--admin-radius) 0 0; }
 .model-heading > div:first-child { flex: 1 1 250px; }
 .section-kicker { margin: 0 0 7px !important; color: var(--admin-primary) !important; font-size: 10px !important; font-weight: 600 !important; letter-spacing: .1em; }
-.queue-setting-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.queue-setting-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 12px; }
 .queue-setting-form label { display: grid; gap: 7px; color: #475569; font-size: 11px; font-weight: 500; }
-.queue-setting-form input { width: 112px; padding: 9px 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.queue-setting-form input { width: 100%; padding: 9px 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.queue-setting-form button { grid-column: 1 / -1; justify-self: end; }
 .model-panel .notice { margin-top: 16px; border: 1px solid #fde68a; border-radius: 8px; }
 @media (max-width: 760px) {
   .model-heading { padding: 20px; gap: 20px; }
-  .queue-setting-form { width: 100%; }
-  .queue-setting-form label { flex: 1 1 120px; }
-  .queue-setting-form input { width: 100%; }
+  .queue-setting-form { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .queue-setting-form button { width: 100%; }
 }

@@ -45,7 +45,7 @@ def check_access(db, candidate, user):
 def freeze_storage_context(db, task):
     task = db.scalar(select(PodTask).where(PodTask.id == task.id).with_for_update()
         .execution_options(populate_existing=True))
-    if task.storage_context is not None:
+    if task.storage_context is not None and not task.storage_context.get("regenerate"):
         context = dict(task.storage_context)
         db.commit()
         return context
@@ -54,6 +54,8 @@ def freeze_storage_context(db, task):
     mode = owner.grsai_storage_mode if owner else "legacy"
     oss_id = owner.grsai_storage_id if mode == "custom" else company.grsai_storage_id if company and mode == "inherit" else None
     context = {"mode": "legacy", "run_id": uuid4().hex}
+    if (task.storage_context or {}).get("regenerate"):
+        context["unique_submission"] = True
     if getattr(settings, "grsai_direct_storage_enabled", False) and oss_id:
         _, bucket, _, base, _ = storage.configuration(settings)
         context.update(mode="direct", oss_id=oss_id, bucket=bucket, public_base_url=base,
@@ -142,6 +144,8 @@ def require_prepared(db, company_id, url):
 
 
 def source_result_url(db, task, url):
+    if task.status not in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}:
+        return None
     if url in (task.result_urls or []):
         return url
     image_ids = select(ImageFile.id).where(ImageFile.company_id == task.company_id, ImageFile.url == url)
@@ -156,6 +160,10 @@ def generation_reference(db, company_id, url):
     if candidate:
         if candidate.image_file_id:
             return require_prepared(db, company_id, url).url
+        task = db.get(PodTask, candidate.task_id)
+        if (not task or task.status not in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}
+                or (task.storage_context or {}).get("run_id") != candidate.run_id):
+            raise HTTPException(400, "参考候选图片尚不可使用，请重新选择")
         if candidate.state in {"invalid", "expired"} or candidate.expires_at and candidate.expires_at <= now():
             raise HTTPException(400, "参考候选图片已过期或不可用，请重新选择")
         return url
@@ -166,7 +174,8 @@ def generation_reference(db, company_id, url):
 
 def candidate_views(task):
     db = object_session(task)
-    if db is None or not (task.storage_context or {}).get("mode") == "direct":
+    if (db is None or (task.storage_context or {}).get("mode") != "direct"
+            or task.status not in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}):
         return []
     key = task.id, task.storage_context["run_id"]
     if key not in db.info.get("ai_candidate_views", {}):
@@ -176,7 +185,8 @@ def candidate_views(task):
 
 def prefetch_candidate_views(db, tasks):
     """列表与批量审核按页读取，避免 1000 张图片产生逐行 SQL 查询。"""
-    owners = {task.id: task for task in tasks if (task.storage_context or {}).get("mode") == "direct"}
+    owners = {task.id: task for task in tasks if (task.storage_context or {}).get("mode") == "direct"
+        and task.status in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}}
     cache = db.info.setdefault("ai_candidate_views", {})
     for task in owners.values():
         cache[task.id, task.storage_context["run_id"]] = []

@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 from . import hub
 from .config import get_settings
 from .database import SessionLocal, engine, get_db
-from .models import AIProviderSetting, Company, HubAgent, HubAgentPairing, HubUploadTask, MaterialAsset, MaterialStyle, OperatorGroup, PodTask, ProductDraft, ProductLibraryDailySnapshot, ProductLibraryRankingTask, ProductLibraryOrder, ProductLibraryOrderProduct, ProductLibraryOrderSkuQuantity, ProductLibraryProduct, ProductLibrarySource, ProductTemplate, Role, Shop, TaskQueueSetting, TaskStatus, TemplateGroup, TiktokCategoryCatalog, User, UserAIProviderCredential, UserShop, UserTemplatePrompt, UserTemplateWhiteImage
+from .models import AIImageConversion, AIProviderSetting, Company, HubAgent, HubAgentPairing, HubUploadTask, MaterialAsset, MaterialStyle, OperatorGroup, PodTask, ProductDraft, ProductLibraryDailySnapshot, ProductLibraryRankingTask, ProductLibraryOrder, ProductLibraryOrderProduct, ProductLibraryOrderSkuQuantity, ProductLibraryProduct, ProductLibrarySource, ProductTemplate, Role, Shop, TaskQueueSetting, TaskStatus, TemplateGroup, TiktokCategoryCatalog, User, UserAIProviderCredential, UserShop, UserTemplatePrompt, UserTemplateWhiteImage
 from .product_library_statistics import order_facts, sku_statistics
 from .product_library import parse_order_workbook
 from .material_styles import router as material_styles_router, style_for_white_image, task_style_id
@@ -47,6 +47,7 @@ from .creative_resource_sizes import read_white_image_sizes
 from .storage import ExportMissingError, upload_hub_export, read_hub_export, delete_hub_export, StorageError
 from .image_files import (InvalidImageUploadError, by_url, create_material, file_ticket, finish_upload, ingest_url, prepare_upload, resolve_export_images, ticket_file)
 from .ai_images import candidate_views, prefetch_candidate_views, source_result_url, require_prepared
+from .image_convert_worker import PUBLIC_FAILURE, failed_conversion_tasks, queue_overview as image_queue_overview
 from .logging_config import configure_logging
 from .tiktok_export import build_workbook as build_tiktok_workbook, catalog_listing_options, category_base_requirements, parse_listing_options, resolve_shipping_insurance, validate_attributes
 from .shopee_export import build_workbook as build_shopee_workbook, parse_listing_options as parse_shopee_listing_options
@@ -2228,7 +2229,8 @@ def commit_material_assets(payload: MaterialUploadCommitInput, user: User = Depe
         "duplicates": sum(item["outcome"] == "duplicate" for item in results)}
 
 
-def serialize_task_view(task: PodTask, creator_name: str, template_name: str, viewer: User, *, include_details: bool) -> dict:
+def serialize_task_view(task: PodTask, creator_name: str, template_name: str, viewer: User, *, include_details: bool,
+                        image_failed: bool = False) -> dict:
     """任务列表只返回首图摘要；详情返回完整印花和结果映射。"""
     parameters = dict(task.parameters or {})
     parameters["task_type"] = {"sku_image": "SKU图", "carousel": "轮播图", "main_image": "首图"}.get(task.task_type, "SKU图")
@@ -2259,6 +2261,10 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
             "percent": 100 if task.status in (TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED, TaskStatus.FAILED) else 0,
         },
     }
+    if task.status == TaskStatus.PROCESSING_IMAGES:
+        result["status"] = TaskStatus.RUNNING.value
+    if image_failed:
+        result.update(image_retry="regenerate", failure_reason=PUBLIC_FAILURE)
     return result
 
 
@@ -2288,7 +2294,9 @@ def list_tasks(
         filters.append(PodTask.template_id == template_id)
     if user.role in {Role.SUPER_ADMIN, Role.COMPANY_ADMIN, Role.DESIGN_LEADER} and creator_id is not None:
         filters.append(PodTask.created_by == creator_id)
-    if status is not None:
+    if status == TaskStatus.RUNNING:
+        filters.append(PodTask.status.in_((TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES)))
+    elif status is not None:
         filters.append(PodTask.status == status)
     if normalized_created_from is not None:
         filters.append(PodTask.created_at >= normalized_created_from)
@@ -2302,6 +2310,8 @@ def list_tasks(
     # 同一筛选范围只聚合一次；总量和处理中数量直接从状态分组推导。
     status_stmt = select(PodTask.status, func.count()).where(*filters).group_by(PodTask.status)
     status_counts = {status.value: count for status, count in db.execute(status_stmt).all()}
+    if processing := status_counts.pop(TaskStatus.PROCESSING_IMAGES.value, 0):
+        status_counts[TaskStatus.RUNNING.value] = status_counts.get(TaskStatus.RUNNING.value, 0) + processing
     total = sum(status_counts.values())
     active_count = sum(status_counts.get(status.value, 0) for status in (TaskStatus.QUEUED, TaskStatus.RUNNING))
     page_count = max(1, (total + page_size - 1) // page_size)
@@ -2315,9 +2325,11 @@ def list_tasks(
     template_ids = {task.template_id for task in tasks}
     template_names = {template.id: template.name for template in db.scalars(select(ProductTemplate).where(ProductTemplate.id.in_(template_ids))).all()} if template_ids else {}
     prefetch_candidate_views(db, tasks)
+    image_failures = failed_conversion_tasks(db, tasks)
     return {
         "items": enrich_task_views(db, user, tasks, [
-            serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"), template_names.get(task.template_id, "历史模板已删除"), user, include_details=False)
+            serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"), template_names.get(task.template_id, "历史模板已删除"), user,
+                                include_details=False, image_failed=task.id in image_failures)
             for task in tasks
         ]),
         "total": total,
@@ -2334,7 +2346,9 @@ def get_task_detail(task_id: int, sku_query: str | None = Query(None, max_length
     task = readable_task(db, user, task_id, sku_query)
     creator = db.get(User, task.created_by)
     template = db.get(ProductTemplate, task.template_id)
-    return enrich_task_views(db, user, [task], [serialize_task_view(task, creator.name if creator else "历史记录缺失", template.name if template else "历史模板已删除", user, include_details=True)])[0]
+    return enrich_task_views(db, user, [task], [serialize_task_view(task, creator.name if creator else "历史记录缺失",
+        template.name if template else "历史模板已删除", user, include_details=True,
+        image_failed=task.id in failed_conversion_tasks(db, [task]))])[0]
 
 
 @app.get("/material-assets/import-template")
@@ -2560,6 +2574,7 @@ def admin_overview(user: User = Depends(require_roles(Role.SUPER_ADMIN)), db: Se
     now = datetime.utcnow()
     queued_tasks = db.scalar(select(func.count()).select_from(PodTask).where(PodTask.status == TaskStatus.QUEUED)) or 0
     running_tasks = db.scalar(select(func.count()).select_from(PodTask).where(PodTask.status == TaskStatus.RUNNING)) or 0
+    processing_tasks = db.scalar(select(func.count()).select_from(PodTask).where(PodTask.status == TaskStatus.PROCESSING_IMAGES)) or 0
     failed_tasks = db.scalar(select(func.count()).select_from(PodTask).where(PodTask.status == TaskStatus.FAILED)) or 0
     retrying_tasks = db.scalar(select(func.count()).select_from(PodTask).where(PodTask.status == TaskStatus.QUEUED, PodTask.submit_attempts > 0)) or 0
     oldest = db.scalar(select(func.min(PodTask.created_at)).where(PodTask.status == TaskStatus.QUEUED))
@@ -2575,24 +2590,28 @@ def admin_overview(user: User = Depends(require_roles(Role.SUPER_ADMIN)), db: Se
     failure_rate_15m = round(failed_15m * 100 / len(terminal_15m), 1) if terminal_15m else 0.0
     model_rows = db.execute(
         select(PodTask.provider, PodTask.provider_model, PodTask.status, func.count())
-        .where(PodTask.status.in_([TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.FAILED]))
+        .where(PodTask.status.in_([TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES, TaskStatus.FAILED]))
         .group_by(PodTask.provider, PodTask.provider_model, PodTask.status)
     ).all()
     model_backlog: dict[tuple[str, str], dict] = {}
     for provider, model, status, count in model_rows:
         key = (provider or "unknown", model or "unknown")
-        item = model_backlog.setdefault(key, {"provider": key[0], "model": key[1], "queued": 0, "running": 0, "failed": 0})
+        item = model_backlog.setdefault(key, {"provider": key[0], "model": key[1], "queued": 0, "running": 0, "processing_images": 0, "failed": 0})
         item[status.value] = count
-    queue_alert = queued_tasks > 200 or backlog_minutes > 10 or (len(terminal_15m) > 0 and failure_rate_15m > 10)
+    image_queue = image_queue_overview(db, now)
+    queue_alert = (queued_tasks > 200 or backlog_minutes > 10 or image_queue["oldest_wait_minutes"] > 10
+                   or (len(terminal_15m) > 0 and failure_rate_15m > 10))
     return {
         "companies": db.scalar(select(func.count()).select_from(Company)) or 0,
         "shops": db.scalar(select(func.count()).select_from(Shop)) or 0,
         "users": db.scalar(select(func.count()).select_from(User)) or 0,
         "tasks": db.scalar(select(func.count()).select_from(PodTask)) or 0,
-        "running_tasks": queued_tasks + running_tasks,
+        "running_tasks": queued_tasks + running_tasks + processing_tasks,
         "queue": {
             "queued": queued_tasks,
             "running": running_tasks,
+            "processing_images": processing_tasks,
+            "image_conversion": image_queue,
             "retrying": retrying_tasks,
             "failed": failed_tasks,
             "oldest_wait_minutes": backlog_minutes,
@@ -2611,6 +2630,25 @@ def admin_overview(user: User = Depends(require_roles(Role.SUPER_ADMIN)), db: Se
             and settings.r2_public_base_url
         ),
     }
+
+
+@app.get("/admin/image-conversion-issues")
+def admin_image_conversion_issues(page: int = Query(default=1, ge=1),
+                                  user: User = Depends(require_roles(Role.SUPER_ADMIN)), db: Session = Depends(get_db)):
+    image = AIImageConversion
+    filters = (image.finished_at.is_not(None), or_(image.state == "failed",
+        (image.state == "ready") & or_(image.error.is_not(None), image.output["kind"].as_string() == "original")))
+    storage_mode = func.coalesce(image.output["storage_mode"].as_string(), case(
+        (image.source["uploaded_at"].as_string().is_not(None), "direct"),
+        (image.run_id == PodTask.storage_context["run_id"].as_string(), func.coalesce(PodTask.storage_context["mode"].as_string(), "legacy"))))
+    rows = db.execute(select(image.id, image.task_id, image.position, image.state, image.finished_at, image.error,
+            PodTask.provider_model, storage_mode.label("storage_mode"), Company.name.label("company"))
+        .join(PodTask, image.task_id == PodTask.id).outerjoin(Company, Company.id == PodTask.company_id)
+        .where(*filters).order_by(image.finished_at.desc(), image.id.desc()).offset((page - 1) * 20).limit(21)).all()
+    return {"items": [{"id": row.id, "task_id": row.task_id, "position": row.position + 1,
+        "outcome": "original" if row.state == "ready" else "unavailable", "finished_at": timestamp_ms(row.finished_at),
+        "reason": row.error or "已回退原图（历史记录）", "model": row.provider_model,
+        "storage_mode": row.storage_mode, "company": row.company} for row in rows[:20]], "has_next": len(rows) > 20}
 
 
 @app.get("/admin/companies")
@@ -2879,8 +2917,10 @@ def update_task_queue_settings(payload: TaskQueueSettingUpdate, user: User = Dep
     setting = db.get(TaskQueueSetting, 1) or TaskQueueSetting(id=1)
     setting.submit_interval_ms = payload.submit_interval_ms
     setting.result_interval_ms = payload.result_interval_ms
-    if payload.result_concurrency is not None:
-        setting.result_concurrency = payload.result_concurrency
+    for field in ("result_concurrency", "image_conversion_concurrency", "image_download_mbps", "image_upload_mbps"):
+        value = getattr(payload, field)
+        if value is not None:
+            setattr(setting, field, value)
     db.add(setting); db.commit(); db.refresh(setting)
     return serialize_record(setting)
 
@@ -3024,31 +3064,40 @@ def reset_failed_task(task: PodTask) -> None:
     task.completed_at = None
 
 
+def requeue_failed_tasks(db, tasks: list[PodTask], *, regenerate: bool):
+    image_failures = failed_conversion_tasks(db, tasks)
+    if image_failures and not regenerate:
+        raise HTTPException(409, "部分原图已无法使用，请确认重新作图")
+    for task in tasks:
+        reset_failed_task(task)
+        if task.id in image_failures:
+            task.storage_context = {"regenerate": True}
+
+
 @app.post("/tasks/batch-retry")
 def batch_retry_tasks(payload: TaskBatchRetry, user: User = Depends(creative_user), db: Session = Depends(get_db)):
-    """校验全部所选任务后，将失败任务批量重置为待提交状态。"""
+    """校验全部所选任务后，重新提交作图。"""
     task_ids = list(dict.fromkeys(payload.task_ids))
-    tasks = [db.get(PodTask, task_id) for task_id in task_ids]
-    if any(not can_access_task(task, user) for task in tasks):
+    tasks = list(db.scalars(select(PodTask).where(PodTask.id.in_(task_ids)).order_by(PodTask.id).with_for_update()))
+    if len(tasks) != len(task_ids) or any(not can_access_task(task, user) for task in tasks):
         raise HTTPException(404, "任务不存在")
     non_failed_ids = [task.id for task in tasks if task.status != TaskStatus.FAILED]
     if non_failed_ids:
         raise HTTPException(400, f"只有失败任务可以重试：{', '.join(map(str, non_failed_ids))}")
-    for task in tasks:
-        reset_failed_task(task)
+    requeue_failed_tasks(db, tasks, regenerate=payload.regenerate)
     db.commit()
     return {"total": len(tasks), "task_ids": task_ids}
 
 
 @app.post("/tasks/{task_id}/retry")
-def retry_task(task_id: int, user: User = Depends(creative_user), db: Session = Depends(get_db)):
-    """将一条失败任务完整重置为待提交状态。"""
-    task = db.get(PodTask, task_id)
+def retry_task(task_id: int, user: User = Depends(creative_user), db: Session = Depends(get_db), regenerate: bool = False):
+    """重新提交失败的作图。"""
+    task = db.scalar(select(PodTask).where(PodTask.id == task_id).with_for_update())
     if not can_access_task(task, user):
         raise HTTPException(404, "任务不存在")
     if task.status != TaskStatus.FAILED:
         raise HTTPException(400, "只有失败任务可以重试")
-    reset_failed_task(task)
+    requeue_failed_tasks(db, [task], regenerate=regenerate)
     db.commit(); db.refresh(task)
     return serialize_record(task)
 
@@ -3419,11 +3468,12 @@ def draft_task_summary(tasks: list[PodTask], task_type: str | None = None) -> di
     return {
         "total": len(image_tasks),
         "queued": sum(task.status == TaskStatus.QUEUED for task in image_tasks),
-        "running": sum(task.status == TaskStatus.RUNNING for task in image_tasks),
+        "running": sum(task.status in (TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES) for task in image_tasks),
         "awaiting_selection": sum(task.status == TaskStatus.AWAITING_SELECTION for task in image_tasks),
         "completed": sum(task.status == TaskStatus.COMPLETED for task in image_tasks),
         "failed": len(failed),
-        "failure_reasons": [task.failure_reason for task in failed if task.failure_reason][:3],
+        "failure_reasons": [PUBLIC_FAILURE if "张图片处理失败：" in task.failure_reason else task.failure_reason
+                            for task in failed if task.failure_reason][:3],
     }
 
 
@@ -3481,8 +3531,10 @@ def draft_image_task_views(db: Session, user: User, draft_id: int, task_type: st
     creator_names = {member.id: member.name for member in db.scalars(select(User).where(User.id.in_(creator_ids))).all()} if creator_ids else {}
     template_ids = {task.template_id for task in matched}
     template_names = {template.id: template.name for template in db.scalars(select(ProductTemplate).where(ProductTemplate.id.in_(template_ids))).all()} if template_ids else {}
+    image_failures = failed_conversion_tasks(db, matched)
     return [
-        serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"), template_names.get(task.template_id, "历史模板已删除"), user, include_details=include_details)
+        serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"), template_names.get(task.template_id, "历史模板已删除"), user,
+                            include_details=include_details, image_failed=task.id in image_failures)
         for task in matched
     ]
 

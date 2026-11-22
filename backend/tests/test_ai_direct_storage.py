@@ -23,7 +23,7 @@ from app.ai_providers import GenerationRequest, GrsaiProvider
 from app.config import Settings
 from app.credentials import encrypt_secret
 from app.database import Base
-from app.models import (AIImageCandidate, AIImagePreparation, Company, ImageFile, MaterialAsset,
+from app.models import (AIImageCandidate, AIImageConversion, AIImagePreparation, Company, ImageFile, MaterialAsset,
     PodTask, ProductDraft, ProductTemplate, Role, TaskQueueSetting, TaskStatus, User, UserAIProviderCredential)
 from app.schemas import ClaimMaterials, DraftImagesConfirm, DraftImageApply, BatchImageReviewConfirm
 from app.schema_version import alembic_config
@@ -465,19 +465,21 @@ class DirectStorageTests(TestCase):
     def test_result_worker_recovers_saved_urls_without_polling_again(self):
         task_id, context=self.task()
         key=context["path"]+"/a.png";urls=["https://pending.example/"+key]
-        self.r2.objects["pending",key]={"ContentLength":100,"ContentType":"image/png","ETag":'"source"',"LastModified":datetime.now(timezone.utc)}
-        poll=AsyncMock(return_value=urls)
-        # read_context 需要模型配置；复用系统默认初始化。
+        poll=AsyncMock()
         with self.sessions() as db:
-            main.initialize_system_defaults(db)
+            db.get(PodTask, task_id).provider_result_urls = urls
+            db.commit()
+        self.r2.fail_head=True
         with patch.object(task_jobs,"get_db",self.get_db),patch.object(task_jobs,"poll_async_generation",poll):
-            self.r2.fail_head=True
-            self.assertEqual(asyncio.run(result_worker.process_result(task_id)),"retry")
-            self.r2.fail_head=False
-            self.assertEqual(asyncio.run(result_worker.process_result(task_id)),"succeeded")
-        self.assertEqual(poll.await_count,1)
+            self.assertEqual(asyncio.run(result_worker.process_result(task_id)),"queued_conversion")
+            self.assertEqual(asyncio.run(result_worker.process_result(task_id)),"skipped")
+        poll.assert_not_awaited()
         with self.sessions() as db:
-            self.assertEqual(db.get(PodTask,task_id).status,TaskStatus.AWAITING_SELECTION)
+            task = db.get(PodTask, task_id)
+            self.assertEqual(task.status, TaskStatus.PROCESSING_IMAGES)
+            self.assertEqual(task.provider_result_urls, urls)
+            self.assertEqual(task.result_urls, [])
+            self.assertEqual(db.scalar(select(func.count()).select_from(AIImageConversion)), 1)
 
     def test_cross_company_copy_with_null_hash(self):
         _,urls,ids=self.register();self.prepare(ids);self.run_candidate()

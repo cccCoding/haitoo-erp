@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from io import BytesIO
 import ipaddress
 import socket
@@ -196,6 +197,28 @@ class InvalidImageContentError(ImageDownloadError):
     """文件内容无法通过图片结构校验或完整解码。"""
 
 
+async def read_image_body(response: httpx.Response, max_bytes: int, deadline: asyncio.Timeout,
+                          pace: Callable[[int], Awaitable[None]] | None = None) -> bytes:
+    message = f"图片超过 {max_bytes / (1024 * 1024):g} MiB"
+    length = response.headers.get("content-length", "")
+    if length.isdecimal() and int(length) > max_bytes:
+        raise ImageDownloadError(message)
+    content = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=64 * 1024 if pace else None):
+        if pace:
+            loop = asyncio.get_running_loop()
+            remaining = deadline.when() - loop.time()
+            if remaining <= 0:
+                raise TimeoutError()
+            deadline.reschedule(None)
+            await pace(len(chunk))
+            deadline.reschedule(loop.time() + remaining)
+        content.extend(chunk)
+        if len(content) > max_bytes:
+            raise ImageDownloadError(message)
+    return bytes(content)
+
+
 def decode_image(content: bytes, *, max_bytes: int | None = MAX_IMAGE_BYTES) -> str:
     if not content:
         raise ImageDownloadError("图片为空")
@@ -216,9 +239,9 @@ def decode_image(content: bytes, *, max_bytes: int | None = MAX_IMAGE_BYTES) -> 
         raise InvalidImageContentError("图片内容损坏或不是有效图片") from exc
 
 
-async def _download_once(url: str) -> bytes:
+async def _download_once(url: str, *, pace: Callable[[int], Awaitable[None]] | None = None) -> bytes:
     try:
-        async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
+        async with asyncio.timeout(CHECK_TIMEOUT_SECONDS) as deadline:
             async with httpx.AsyncClient(transport=PublicImageTransport(), trust_env=False,
                     timeout=httpx.Timeout(10, connect=8), follow_redirects=False) as client:
                 current = _validate_url(url)
@@ -233,15 +256,7 @@ async def _download_once(url: str) -> bytes:
                         if response.status_code != 200:
                             raise ImageDownloadError(f"下载图片失败（HTTP {response.status_code}）",
                                 response.status_code in {403, 408, 429} or response.status_code >= 500)
-                        length = response.headers.get("content-length", "")
-                        if length.isdecimal() and int(length) > MAX_IMAGE_BYTES:
-                            raise ImageDownloadError("图片超过 3 MiB")
-                        content = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            content.extend(chunk)
-                            if len(content) > MAX_IMAGE_BYTES:
-                                raise ImageDownloadError("图片超过 3 MiB")
-                        return bytes(content)
+                        return await read_image_body(response, MAX_IMAGE_BYTES, deadline, pace)
     except ImageDownloadError:
         raise
     except UnsafeImageAddress as exc:

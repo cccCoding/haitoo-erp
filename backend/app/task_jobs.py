@@ -60,6 +60,10 @@ def _request_for(task: PodTask, template: ProductTemplate) -> GenerationRequest:
         references = list(parameters.get("reference_urls") or [])
         template_url = references[0] if references else ""
         print_urls = references[1:]
+    storage = task.storage_context or {}
+    idempotency_key = f"haitoro-task-{task.id}"
+    if storage.get("mode") == "direct" or storage.get("unique_submission"):
+        idempotency_key += f"-{storage['run_id']}"
     return GenerationRequest(
         model=task.provider_model or "",
         prompt=build_prompt(parameters, template.name),
@@ -69,9 +73,9 @@ def _request_for(task: PodTask, template: ProductTemplate) -> GenerationRequest:
         quality=parameters["quality"],
         company_id=task.company_id,
         task_id=task.id,
-        idempotency_key=f"haitoro-task-{task.id}" + (f"-{task.storage_context['run_id']}" if (task.storage_context or {}).get("mode") == "direct" else ""),
-        storage_id=(task.storage_context or {}).get("oss_id"),
-        storage_path=(task.storage_context or {}).get("path"),
+        idempotency_key=idempotency_key,
+        storage_id=storage.get("oss_id"),
+        storage_path=storage.get("path"),
     )
 
 

@@ -12,6 +12,10 @@ services:
     environment:
       IMAGE_DOWNLOAD_ALLOW_FAKE_IP: "true"
 
+  image-convert-worker:
+    environment:
+      IMAGE_DOWNLOAD_ALLOW_FAKE_IP: "true"
+
   web:
     ports:
       - "127.0.0.1:5173:80"

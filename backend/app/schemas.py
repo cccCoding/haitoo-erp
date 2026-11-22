@@ -307,6 +307,9 @@ class TaskQueueSettingUpdate(BaseModel):
     submit_interval_ms: int = Field(default=1000, ge=1, le=3600000)
     result_interval_ms: int = Field(default=5000, ge=1, le=3600000)
     result_concurrency: int | None = Field(default=None, ge=1, le=20, strict=True)
+    image_conversion_concurrency: int | None = Field(default=None, ge=1, le=8, strict=True)
+    image_download_mbps: int | None = Field(default=None, ge=1, le=1000, strict=True)
+    image_upload_mbps: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
 
 class AdminCompanyCreate(BaseModel):
@@ -358,6 +361,7 @@ class ClaimMaterials(BaseModel):
 
 class TaskBatchRetry(BaseModel):
     task_ids: list[int] = Field(min_length=1, max_length=1000)
+    regenerate: bool = False
 
 
 class MaterialDraftCreate(BaseModel):

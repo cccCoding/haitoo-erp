@@ -16,7 +16,7 @@ import httpx
 from sqlalchemy import select, update
 
 from . import task_jobs as jobs
-from .ai_providers import ProviderError, ProviderRateLimitError, ProviderTaskTerminalError
+from .ai_providers import GRSAI_PROVIDER_KEYS, ProviderError, ProviderRateLimitError, ProviderTaskTerminalError
 from .models import AIProviderSetting, PodTask, TaskQueueSetting, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ def write_result(context: QueryContext, *, reason: str | None = None,
                  terminal: bool = False, urls: list[str] | None = None) -> str:
     """短事务内映射结果，原子校验状态和外部任务 ID，避免旧查询覆盖重试任务。"""
     with result_db() as db:
-        task = db.get(PodTask, context.ref.id)
+        task = db.scalar(select(PodTask).where(PodTask.id == context.ref.id).with_for_update())
         if (not task or task.status != TaskStatus.RUNNING or task.provider_task_id != context.ref.provider_task_id
                 or (context.storage_context or {}).get("run_id") != (task.storage_context or {}).get("run_id")):
             return "skipped"
@@ -97,6 +97,11 @@ def write_result(context: QueryContext, *, reason: str | None = None,
         outcome = "retry" if reason else "pending"
         if urls is not None:
             try:
+                if context.provider in GRSAI_PROVIDER_KEYS:
+                    from .image_convert_worker import enqueue
+                    enqueue(db, task, urls)
+                    db.commit()
+                    return "queued_conversion"
                 values.update(result_map=jobs.map_task_results(task, urls), result_urls=urls,
                               status=TaskStatus.AWAITING_SELECTION, completed_at=datetime.utcnow())
                 outcome = "succeeded"
@@ -239,7 +244,7 @@ async def process_result(task_id: int, *, client: httpx.AsyncClient | None = Non
             urls = context.raw_urls if context.raw_urls is not None else await jobs.poll_async_generation(context.provider, context.ref.provider_task_id, context.api_key, **kwargs)
         finally:
             timings["query_ms"] = clock() - query_started
-        if urls is not None:
+        if urls is not None and context.provider not in GRSAI_PROVIDER_KEYS:
             stage = "候选登记" if (context.storage_context or {}).get("mode") == "direct" else "转存"
             persist_started = clock()
             try:
@@ -256,8 +261,16 @@ async def process_result(task_id: int, *, client: httpx.AsyncClient | None = Non
                 timings["persist_ms"] = clock() - persist_started
                 if (context.storage_context or {}).get("mode") == "direct":
                     timings["candidate_registration_ms"] = clock() - persist_started
-        stage = "结果落库"
-        outcome = await asyncio.to_thread(write_result, context, urls=urls)
+        if urls is not None and context.provider in GRSAI_PROVIDER_KEYS:
+            stage = "图片处理入队"
+            enqueue_started = clock()
+            try:
+                outcome = await asyncio.to_thread(write_result, context, urls=urls)
+            finally:
+                timings["enqueue_ms"] = clock() - enqueue_started
+        else:
+            stage = "结果落库"
+            outcome = await asyncio.to_thread(write_result, context, urls=urls)
         return outcome
     except asyncio.CancelledError:
         outcome = "cancelled"

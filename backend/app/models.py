@@ -27,6 +27,7 @@ class TaskStatus(str, enum.Enum):
     AWAITING_SELECTION = "awaiting_selection"
     COMPLETED = "completed"
     FAILED = "failed"
+    PROCESSING_IMAGES = "processing_images"
 
 
 class Company(Base):
@@ -637,6 +638,30 @@ class AIImageCandidate(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class AIImageConversion(Base):
+    """逐图处理记录。输出对象的检查点先于 R2 写入提交。"""
+    __tablename__ = "ai_image_conversions"
+    __table_args__ = (
+        UniqueConstraint("task_id", "run_id", "position", name="uq_ai_conversion_result"),
+        Index("ix_ai_conversion_queue", "state", "lease_expires_at", "created_at", "id"),
+        Index("ix_ai_conversion_completed", "finished_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(Integer)
+    run_id: Mapped[str] = mapped_column(String(32))
+    position: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16), default="queued")
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    original_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    source: Mapped[dict | None] = mapped_column(JSON)
+    output: Mapped[dict | None] = mapped_column(JSON)
+    error: Mapped[str | None] = mapped_column(String(500))
+    source_unavailable: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class AIImagePreparation(Base):
     __tablename__ = "ai_image_preparations"
     __table_args__ = (UniqueConstraint("company_id", "user_id", "request_key", name="uq_ai_preparation_request"),)
@@ -920,6 +945,9 @@ class TaskQueueSetting(Base):
     submit_interval_ms: Mapped[int] = mapped_column(Integer, default=1000)
     result_interval_ms: Mapped[int] = mapped_column(Integer, default=5000)
     result_concurrency: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    image_conversion_concurrency: Mapped[int] = mapped_column(Integer, server_default="2")
+    image_download_mbps: Mapped[int] = mapped_column(Integer, server_default="8")
+    image_upload_mbps: Mapped[int] = mapped_column(Integer, server_default="2")
 
 
 class FinanceShop(Base):

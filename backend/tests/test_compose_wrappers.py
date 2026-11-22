@@ -76,6 +76,22 @@ printf '%s|%s|%s|%s' "${COMPOSE_FILE-unset}" "${COMPOSE_PROJECT_NAME-unset}" \
                     self.assertIn("禁止覆盖", result.stderr)
                     self.assertFalse(self.args_file.exists())
 
+    def test_local_finds_docker_desktop_in_the_users_bin(self):
+        user_home = Path(self.temporary.name) / "desktop user"
+        desktop_bin = user_home / ".docker" / "bin"
+        desktop_bin.mkdir(parents=True)
+        (self.bin / "docker").rename(desktop_bin / "docker")
+        for utility in ("sh", "dirname"):
+            (self.bin / utility).symlink_to(shutil.which(utility))
+        self.environment.update({"HOME": str(user_home), "PATH": str(self.bin)})
+
+        result = self.invoke("local.sh", "ps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args_file.read_text().splitlines(), [
+            "compose", "--env-file", ".env.local", "-p", "haitoo-test",
+            "-f", "docker-compose.yml", "-f", "docker-compose.local.yml", "ps",
+        ])
+
     def test_missing_target_env_never_falls_back_to_other_env(self):
         for entry, name in (("local.sh", ".env.local"), ("tencent.sh", ".env")):
             with self.subTest(entry=entry):

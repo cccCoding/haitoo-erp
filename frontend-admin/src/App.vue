@@ -4,16 +4,22 @@ import { RouterLink, useRoute } from 'vue-router'
 import axios from 'axios'
 import DataManagement from './DataManagement.vue'
 import MatrixManagement from './MatrixManagement.vue'
+import ImageConversionIssues from './ImageConversionIssues.vue'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 
 const api = axios.create({ baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8001' })
 const token = ref(localStorage.getItem('haitoro_admin_token') || '')
 const email = ref(''), password = ref('')
 const user = ref<any>(null), overview = ref<any>(null), providers = ref<any[]>([]), companies = ref<any[]>([])
-const queueSettings = ref({ submit_interval_ms: 1000, result_interval_ms: 5000, result_concurrency: 5 })
+const defaultQueueSettings = {
+  submit_interval_ms: 1000, result_interval_ms: 5000, result_concurrency: 5,
+  image_conversion_concurrency: 2, image_download_mbps: 8, image_upload_mbps: 2,
+}
+const queueSettings = ref({ ...defaultQueueSettings })
 const loading = ref(false), saving = ref(''), error = ref('')
 const toast = ref(''), toastKind = ref<'ok' | 'error'>('ok')
 const refreshing = ref(false)
+const overviewRefresh = ref(0)
 const pageDescriptions: Record<string, string> = { overview: '查看平台规模、任务状态与队列健康情况', companies: '管理企业开通与管理员账号', models: '管理印花模型与任务提交参数', matrix: '按公司排查异常、运行与计划调度，管理设备及连接器版本', data: '跨公司查阅模板、创作素材、素材、产品和店铺数据' }
 const route = useRoute()
 const activePage = computed(() => route.name)
@@ -68,7 +74,7 @@ async function loadAdmin() {
   const h = { headers: headers.value }
   const [me, stats, models, companyRows, queue] = await Promise.all([api.get('/me', h), api.get('/admin/overview', h), api.get('/admin/ai-providers', h), api.get('/admin/companies', h), api.get('/admin/task-queue-settings', h)])
   if (me.data.user.role !== 'super_admin') throw new Error('该账号不是超级管理员')
-  user.value = me.data.user; overview.value = stats.data; providers.value = models.data; companies.value = companyRows.data; queueSettings.value = queue.data
+  user.value = me.data.user; overview.value = stats.data; providers.value = models.data; companies.value = companyRows.data; queueSettings.value = { ...defaultQueueSettings, ...queue.data }
 }
 
 async function refreshPage() {
@@ -76,10 +82,14 @@ async function refreshPage() {
   refreshing.value = true; error.value = ''
   try {
     if (!user.value || activePage.value !== 'data') await loadAdmin()
+    if (activePage.value === 'overview') overviewRefresh.value += 1
     if (activePage.value === 'data') await dataManagement.value?.refresh()
     if (activePage.value === 'matrix') await matrixManagement.value?.refresh()
   } catch (e: any) { error.value = e.response?.data?.detail || '刷新失败，请稍后重试' }
   finally { refreshing.value = false }
+}
+async function loadImageIssuePage(page: number) {
+  return (await api.get('/admin/image-conversion-issues', { headers: headers.value, params: { page } })).data
 }
 function closeCompanyForm() { if (saving.value !== 'company') showCompanyForm.value = false }
 function closeProviderForm() { if (saving.value !== providerForm.value.provider) showProviderForm.value = false }
@@ -109,7 +119,17 @@ async function setDefault(provider: any) {
 }
 function openProviderForm(provider: any) { error.value = ''; providerForm.value = { provider: provider.provider, display_name: provider.display_name, model: provider.model, enabled: provider.enabled, is_default: provider.is_default, images_per_task: provider.images_per_task }; showProviderForm.value = true }
 async function saveProviderForm() { try { saving.value = providerForm.value.provider; error.value = ''; await api.put(`/admin/ai-providers/${providerForm.value.provider}`, { model: providerForm.value.model, enabled: providerForm.value.enabled, is_default: providerForm.value.is_default, images_per_task: providerForm.value.images_per_task }, { headers: headers.value }); showProviderForm.value = false; await loadAdmin(); showToast('模型配置已保存') } catch (e: any) { error.value = e.response?.data?.detail || '保存失败' } finally { saving.value = '' } }
-async function saveQueueSettings() { if (saving.value === 'queue') return; try { saving.value = 'queue'; error.value = ''; await api.put('/admin/task-queue-settings', queueSettings.value, { headers: headers.value }); await loadAdmin(); showToast('任务队列配置已保存') } catch (e: any) { error.value = e.response?.data?.detail || '保存失败' } finally { saving.value = '' } }
+async function saveQueueSettings() {
+  if (saving.value === 'queue') return
+  try {
+    saving.value = 'queue'; error.value = ''
+    const { data } = await api.put('/admin/task-queue-settings', queueSettings.value, { headers: headers.value })
+    queueSettings.value = { ...defaultQueueSettings, ...data }
+    showToast('任务队列配置已保存')
+  } catch (e: any) { error.value = e.response?.data?.detail || '保存失败' }
+  finally { saving.value = '' }
+}
+function sizeInMiB(bytes: number) { return (bytes / (1024 * 1024)).toFixed(1) }
 async function createCompany() { if (companyForm.value.admin_password.length < 8) { error.value = '公司管理员密码至少需要 8 个字符'; return } try { saving.value = 'company'; error.value = ''; await api.post('/admin/companies', companyForm.value, { headers: headers.value }); companyForm.value = { name: '', admin_name: '', admin_email: '', admin_password: '' }; showCompanyForm.value = false; await loadAdmin() } catch (e: any) { error.value = e.response?.data?.detail || '创建公司失败' } finally { saving.value = '' } }
 function openPasswordForm(company: any, admin: any) {
   passwordTarget.value = { companyId: company.id, adminId: admin.id, name: admin.name, email: admin.email }
@@ -163,7 +183,16 @@ onMounted(() => token.value && loadAdmin().catch((e: any) => {
   <main v-else class="shell">
     <aside><div class="brand"><img src="/brand-icon.png" alt="Haitoro" width="34" height="34" /> Haitoro</div><p>平台后台</p><nav aria-label="后台导航"><RouterLink :to="{name:'overview'}" :class="{active:activePage==='overview'}">概览</RouterLink><RouterLink :to="{name:'companies'}" :class="{active:activePage==='companies'}">公司管理</RouterLink><RouterLink :to="{name:'models'}" :class="{active:activePage==='models'}">模型管理</RouterLink><RouterLink :to="{name:'data'}" :class="{active:activePage==='data'}">数据管理</RouterLink><RouterLink :to="{name:'matrix'}" :class="{active:activePage==='matrix'}">矩阵管理</RouterLink></nav><div class="operator"><b>{{ user?.name }}</b><small>超级管理员</small><button @click="logout">退出登录</button></div></aside>
     <section class="content"><header><div><h1>{{activePage==='overview'?'平台概览':activePage==='companies'?'公司管理':activePage==='models'?'模型管理':activePage==='matrix'?'矩阵管理':'数据管理'}}</h1><p class="page-description">{{ pageDescriptions[String(activePage)] }}</p></div><button v-if="activePage!=='data'" class="refresh" :disabled="refreshing" :aria-busy="refreshing" @click="refreshPage">{{ refreshing ? '刷新中…' : '刷新数据' }}</button></header>
-      <section class="page"><template v-if="activePage==='overview'"><div class="metrics"><article><span>公司</span><b>{{ overview?.companies ?? '—' }}</b><small>已开通企业</small></article><article><span>店铺</span><b>{{ overview?.shops ?? '—' }}</b><small>已授权店铺</small></article><article><span>平台用户</span><b>{{ overview?.users ?? '—' }}</b><small>含平台管理员</small></article><article><span>进行中任务</span><b>{{ overview?.running_tasks ?? '—' }}</b><small>累计 {{ overview?.tasks ?? 0 }} 个任务</small></article></div><section class="panel queue-health" :class="{'queue-alert':overview?.queue?.alert}"><div class="heading"><div><h2>印花任务队列</h2><p>告警阈值：待处理超过 200 个、最早等待超过 10 分钟，或近 15 分钟失败率超过 10%。</p></div><span class="queue-health-state">{{!overview?.queue?'尚未加载':overview.queue.alert?'需要关注':'运行正常'}}</span></div><div class="queue-metrics"><article><span>待处理</span><b>{{overview?.queue?.queued ?? 0}}</b><small>其中重试 {{overview?.queue?.retrying ?? 0}} 个任务</small></article><article><span>运行中</span><b>{{overview?.queue?.running ?? 0}}</b><small>最早等待 {{overview?.queue?.oldest_wait_minutes ?? 0}} 分钟</small></article><article><span>近 1 小时吞吐</span><b>{{overview?.queue?.completed_prints_last_hour ?? 0}}</b><small>{{overview?.queue?.completed_tasks_last_hour ?? 0}} 个任务</small></article><article><span>近 15 分钟失败率</span><b>{{overview?.queue?.failure_rate_15m ?? 0}}%</b><small>近 1 小时最终失败 {{overview?.queue?.failed_tasks_last_hour ?? 0}} 个任务</small></article></div><div class="queue-model-table"><div class="queue-model-head"><span>平台</span><span>模型</span><span>待处理</span><span>运行中</span><span>最终失败</span></div><div v-for="item in overview?.queue?.model_backlog || []" :key="`${item.provider}-${item.model}`" class="queue-model-row"><b>{{item.provider}}</b><code>{{item.model}}</code><span>{{item.queued}}</span><span>{{item.running}}</span><span :class="item.failed?'bad':''">{{item.failed}}</span></div><p v-if="!(overview?.queue?.model_backlog?.length)" class="queue-empty">当前没有积压或失败任务。</p></div></section></template>
+      <section class="page"><template v-if="activePage==='overview'"><div class="metrics"><article><span>公司</span><b>{{ overview?.companies ?? '—' }}</b><small>已开通企业</small></article><article><span>店铺</span><b>{{ overview?.shops ?? '—' }}</b><small>已授权店铺</small></article><article><span>平台用户</span><b>{{ overview?.users ?? '—' }}</b><small>含平台管理员</small></article><article><span>进行中任务</span><b>{{ overview?.running_tasks ?? '—' }}</b><small>累计 {{ overview?.tasks ?? 0 }} 个任务</small></article></div><section class="panel queue-health" :class="{'queue-alert':overview?.queue?.alert}"><div class="heading"><div><h2>印花任务队列</h2><p>告警阈值：待处理超过 200 个、最早等待超过 10 分钟，或近 15 分钟失败率超过 10%。</p></div><span class="queue-health-state">{{!overview?.queue?'尚未加载':overview.queue.alert?'需要关注':'运行正常'}}</span></div><div class="queue-metrics"><article><span>待处理</span><b>{{overview?.queue?.queued ?? 0}}</b><small>其中重试 {{overview?.queue?.retrying ?? 0}} 个任务</small></article><article><span>运行中</span><b>{{overview?.queue?.running ?? 0}}</b><small>最早等待 {{overview?.queue?.oldest_wait_minutes ?? 0}} 分钟</small></article><article><span>近 1 小时吞吐</span><b>{{overview?.queue?.completed_prints_last_hour ?? 0}}</b><small>{{overview?.queue?.completed_tasks_last_hour ?? 0}} 个任务</small></article><article><span>近 15 分钟失败率</span><b>{{overview?.queue?.failure_rate_15m ?? 0}}%</b><small>近 1 小时最终失败 {{overview?.queue?.failed_tasks_last_hour ?? 0}} 个任务</small></article></div>
+        <div v-if="overview?.queue?.image_conversion" class="queue-metrics image-queue-metrics">
+          <article><span>图片处理积压</span><b>{{ overview.queue.image_conversion.unfinished }}</b><small>{{ overview.queue.processing_images }} 个任务，最早等待 {{ overview.queue.image_conversion.oldest_wait_minutes }} 分钟</small></article>
+          <article><span>近 1 小时转成 WebP</span><b>{{ overview.queue.image_conversion.converted }}</b><small>回退原图 {{ overview.queue.image_conversion.original }} 张</small></article>
+          <article><span>近 1 小时处理后体积</span><b>{{ sizeInMiB(overview.queue.image_conversion.result_bytes) }} MiB</b><small>处理前 {{ sizeInMiB(overview.queue.image_conversion.original_bytes) }} MiB</small></article>
+          <article><span>近 1 小时图片处理失败</span><b>{{ overview.queue.image_conversion.failed }}</b></article>
+        </div>
+        <div class="queue-model-table"><div class="queue-model-head"><span>平台</span><span>模型</span><span>待处理</span><span>运行中</span><span>最终失败</span></div><div v-for="item in overview?.queue?.model_backlog || []" :key="`${item.provider}-${item.model}`" class="queue-model-row"><b>{{item.provider}}</b><code>{{item.model}}</code><span>{{item.queued}}</span><span>{{item.running}}<small v-if="item.processing_images" class="queue-model-converting">图片处理中 {{ item.processing_images }}</small></span><span :class="item.failed?'bad':''">{{item.failed}}</span></div><p v-if="!(overview?.queue?.model_backlog?.length)" class="queue-empty">当前没有积压或失败任务。</p></div></section>
+        <ImageConversionIssues v-if="user" :load-page="loadImageIssuePage" :refresh-key="overviewRefresh" />
+        </template>
         <template v-else-if="activePage==='companies'">
           <section class="panel companies">
             <div class="heading heading-actions"><div></div><button class="primary compact" @click="showCompanyForm=true">开通公司</button></div>
@@ -197,11 +226,14 @@ onMounted(() => token.value && loadAdmin().catch((e: any) => {
         <DataManagement v-else-if="activePage==='data'" ref="dataManagement" :token="token" :companies="companies" @unauthorized="logout" />
         <section v-else class="panel model-panel">
           <div class="heading model-heading">
-            <div><p class="section-kicker">AI CONFIGURATION</p><h2>印花贴合模型</h2><p>提交串行，结果按并发数处理；查询启动间隔限制全局请求频率。</p></div>
+            <div><p class="section-kicker">AI CONFIGURATION</p><h2>印花贴合模型</h2><p>查询启动间隔控制全局请求频率。下载和上传限速由所有图片处理任务共享。</p></div>
             <form class="queue-setting-form" @submit.prevent="saveQueueSettings">
               <label>提交间隔（毫秒）<input v-model.number="queueSettings.submit_interval_ms" type="number" min="1" max="3600000" step="1" required :disabled="saving==='queue'" /></label>
               <label>查询启动间隔（毫秒）<input v-model.number="queueSettings.result_interval_ms" type="number" min="1" max="3600000" step="1" required :disabled="saving==='queue'" /></label>
               <label>结果查询并发数<input v-model.number="queueSettings.result_concurrency" type="number" min="1" max="20" step="1" required :disabled="saving==='queue'" /></label>
+              <label>图片处理并发数<input v-model.number="queueSettings.image_conversion_concurrency" type="number" min="1" max="8" step="1" required :disabled="saving==='queue'" /></label>
+              <label>图片下载限速（Mbps）<input v-model.number="queueSettings.image_download_mbps" type="number" min="1" max="1000" step="1" required :disabled="saving==='queue'" /></label>
+              <label>图片上传限速（Mbps）<input v-model.number="queueSettings.image_upload_mbps" type="number" min="1" max="1000" step="1" required :disabled="saving==='queue'" /></label>
               <button type="submit" class="secondary" :disabled="saving==='queue'">{{saving==='queue'?'保存中…':'保存队列配置'}}</button>
             </form>
           </div>
