@@ -1,4 +1,5 @@
-"""离线验证抽样、断点下载及 WebP 对比；不连接生产环境。"""
+"""离线验证抽样、断点下载及 WebP 和 JPG 体积对比。"""
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -65,6 +66,12 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(population, 30)
         self.assertEqual(len(first), 10)
         self.assertEqual(sample_records(engine, settings, 10, 123, company_id=2), ([], 0))
+        with Session(engine) as db:
+            db.add(PodTask(company_id=1, template_id=1, created_by=1,
+                           result_urls=[f'{base}/generated/task/company/1/result.webp']))
+            db.commit()
+        self.assertEqual(sample_records(engine, settings, 10, 123)[1], 31)
+        self.assertEqual(sample_records(engine, settings, 10, 123, png_only=True), (first, 30))
         engine.dispose()
 
     def test_download_and_resume_use_hash(self):
@@ -108,6 +115,54 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertEqual(image.mode, 'RGBA')
                 self.assertEqual(image.getpixel((0, 0))[3], 90)
             self.assertTrue((result / 'comparison.csv').is_file())
+
+    def test_local_jpg_comparison_reports_real_size_and_flattens_transparency(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'transparent.png'
+            Image.new('RGBA', (64, 80), (100, 120, 130, 0)).save(source)
+            result = root / 'result'
+            with patch('scripts.compare_ai_webp.httpx.Client') as client:
+                self.assertEqual(compare(['--local-files', str(source), '--format', 'jpg', '--output', str(result)]), 0)
+                client.assert_not_called()
+
+            target = result / 'jpg' / '0001.jpg'
+            with Image.open(target) as image:
+                self.assertEqual((image.format, image.mode, image.size), ('JPEG', 'RGB', (64, 80)))
+                self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+            with (result / 'comparison.csv').open(encoding='utf-8-sig', newline='') as stream:
+                row = next(csv.DictReader(stream))
+            summary = json.loads((result / 'summary.json').read_text())
+            self.assertEqual(row['source_path'], str(source.resolve()))
+            self.assertEqual(int(row['jpg_bytes']), target.stat().st_size)
+            self.assertEqual(summary['jpg_average_bytes'], target.stat().st_size)
+            self.assertEqual(summary['original_bytes'], source.stat().st_size)
+
+    def test_png_manifest_excludes_mislabeled_webp_from_jpg_comparison(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'valid.png'
+            webp = root / 'mislabeled.png'
+            with Image.new('RGB', (64, 80), 'red') as image:
+                image.save(source)
+                image.save(webp, format='WEBP')
+            links = root / 'links.json'
+            links.write_text(json.dumps(dict(png_only=True, images=[
+                dict(url=f'https://images.example/{file.name}') for file in (source, webp)
+            ])))
+            result = root / 'result'
+
+            def handle(request):
+                return httpx.Response(200, content=(root / request.url.path.lstrip('/')).read_bytes())
+
+            with patch('scripts.compare_ai_webp.httpx.Client', return_value=httpx.Client(transport=httpx.MockTransport(handle))):
+                self.assertEqual(compare(['--input', str(links), '--format', 'jpg', '--output', str(result)]), 1)
+            self.assertEqual([file.name for file in (result / 'jpg').iterdir()], ['0001.jpg'])
+            summary = json.loads((result / 'summary.json').read_text())
+            self.assertEqual((summary['successful'], summary['failed']), (1, 1))
+            self.assertEqual(summary['original_bytes'], source.stat().st_size)
+            with (result / 'comparison.csv').open(encoding='utf-8-sig', newline='') as stream:
+                self.assertEqual(list(csv.DictReader(stream))[1]['error'], 'UnexpectedInputFormat')
 
     def test_export_only_writes_links(self):
         with tempfile.TemporaryDirectory() as folder:

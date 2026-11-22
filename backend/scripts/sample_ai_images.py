@@ -18,7 +18,7 @@ from app.models import AIImageCandidate, ImageFile, PodTask
 from app.ai_image_storage import key_from_url
 
 
-def sample_records(engine, settings, count, seed, company_id=None):
+def sample_records(engine, settings, count, seed, company_id=None, *, png_only=False):
     """按唯一桶/key 做蓄水池抽样；固定任务上界，分页释放数据库连接。"""
     rng, sample, seen = random.Random(seed), [], set()
     pending_base = settings.r2_ai_pending_public_base_url
@@ -62,6 +62,10 @@ def sample_records(engine, settings, count, seed, company_id=None):
                             continue
                     else:
                         continue
+                    if png_only:
+                        mime = image.mime_type if image else candidate.mime_type if candidate else None
+                        if not key.lower().endswith('.png') or (mime and mime != 'image/png'):
+                            continue
                     identity = (bucket, key)
                     if identity in seen:
                         continue
@@ -85,6 +89,7 @@ def main(argv=None):
     parser.add_argument('--count', type=int, default=1000)
     parser.add_argument('--seed', type=int, default=20261118)
     parser.add_argument('--company-id', type=int)
+    parser.add_argument('--png-only', action='store_true', help='只从现存的 PNG 结果图中抽样')
     parser.add_argument('--env-file', default='.env', help='读取该环境配置；进程环境变量优先')
     args = parser.parse_args(argv)
     if args.count < 1:
@@ -95,11 +100,13 @@ def main(argv=None):
     settings = Settings(_env_file=args.env_file)
     engine = create_engine(settings.database_url, pool_pre_ping=True)
     try:
-        rows, population = sample_records(engine, settings, args.count, args.seed, args.company_id)
+        rows, population = sample_records(engine, settings, args.count, args.seed, args.company_id, png_only=args.png_only)
     finally:
         engine.dispose()
     manifest = dict(version=2, seed=args.seed, requested=args.count, population=population,
                     created_at=datetime.now(timezone.utc).isoformat(), images=rows)
+    if args.png_only:
+        manifest['png_only'] = True
     content = json.dumps(manifest, ensure_ascii=False, indent=2)
     if path:
         path.parent.mkdir(parents=True, exist_ok=True)
