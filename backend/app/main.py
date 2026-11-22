@@ -2261,8 +2261,6 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
             "percent": 100 if task.status in (TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED, TaskStatus.FAILED) else 0,
         },
     }
-    if task.status == TaskStatus.PROCESSING_IMAGES:
-        result["status"] = TaskStatus.RUNNING.value
     if image_failed:
         result.update(image_retry="regenerate", failure_reason=PUBLIC_FAILURE)
     return result
@@ -2294,9 +2292,7 @@ def list_tasks(
         filters.append(PodTask.template_id == template_id)
     if user.role in {Role.SUPER_ADMIN, Role.COMPANY_ADMIN, Role.DESIGN_LEADER} and creator_id is not None:
         filters.append(PodTask.created_by == creator_id)
-    if status == TaskStatus.RUNNING:
-        filters.append(PodTask.status.in_((TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES)))
-    elif status is not None:
+    if status is not None:
         filters.append(PodTask.status == status)
     if normalized_created_from is not None:
         filters.append(PodTask.created_at >= normalized_created_from)
@@ -2307,13 +2303,12 @@ def list_tasks(
         task_type_counts_stmt = task_type_counts_stmt.where(*scope_filters)
     task_type_counts = {kind: count for kind, count in db.execute(task_type_counts_stmt).all()}
     filters.append(PodTask.task_type == task_type)
-    # 同一筛选范围只聚合一次；总量和处理中数量直接从状态分组推导。
+    # 同一筛选范围只聚合一次；总量和活跃任务数从状态分组推导。
     status_stmt = select(PodTask.status, func.count()).where(*filters).group_by(PodTask.status)
     status_counts = {status.value: count for status, count in db.execute(status_stmt).all()}
-    if processing := status_counts.pop(TaskStatus.PROCESSING_IMAGES.value, 0):
-        status_counts[TaskStatus.RUNNING.value] = status_counts.get(TaskStatus.RUNNING.value, 0) + processing
     total = sum(status_counts.values())
-    active_count = sum(status_counts.get(status.value, 0) for status in (TaskStatus.QUEUED, TaskStatus.RUNNING))
+    active_count = sum(status_counts.get(status.value, 0)
+                       for status in (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES))
     page_count = max(1, (total + page_size - 1) // page_size)
     page = min(page, page_count)
     stmt = select(PodTask)

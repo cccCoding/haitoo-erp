@@ -520,6 +520,23 @@ class TaskJobTests(unittest.TestCase):
                     user=db.get(User, 1), db=db,
                 )
 
+    def test_task_list_keeps_generation_and_image_processing_separate_and_active(self):
+        generating_id = self.add_task(status=TaskStatus.RUNNING)
+        processing_id = self.add_task(status=TaskStatus.PROCESSING_IMAGES)
+        with self.session_factory() as db:
+            user = db.get(User, 1)
+            all_tasks = main.list_tasks(page=1, page_size=20, creator_id=None, user=user, db=db)
+            self.assertEqual(all_tasks["status_counts"], {"running": 1, "processing_images": 1})
+            self.assertEqual(all_tasks["active_count"], 2)
+            for status, task_id in ((TaskStatus.RUNNING, generating_id), (TaskStatus.PROCESSING_IMAGES, processing_id)):
+                with self.subTest(status=status):
+                    page = main.list_tasks(page=1, page_size=20, creator_id=None, status=status, user=user, db=db)
+                    self.assertEqual([(task["id"], task["status"]) for task in page["items"]], [(task_id, status.value)])
+                    self.assertEqual(page["status_counts"], {status.value: 1})
+                    self.assertEqual(page["active_count"], 1)
+            detail = main.get_task_detail(processing_id, sku_query=None, user=user, db=db)
+            self.assertEqual(detail["status"], "processing_images")
+
     def test_task_list_aggregates_once_per_scope_and_clamps_empty_and_last_pages(self):
         for status in (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.COMPLETED, TaskStatus.FAILED):
             self.add_task(status=status)

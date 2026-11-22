@@ -442,13 +442,21 @@ const draftTabs: {key:DraftTab;label:string}[] = [{key:'all',label:'全部'},{ke
 const draftStatusLabels: Record<string,string> = {pending:'待处理',carousel_pending:'待制作轮播图',main_image_pending:'待制作主图',ready_to_publish:'待发布',published:'发布成功'}
 type TaskType = 'sku_image' | 'carousel' | 'main_image'
 const taskTypeLabels: Record<TaskType,string> = { sku_image:'SKU图', carousel:'轮播图', main_image:'首图' }
+const taskStatusLabel: Record<string, string> = {
+  queued: '排队中',
+  running: '生成中',
+  processing_images: '处理中',
+  awaiting_selection: '待审核',
+  completed: '已完成',
+  failed: '失败',
+}
 const initialTaskParams = new URLSearchParams(location.search)
 const initialTaskType = initialTaskParams.get('task_type')
 const activeTaskType = ref<TaskType>(['sku_image','carousel','main_image'].includes(initialTaskType || '') ? initialTaskType as TaskType : 'sku_image')
 const initialTaskPage = Number(initialTaskParams.get('task_page'))
 const initialTaskPageSize = Number(initialTaskParams.get('task_page_size'))
 const initialTaskCreator = initialTaskParams.get('task_creator')
-const initialTaskStatus = initialTaskParams.get('task_status')
+const initialTaskStatus = initialTaskParams.get('task_status') || ''
 const initialTaskFrom = initialTaskParams.get('task_from') || ''
 const initialTaskTo = initialTaskParams.get('task_to') || ''
 const initialTaskSkuQuery = initialTaskParams.get('task_skus') || ''
@@ -457,7 +465,7 @@ const taskPageSize = ref(pageSizeOptions.includes(initialTaskPageSize) ? initial
 const taskTypeTotals = ref<Record<string,number>>({sku_image:0,carousel:0,main_image:0})
 const taskTypeFilteredTotals = ref<Record<string,number | null>>({sku_image:null,carousel:null,main_image:null})
 const taskTabStates = ref<Record<TaskType,any>>({sku_image:null,carousel:null,main_image:null})
-const taskStatusFilter = ref(initialTaskStatus === 'processing_images' ? 'running' : initialTaskStatus !== null && ['queued','running','awaiting_selection','completed','failed',''].includes(initialTaskStatus) ? initialTaskStatus : ''), taskCreatedFrom = ref(initialTaskFrom), taskCreatedTo = ref(initialTaskTo)
+const taskStatusFilter = ref(Object.keys(taskStatusLabel).includes(initialTaskStatus) ? initialTaskStatus : ''), taskCreatedFrom = ref(initialTaskFrom), taskCreatedTo = ref(initialTaskTo)
 const taskSkuQuery = ref(initialTaskSkuQuery)
 const taskTemplateFilterId = ref<number | null>(initialTaskTemplateId)
 const appliedTaskFilters = ref({ creator_id: taskCreatorFilterId.value, status: taskStatusFilter.value, created_from: initialTaskFrom ? dateTimeInstant(initialTaskFrom) : '', created_to: initialTaskTo ? dateTimeInstant(initialTaskTo) : '', sku_query: initialTaskSkuQuery, template_id: initialTaskTemplateId })
@@ -1872,7 +1880,6 @@ function validateNewTemplate() {
 async function createTemplate() { if (!editingTemplate.value && !validateNewTemplate()) return; if (editingTemplate.value && !newTemplateName.value.trim()) { templateFormTab.value='basic'; showToast('请输入模板名称'); return } if (editingTemplate.value && [newPackageWeight.value,newPackageLength.value,newPackageWidth.value,newPackageHeight.value].some(value => value === null || value <= 0)) { templateFormTab.value='logistics'; showToast('请完整填写物流信息'); return } const ai_prompts=newTemplateAiPrompts.value.map(item=>({name:item.name.trim(),content:item.content.trim()})).filter(item=>item.name || item.content); if (ai_prompts.some(item=>!item.name || !item.content)) { templateFormTab.value='ai-prompts'; showToast('请完整填写 AI生成素材提示的名称和内容，或删除空白项'); return } try { templateSaving.value = true; const [uploadedCoverUrl, uploadedSizeChartUrl] = await Promise.all([uploadCover(), uploadSizeChart()]); const cover_url=uploadedCoverUrl ?? editingTemplate.value?.cover_url ?? null; const size_chart_url=uploadedSizeChartUrl ?? editingTemplate.value?.size_chart_url ?? null; const sizeOptions=newSkuSizeOptions.value.map(value=>value.trim()).filter(Boolean); const sku_specifications={size:{name:'尺码',options:sizeOptions}}; const payload={name:newTemplateName.value.trim(),description:newTemplateDescription.value.trim() || null,title_template:newTemplateTitleTemplate.value.trim() || null,product_description:newTemplateProductDescription.value.trim() || null,size_chart_url,group_id:newTemplateGroupId.value,cover_url,package_weight:newPackageWeight.value,package_length:newPackageLength.value,package_width:newPackageWidth.value,package_height:newPackageHeight.value,sku_specifications,ai_prompts,color_count:1,sku_count:Math.max(1,sizeOptions.length)}; if(editingTemplate.value) await api.put(`/templates/${editingTemplate.value.id}`,payload,{headers:headers.value}); else await api.post('/templates',payload,{headers:headers.value}); showTemplateDialog.value=false; await refresh() } catch (e:any) { error.value=e.response?.data?.detail || e?.message || '保存模板失败' } finally { templateSaving.value = false } }
 async function deleteTemplate(template:any) { if (!confirm(`确定删除模板「${template.name}」吗？`)) return; try { await api.delete(`/templates/${template.id}`,{headers:headers.value}); if(selectedTemplateId.value===template.id) selectedTemplateId.value=templates.value.find(t=>t.id!==template.id)?.id || null; await refresh() } catch (e:any) { error.value=e.response?.data?.detail || '删除模板失败' } }
 function imageUrl(url?: string) { const value=url ? aiCandidates.value[url]?.display_url || url : ''; return value.startsWith('/') ? `${api.defaults.baseURL}${value}` : value }
-const taskStatusLabel: Record<string, string> = { queued: '排队中', running: '处理中', awaiting_selection: '待审核', completed: '已完成', failed: '失败' }
 function taskStatusClass(status?: string) { return status === 'awaiting_selection' ? 'purple' : status === 'completed' ? 'blue' : status === 'failed' ? 'orange' : 'purple' }
 async function refreshTaskList(options: { throwOnError?: boolean } = {}) {
   try {

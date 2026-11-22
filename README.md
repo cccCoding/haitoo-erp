@@ -510,7 +510,7 @@ export R2_PUBLIC_BASE_URL='https://img.haitoro.com'
 
 ### Grsai 直存候选图片
 
-默认保持服务器转存。启用直存时，Grsai 将原图写入独立候选桶。作图成功后，`result-worker` 将结果交给 `image-convert-worker`，任务显示「图片处理中」。转换 Worker 下载并校验原图，每张最多编码一次 WebP；编码或保存 WebP 失败时使用可用原图。整单图片可用后进入待审核。直存的 WebP 写入候选桶，采用后由 `image-prepare-worker` 在 R2 内部复制到正式桶。非直存将转换结果或回退原图按内容去重后写入正式桶。
+默认保持服务器转存。启用直存时，Grsai 将原图写入独立候选桶。作图成功后，`result-worker` 将结果交给 `image-convert-worker`，运营端显示「处理中」。转换 Worker 下载并校验原图，每张最多编码一次 WebP；编码或保存 WebP 失败时使用可用原图。整单图片可用后进入待审核。直存的 WebP 写入候选桶，采用后由 `image-prepare-worker` 在 R2 内部复制到正式桶。非直存将转换结果或回退原图按内容去重后写入正式桶。
 
 在超级管理员后台「模型管理」配置图片处理并发及下载、上传限速。默认 2 张并发、下载 8 Mbps、上传 2 Mbps，所有图片处理任务共享各方向的正文传输额度。转换 Worker 每套环境运行一个实例，使用 MySQL 租约和对象检查点恢复处理中断。可在 Admin 概览查看积压、回退数量和处理前后图片体积。
 
