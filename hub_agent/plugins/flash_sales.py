@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, parse_qs
 from playwright.async_api import TimeoutError as BrowserTimeout
+from . import tiktok
 from .tiktok import site_timezone, BUSINESS_QUERY
 from error_diagnostics import execution_error, safe_text
 import logging
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 TASK = 'promotion.flash_sale.renew'
 COLLECT_TASK = 'promotion.flash_sale.collect'
 URL = 'https://seller.tiktokshopglobalselling.com/promotion/marketing-tools/management?tab=1&shop_region=MY'
+LOCAL_URL = 'https://seller-my.tiktok.com/promotion/marketing-tools/management?tab=1&shop_region=MY'
 TYPE = '商家秒杀活动'
 STATES = {'未开始':'scheduled','进行中':'ongoing','已结束':'expired','已终止':'terminated'}
 TERMINAL = {'published','failed','skipped','cancelled'}
@@ -190,9 +192,12 @@ def parse_activity_cells(headers,cells):
 
 class MerchantFlashPage:
     """以正常页面取得接口上下文；活动读写与核验使用明确的接口契约。"""
-    def __init__(self,page,check_stop,progress=None):
+    def __init__(self,page,check_stop,progress=None,*,shop_type='cross_border'):
         self.page,self.check_stop=page,check_stop
         self.progress=progress
+        self.shop_type=shop_type
+        self.api_host=tiktok.profile('MY', shop_type)['api_host'] if shop_type=='local' else API_HOST
+        self.url=LOCAL_URL if shop_type=='local' else URL
         self.api_params=None
         self.names={}
         self.last_write_sent=False
@@ -200,17 +205,28 @@ class MerchantFlashPage:
     async def init_api(self):
         if self.api_params is not None:return
         future=asyncio.get_running_loop().create_future()
-        def capture(response):
+        def matches(response):
             parsed=urlsplit(response.url)
-            if parsed.scheme=='https' and parsed.hostname==API_HOST and parsed.path==LIST_PATH and response.request.method=='POST' and not future.done():
-                # 与商品采集一致：只保留业务参数，令牌、签名、Cookie留在浏览器内。
-                future.set_result({k:v[-1] for k,v in parse_qs(parsed.query).items() if k in BUSINESS_QUERY})
-        self.page.on('response',capture)
+            return parsed.scheme=='https' and parsed.hostname==self.api_host and parsed.path==LIST_PATH and response.request.method=='POST' and not future.done()
+        def capture(response):
+            if matches(response):
+                future.set_result({k:v[-1] for k,v in parse_qs(urlsplit(response.url).query).items() if k in BUSINESS_QUERY})
+        async def capture_local(response):
+            if not matches(response):return
+            try:
+                payload=await response.json()
+            except (ValueError, TypeError):
+                return
+            if isinstance(payload,dict) and payload.get('code') in (0,'0') and isinstance(payload.get('data'),dict) and not future.done():
+                future.set_result({k:v[-1] for k,v in parse_qs(urlsplit(response.url).query).items() if k in BUSINESS_QUERY})
+        listener=capture_local if self.shop_type=='local' else capture
+        # 只保留正常页面的业务参数，令牌、签名、Cookie留在浏览器内。
+        self.page.on('response',listener)
         try:
             await self.open()
             self.api_params=await asyncio.wait_for(future,30)
         except asyncio.TimeoutError as exc:raise PageBlocked('未取得页面正常活动列表请求，不能读取活动接口') from exc
-        finally:self.page.remove_listener('response',capture)
+        finally:self.page.remove_listener('response',listener)
 
     async def api_request(self,body,path=LIST_PATH,method='POST',mutation=False):
         try:
@@ -234,6 +250,9 @@ class MerchantFlashPage:
             elif int(body['period']['start_time'])<=datetime.now(timezone.utc).timestamp():
                 raise PageBlocked('人工验证后创建窗口已过期，尚未发送创建请求，请重新核对后续期')
         params=dict(self.api_params)
+        if self.shop_type=='local':
+            await tiktok.confirm_local_seller(self.page, self.check_stop, params=params)
+            self.check_location()
         if method=='GET':params.update(body)
         if mutation:self.last_write_sent=True
         result=await self.page.evaluate('''async args=>{
@@ -243,7 +262,7 @@ class MerchantFlashPage:
             try{const r=await fetch(url.toString(),{method:args.method,credentials:'include',cache:'no-store',headers:{'content-type':'application/json','x-tt-oec-region':'MY'},body:args.method==='GET'?undefined:JSON.stringify(args.body),signal:controller.signal});
                 const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{};return {status:r.status,data};
             }finally{clearTimeout(timer)}
-        }''',{'path':path,'origin':'https://'+API_HOST,'params':params,'body':body,'method':method})
+        }''',{'path':path,'origin':'https://'+self.api_host,'params':params,'body':body,'method':method})
         data=result.get('data')
         if not isinstance(data,dict) or result.get('status')!=200:
             message=safe_text(data.get('message') or data.get('msg') or '',250) if isinstance(data,dict) else '响应不是有效 JSON 对象'
@@ -328,6 +347,10 @@ class MerchantFlashPage:
 
     def check_location(self):
         parsed=urlsplit(self.page.url)
+        if self.shop_type=='local':
+            if not tiktok.allowed(self.page.url, 'MY', 'local') or parsed.path!=urlsplit(LOCAL_URL).path:
+                raise PageBlocked('页面已离开目标本土店秒杀活动管理页')
+            return
         if parsed.scheme!='https' or parsed.hostname!='seller.tiktokshopglobalselling.com':raise PageBlocked('页面已离开目标跨境店入口')
         regions=parse_qs(parsed.query).get('shop_region',[])
         if regions and regions!=['MY']:raise PageBlocked('页面站点不属于马来西亚')
@@ -393,7 +416,8 @@ class MerchantFlashPage:
     async def open(self):
         try:
             await self.check_stop()
-            await self.page.goto(URL,wait_until='domcontentloaded',timeout=60000)
+            if self.shop_type=='local': tiktok.capture_context(self.page, 'MY', 'local')
+            await self.page.goto(self.url,wait_until='domcontentloaded',timeout=60000)
             await self.wait_verification()
         except BrowserTimeout as exc:
             raise PageBlocked('打开秒杀活动管理页超时，请检查所选环境的网络与登录状态；尚未操作活动') from exc
@@ -524,11 +548,11 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
     return await rpc('complete',{})
 
 
-async def collect_flash_sales(page,site,config,rpc,check_stop,progress):
+async def collect_flash_sales(page,site,config,rpc,check_stop,progress,*,shop_type='cross_border'):
     """独立只读同步，不调用续期执行器及任何平台写操作。"""
     if site!='MY':raise RuntimeError('秒杀活动同步仅支持MY跨境店')
     await progress('flash_scan','正在只读同步全部状态的商家秒杀活动')
-    activities=await MerchantFlashPage(page,check_stop,progress).scan()
+    activities=await MerchantFlashPage(page,check_stop,progress,shop_type=shop_type).scan()
     await check_stop()
     await rpc('scan',{'complete':True,'activities':activities})
     return await rpc('complete',{})

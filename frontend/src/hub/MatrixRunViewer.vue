@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus} from './matrix'
+import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus,shopTypeLabel} from './matrix'
 const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean}>()
 const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number]}>()
 const items=computed(()=>props.run.items||[])
@@ -55,7 +55,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
    <div class="rv-scroll" :aria-busy="loading">
     <div v-if="loading&&!items.length" class="rv-empty">正在加载运行详情…</div>
     <section v-show="view==='overview'" id="run-overview-panel" role="tabpanel" aria-labelledby="run-overview-tab" class="rv-overview">
-     <article v-for="item in selectedItems" :key="item.id" class="rv-result"><div class="rv-result-title"><div><h3>{{item.environment_name||`环境 #${item.environment_id}`}}</h3><p>{{item.shop?`${item.shop.name} / ${item.shop.site} / ${item.shop.external_id||'按环境归档'}`:'当次尚未识别店铺'}}</p></div><span class="rv-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span></div>
+     <article v-for="item in selectedItems" :key="item.id" class="rv-result"><div class="rv-result-title"><div><h3>{{item.environment_name||`环境 #${item.environment_id}`}}</h3><p>{{item.site||'未知站点'}} · {{shopTypeLabel(item.shop_type)}}<template v-if="item.shop"> · {{item.shop.name}} · {{item.shop.external_id||'按环境归档'}}</template></p></div><span class="rv-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span></div>
       <dl class="rv-result-fields"><div><dt>当前步骤</dt><dd>{{label(item.stage)}}</dd></div><div v-if="run.tasks?.includes('listing.catalog')"><dt>商品提交</dt><dd>{{label(item.submission)}}</dd></div><div v-if="run.tasks?.includes('shop.collect')"><dt>数据采集</dt><dd>{{label(item.collection_status)}}</dd></div></dl>
       <div v-if="item.status!=='succeeded'&&item.error" class="rv-failure"><b>异常原因</b><p>{{item.error}}</p></div><p v-if="run.tasks?.includes('listing.catalog')&&item.result?.listing" class="rv-listing-result">平台结果：{{listingSummary(item.result.listing)}}</p>
       <p v-if="run.tasks?.includes('promotion.flash_sale.renew')&&item.result?.flash_sale">秒杀续期：成功 {{item.result.flash_sale.succeeded||0}} · 失败 {{item.result.flash_sale.failed||0}} · 待核对 {{item.result.flash_sale.awaiting_attention||0}} · 跳过 {{item.result.flash_sale.skipped||0}}</p><button v-if="flashSalesAvailable!==false&&run.tasks?.includes('promotion.flash_sale.renew')" @click="emit('flash-sales',item.id)">查看秒杀活动明细</button>

@@ -1,4 +1,4 @@
-"""马来西亚跨境店只读页面适配。入口按站点与店铺类型定义。"""
+"""马来西亚店铺页面与采集适配。"""
 import asyncio
 import json
 import re
@@ -11,16 +11,19 @@ from urllib.parse import urlsplit, parse_qs, urlencode
 # 声明代码实现的能力；公司与成员授权始终由 ERP 后台校验。
 # 环境入口、在售总数、商品分页和SKU明细仍须每次核验。
 CAPABILITIES={'shop.collect':['MY'],'listing.catalog':['MY']}
-# 当前只启用这一组合；未来本土店须提供独立适配，不能回退到跨境入口。
 PROFILES={('MY','cross_border'):{
     'url':'https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MY',
     'host':'seller.tiktokshopglobalselling.com','api_host':'api16-normal-sg.tiktokshopglobalselling.com','timezone':'Asia/Kuala_Lumpur',
-    'upload_url':'https://seller.tiktokshopglobalselling.com/product/batch/publish?step=2&shop_region=MY'}}
+    'upload_url':'https://seller.tiktokshopglobalselling.com/product/batch/publish?step=2&shop_region=MY'},
+    ('MY','local'):{
+        'url':'https://seller-my.tiktok.com/product/manage?shop_region=MY',
+        'host':'seller-my.tiktok.com','api_host':'seller-my.tiktok.com','timezone':'Asia/Kuala_Lumpur',
+        'upload_url':'https://seller-my.tiktok.com/product/batch/publish?entry-from=hub&shop_region=MY&step=2'}}
 
 
 def profile(site,shop_type='cross_border'):
     value=PROFILES.get((site,shop_type))
-    if value is None:raise RuntimeError('当前仅支持马来西亚（MY）跨境店，不支持本土店或其他站点')
+    if value is None:raise RuntimeError('当前仅支持马来西亚（MY）的跨境店和本土店，所选站点或店铺类型不支持执行')
     return value
 
 
@@ -31,9 +34,9 @@ def site_timezone(site):
         raise RuntimeError('连接器缺少站点时区数据，请更新或重新安装新版连接器后重试') from exc
 
 
-def allowed(url,site):
+def allowed(url,site,shop_type='cross_border'):
     p=urlsplit(url)
-    config=PROFILES.get((site,'cross_border'))
+    config=PROFILES.get((site,shop_type))
     regions=parse_qs(p.query,keep_blank_values=True).get('shop_region',[])
     return bool(config and p.scheme=='https' and not p.username and not p.password
                 and p.hostname==config['host'] and p.port in (None,443)
@@ -57,6 +60,7 @@ def identity_payload(payload,site):
 
 PRODUCTS_PATH='/api/v1/product/local/products/list'
 SKUS_PATH='/api/v1/product/local/product/skus/list'
+LOCAL_WORKBENCH_PATH='/api/v1/seller/workbench/get_all_sellers'
 # 只保留正常页面使用的业务参数；不复制签名、令牌、Cookie或指纹。
 BUSINESS_QUERY={'is_need_target_stock','page_number','page_size','product_sort_fields','product_sort_types',
     'same_product_page_size','sku_number','tab_id','locale','language','oec_seller_id','seller_id','aid','app_name','device_platform'}
@@ -89,28 +93,84 @@ def request_diagnostic(path,params,result):
     return ('TikTok接口诊断 '+json.dumps(info,ensure_ascii=False,separators=(',',':')))[:500]
 
 
-def product_response(response,site):
+def product_response(response,site,shop_type='cross_border'):
     parsed=urlsplit(response.url)
-    return parsed.scheme=='https' and parsed.hostname==profile(site)['api_host'] and parsed.path==PRODUCTS_PATH and response.request.method=='GET'
+    return parsed.scheme=='https' and parsed.hostname==profile(site,shop_type)['api_host'] and parsed.path==PRODUCTS_PATH and response.request.method=='GET'
 
 
-def capture_context(page,site):
+def local_seller_id(payload, request_url):
+    if not isinstance(payload, dict) or payload.get('code') not in (0, '0'):
+        return None
+    data = payload.get('data')
+    sellers = data.get('sellers_data') if isinstance(data, dict) else None
+    ids = parse_qs(urlsplit(request_url).query).get('seller_id', [])
+    if not isinstance(sellers, dict) or len(ids) != 1 or not ids[0].isascii() or not ids[0].isdigit() or int(ids[0]) == 0:
+        return None
+    matches = []
+    for entry in sellers.values():
+        if not isinstance(entry, dict) or entry.get('operation_mode') != 'self_service':
+            continue
+        seller = entry.get('global_seller')
+        records = seller.get('seller_map') if isinstance(seller, dict) and seller.get('base_region') == 'MY' else None
+        if isinstance(records, list):
+            matches.extend(record for record in records if isinstance(record, dict)
+                and record.get('region') == 'MY' and record.get('seller_id') == ids[0])
+    return ids[0] if len(matches) == 1 else None
+
+
+async def confirm_local_seller(page, check_stop, *, params=None):
+    state = capture_context(page, 'MY', 'local')
+    for _ in range(40):
+        await check_stop()
+        if not allowed(page.url, 'MY', 'local'):
+            break
+        if state.get('seller'):
+            seller = state['seller']
+            if (state.get('expected_seller') and seller != state['expected_seller']) or (params is not None and params.get('seller_id') != seller):
+                raise RuntimeError('当前本土店与任务开始时的店铺身份不一致')
+            state['expected_seller'] = seller
+            return seller
+        await asyncio.sleep(.25)
+    raise RuntimeError('无法确认当前马来西亚本土店身份，请检查登录和店铺入口')
+
+
+def capture_context(page,site,shop_type='cross_border'):
     state=getattr(page,'_matrix_product_context',None)
     if state is not None:return state
     state={}
     def remember(response):
-        if product_response(response,site):
+        if product_response(response,site,shop_type):
             parsed=urlsplit(response.url)
             state['params']={k:v[-1] for k,v in parse_qs(parsed.query).items() if k in BUSINESS_QUERY}
     state['listener']=remember
     page.on('response',remember)
+    if shop_type == 'local':
+        def navigating(request):
+            if request.is_navigation_request() and request.frame == page.main_frame:
+                state.pop('seller', None)
+                state['navigation'] = state.get('navigation', 0) + 1
+
+        async def remember_seller(response):
+            if not (allowed(response.url, site, shop_type) and urlsplit(response.url).path == LOCAL_WORKBENCH_PATH
+                    and response.request.method == 'POST' and response.ok):
+                return
+            navigation = state.get('navigation')
+            try:
+                seller = local_seller_id(await response.json(), response.url)
+            except (ValueError, TypeError, AttributeError):
+                seller = None
+            if navigation == state.get('navigation'):
+                state['seller'] = seller
+
+        page.on('request', navigating)
+        page.on('response', remember_seller)
     page._matrix_product_context=state
     return state
 
 
-async def open_environment(page,site,check_stop,progress,login_session=None):
-    config=profile(site)
-    capture_context(page,site)
+async def open_environment(page,site,check_stop,progress,login_session=None,*,shop_type='cross_border'):
+    config=profile(site,shop_type)
+    capture_context(page,site,shop_type)
     await progress('opening_shop','正在打开所选环境的商品管理页')
     await page.goto(config['url'],wait_until='domcontentloaded',timeout=60000)
     if login_session is not None:
@@ -119,14 +179,15 @@ async def open_environment(page,site,check_stop,progress,login_session=None):
         if urlsplit(page.url).path != '/product/manage':
             await page.goto(config['url'],wait_until='domcontentloaded',timeout=60000)
             await login_session.wait(page,check_stop,progress)
-        if not allowed(page.url,site) or urlsplit(page.url).path != '/product/manage':
+        if not allowed(page.url,site,shop_type) or urlsplit(page.url).path != '/product/manage':
             raise RuntimeError('登录后未进入目标站点的商品管理页，请核对环境')
         await page.get_by_role('tab',name=re.compile(r'^(?:在售|Live|On sale)\s*[\d,]+$',re.I)).wait_for(state='visible',timeout=30000)
+        if shop_type == 'local': await confirm_local_seller(page, check_stop)
         return
     for tick in range(600):
         await check_stop()
         if 'login' not in page.url.lower():
-            if not allowed(page.url,site):raise RuntimeError('当前页面不属于马来西亚跨境店入口，请核对环境站点')
+            if not allowed(page.url,site,shop_type):raise RuntimeError('当前页面不属于目标店铺入口，请核对环境站点')
             return
         if tick==0:
             await page.bring_to_front()
@@ -245,8 +306,8 @@ def analysis_page(data):
     return items,control
 
 
-async def collect_analysis(page,site,products,check_stop,progress,wait_verification,request):
-    config=profile(site)
+async def collect_analysis(page,site,products,check_stop,progress,wait_verification,request,shop_type='cross_border'):
+    config=profile(site,shop_type)
     today=datetime.now(site_timezone(site)).replace(hour=0,minute=0,second=0,microsecond=0)
     start=today-timedelta(days=29);end=today+timedelta(days=1)
     dates={'start':start.strftime('%Y-%m-%d'),'end':end.strftime('%Y-%m-%d')}
@@ -268,7 +329,7 @@ async def collect_analysis(page,site,products,check_stop,progress,wait_verificat
         raise RuntimeError('等待商品分析页正常接口请求超时，请检查登录或安全验证') from exc
     finally:
         page.remove_listener('response',remember)
-    if not allowed(page.url,site) or urlsplit(page.url).path!=ANALYSIS_PATH:raise RuntimeError('未进入目标店铺的商品数据分析页')
+    if not allowed(page.url,site,shop_type) or urlsplit(page.url).path!=ANALYSIS_PATH:raise RuntimeError('未进入目标店铺的商品数据分析页')
     try:
         await page.wait_for_function(r"""dates=>{
             const text=document.body.innerText+' '+[...document.querySelectorAll('input')].map(e=>e.value).join(' ');
@@ -325,14 +386,15 @@ async def collect_analysis(page,site,products,check_stop,progress,wait_verificat
 ORDER_COUNT_PATTERN=re.compile(r'^(?:找到\s*)?([0-9]+(?:,[0-9]{3})*)\s*个订单$|^(?:Found\s+)?([0-9]+(?:,[0-9]{3})*)\s+orders?$',re.I)
 
 
-async def collect_order_count(page,site,check_stop,progress,wait_verification):
-    config=profile(site)
+async def collect_order_count(page,site,check_stop,progress,wait_verification,shop_type='cross_border'):
+    config=profile(site,shop_type)
     await check_stop()
     await progress('opening_orders','商品数据已采集完毕，正在打开管理订单－全部，读取订单总数')
     query=urlencode({'shop_region':site,'selected_sort':6,'tab':'all'})
     await page.goto(f"https://{config['host']}/order?{query}",wait_until='domcontentloaded',timeout=60000)
     await wait_verification()
-    if not allowed(page.url,site) or urlsplit(page.url).path!='/order' or parse_qs(urlsplit(page.url).query).get('tab')!=['all']:
+    if shop_type == 'local': await confirm_local_seller(page, check_stop)
+    if not allowed(page.url,site,shop_type) or urlsplit(page.url).path!='/order' or parse_qs(urlsplit(page.url).query).get('tab')!=['all']:
         raise RuntimeError('未进入管理订单的全部标签页')
     tab=page.get_by_role('tab',name=re.compile(r'^(?:全部|All)(?:\s*[\d,]+)?$',re.I))
     if not await tab.count():tab=page.get_by_text(re.compile(r'^(?:全部|All)$',re.I))
@@ -346,7 +408,7 @@ async def collect_order_count(page,site,check_stop,progress,wait_verification):
     for _ in range(60):
         await check_stop()
         await wait_verification()
-        if not allowed(page.url,site) or urlsplit(page.url).path!='/order' or parse_qs(urlsplit(page.url).query).get('tab')!=['all']:
+        if not allowed(page.url,site,shop_type) or urlsplit(page.url).path!='/order' or parse_qs(urlsplit(page.url).query).get('tab')!=['all']:
             raise RuntimeError('读取订单数量时离开了管理订单的全部标签页')
         counts=set()
         for label in await labels.all():
@@ -364,10 +426,10 @@ async def collect_order_count(page,site,check_stop,progress,wait_verification):
     raise RuntimeError('全部订单页未显示唯一且稳定的明确订单数量，请核对登录、筛选条件或页面加载状态')
 
 
-async def collect(page,site,identity,check_stop,progress):
-    config=profile(site)
-    if not allowed(page.url,site):raise RuntimeError('当前页面不属于马来西亚跨境店入口，拒绝采集')
-    state=capture_context(page,site)
+async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_border'):
+    config=profile(site,shop_type)
+    if not allowed(page.url,site,shop_type):raise RuntimeError('当前页面不属于目标店铺入口，拒绝采集')
+    state=capture_context(page,site,shop_type)
     async def wait_verification():
         challenge=page.locator('#captcha_container')
         if not await challenge.is_visible():return False
@@ -383,7 +445,8 @@ async def collect(page,site,identity,check_stop,progress):
     async def request(path,params,body=None):
         for attempt in range(2):
             await check_stop();await wait_verification()
-            if not allowed(page.url,site):raise RuntimeError('商品管理页入口发生变化，停止读取')
+            if not allowed(page.url,site,shop_type):raise RuntimeError('商品管理页入口发生变化，停止读取')
+            if shop_type == 'local': await confirm_local_seller(page, check_stop, params=params)
             result=await page.evaluate(r"""async args=>{
                 const url=new URL(args.path,args.origin);
                 for(const[k,v]of Object.entries(args.params))url.searchParams.set(k,String(v));
@@ -406,10 +469,10 @@ async def collect(page,site,identity,check_stop,progress):
         await tab.wait_for(state='visible',timeout=30000)
         if await tab.count()!=1:raise RuntimeError('无法唯一识别在售商品标签')
         if await tab.get_attribute('aria-selected')!='true':
-            async with page.expect_response(lambda r:product_response(r,site),timeout=30000):await tab.click()
+            async with page.expect_response(lambda r:product_response(r,site,shop_type),timeout=30000):await tab.click()
         if 'params' not in state:
             # 明确触发一次正常页面读取，不等待一个可能不再发生的历史响应。
-            async with page.expect_response(lambda r:product_response(r,site),timeout=30000):await page.reload(wait_until='domcontentloaded')
+            async with page.expect_response(lambda r:product_response(r,site,shop_type),timeout=30000):await page.reload(wait_until='domcontentloaded')
         params=dict(state.get('params',{}))
         if params.get('tab_id')!='2':raise RuntimeError('未取得当前在售列表的接口参数，请重新打开商品管理页')
         params.update(page_size='50',sku_number='100',is_need_target_stock='true')
@@ -454,8 +517,9 @@ async def collect(page,site,identity,check_stop,progress):
             if len(products)==total:break
             if len(products)>total or page_number>=500:raise RuntimeError('商品接口分页超过声明总数或安全上限')
             page_number+=1;await asyncio.sleep(.2)
-        start,end,shop_gmv=await collect_analysis(page,site,products,check_stop,progress,wait_verification,request)
-        orders_total=await collect_order_count(page,site,check_stop,progress,wait_verification)
+        profile_args={'shop_type':shop_type} if shop_type=='local' else {}
+        start,end,shop_gmv=await collect_analysis(page,site,products,check_stop,progress,wait_verification,request,**profile_args)
+        orders_total=await collect_order_count(page,site,check_stop,progress,wait_verification,**profile_args)
         observed=datetime.now(site_timezone(site))
         covered=sum(p.get('impressions') is not None for p in products)
         await progress('collection_checked',f'商品管理及最近30天商品分析采集完成：{total} 个在售商品、{sum(p["sku_count"] for p in products)} 条SKU；{covered} 个商品有分析数据，{total-covered} 个商品经ID查询确认无记录，已标记未知；全部订单 {orders_total} 个')

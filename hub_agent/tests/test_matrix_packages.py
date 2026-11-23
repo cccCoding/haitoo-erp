@@ -87,13 +87,27 @@ class PackageTests(unittest.TestCase):
                     'https://user:password@seller.tiktokshopglobalselling.com/product/manage',
                     'http://seller.tiktokshopglobalselling.com/product/manage'):
             self.assertFalse(allowed(url,'MY'),url)
-        with self.assertRaisesRegex(RuntimeError,'仅支持'):profile('MY','local')
+        self.assertTrue(allowed(profile('MY','local')['url'],'MY','local'))
+        self.assertFalse(allowed(profile('MY')['url'],'MY','local'))
+        with self.assertRaisesRegex(RuntimeError,'不支持'):profile('ID','local')
 
     def test_agent_and_backend_content_digest_contract(self):
         from importlib.util import spec_from_file_location,module_from_spec
         value={'header':{'中文':'值','zero':0,'none':None},'products':[]}
         expected=hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
         self.assertEqual(digest(value),expected)
+
+    def test_local_identity_requires_the_current_my_seller(self):
+        from plugins.tiktok import local_seller_id
+        seller={'seller_id':'123','region':'MY'}
+        entry={'operation_mode':'self_service','global_seller':{'base_region':'MY','seller_map':[seller]}}
+        payload={'code':0,'data':{'sellers_data':{'entry':entry}}}
+        url='https://seller-my.tiktok.com/api/v1/seller/workbench/get_all_sellers'
+        self.assertEqual(local_seller_id(payload,url+'?seller_id=123'),'123')
+        for query in ('', '?seller_id=321', '?seller_id=123&seller_id=321'):
+            self.assertIsNone(local_seller_id(payload,url+query))
+        seller['region']='ID'
+        self.assertIsNone(local_seller_id(payload,url+'?seller_id=123'))
 
 
 class UpdateTests(unittest.IsolatedAsyncioTestCase):
@@ -168,6 +182,28 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime.plugin=SimpleNamespace(CAPABILITIES={'listing.catalog':[]})
             self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('listing.catalog','MY'),tiktok)
+
+    async def test_local_capabilities_are_negotiated_and_renewal_stays_in_pilot(self):
+        from types import SimpleNamespace
+        from connector import ERPRequestError
+        from matrix_runtime import MatrixRuntime
+        from plugins import flash_sales
+        with tempfile.TemporaryDirectory() as temp, patch.dict('os.environ',{'HAITOO_MATRIX_MY_LOCAL_PILOT_ENV':''}):
+            supported={'enabled':True,'paused':False,'hub_identity':'team','typed_shop_profiles':True}
+            legacy={key:value for key,value in supported.items() if key!='typed_shop_profiles'}
+            client=SimpleNamespace(post=AsyncMock(side_effect=[supported,supported,ERPRequestError(422,'旧协议'),legacy]))
+            host=SimpleNamespace(config={'matrix_hub_identity':'team'},state={'hub_connected':True},client=client)
+            runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
+            with patch('matrix_runtime.load_plugin',return_value=None):
+                await runtime.heartbeat(process_commands=False)
+                self.assertEqual(client.post.await_args.kwargs['json']['capabilities']['listing.catalog'],['MY'])
+                await runtime.heartbeat(process_commands=False)
+                capabilities=client.post.await_args.kwargs['json']['capabilities']
+                self.assertEqual(capabilities['listing.catalog'],['MY','MY:local'])
+                self.assertEqual(capabilities[flash_sales.COLLECT_TASK],['MY','MY:local'])
+                self.assertEqual(capabilities[flash_sales.TASK],['MY'])
+                await runtime.heartbeat(process_commands=False)
+                self.assertEqual(client.post.await_args.kwargs['json']['capabilities']['listing.catalog'],['MY'])
 
     async def test_heartbeat_reports_builtin_capabilities_without_enabling_backend_disabled_company(self):
         from types import SimpleNamespace

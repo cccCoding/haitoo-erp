@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed,ref} from 'vue'
-type Shop={id:number;name:string;container_code:string;group:string;shop_name?:string;account_names?:string[]}
+import {shopTypeLabel} from './matrix'
+type Shop={id:number;name:string;container_code:string;group:string;shop_name?:string;account_names?:string[];site?:string|null;shop_type?:string|null}
 const props=defineProps<{modelValue:number[];options:Shop[];loading:boolean;error:string}>()
 const emit=defineEmits<{'update:modelValue':[ids:number[]];retry:[]}>()
 const search=ref('')
@@ -8,7 +9,7 @@ const selected=computed(()=>new Set(props.modelValue))
 const unavailable=computed(()=>props.modelValue.filter(id=>!props.options.some(e=>e.id===id)))
 const visible=computed(()=>{
  const q=search.value.trim().toLocaleLowerCase()
- return props.options.filter(e=>[e.name,e.shop_name,e.container_code,e.group,...(e.account_names||[])].join(' ').toLocaleLowerCase().includes(q))
+ return props.options.filter(e=>[e.name,e.shop_name,e.container_code,e.group,e.site,shopTypeLabel(e.shop_type),...(e.account_names||[])].join(' ').toLocaleLowerCase().includes(q))
 })
 const groups=computed(()=>{
  const result=new Map<string,Shop[]>()
@@ -39,7 +40,7 @@ function clear(){limitError.value='';emit('update:modelValue',[])}
    <div class="shop-list">
     <section v-for="group in groups" :key="group.name">
      <div class="shop-group"><b>{{group.name||'未分组'}}（{{group.count}} / {{group.items.length}}）</b><div><button type="button" @click="choose(group.items,true)">全选本组</button><button type="button" @click="choose(group.items,false)">取消本组</button></div></div>
-     <label v-for="env in group.items" :key="env.id" class="shop-option"><input type="checkbox" :checked="selected.has(env.id)" @change="choose([env],($event.target as HTMLInputElement).checked)"/><span><b>{{env.shop_name||env.name}}</b><small>{{env.shop_name?env.name+' · ':''}}{{env.container_code}}</small></span></label>
+     <label v-for="env in group.items" :key="env.id" class="shop-option"><input type="checkbox" :checked="selected.has(env.id)" @change="choose([env],($event.target as HTMLInputElement).checked)"/><span><b>{{env.shop_name||env.name}}</b><small>{{env.shop_name?env.name+' · ':''}}{{env.container_code}} · {{env.site||'未知站点'}} · {{shopTypeLabel(env.shop_type)}}</small></span></label>
     </section>
    </div>
   </template>

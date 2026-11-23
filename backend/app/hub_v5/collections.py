@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select
 from .models import MatrixCollection, MatrixPart, MatrixShop, MatrixItem
-from .service import checked_attempt, fail, utcnow, event
+from .service import checked_attempt, fail, utcnow, event, frozen_target
 from ..supply_common import digest
 
 # orders 与快照窗口一致，表示最近7个完整自然日的订单数；缺失时保持未知。
@@ -34,12 +34,17 @@ def create(db, agent, item_id, payload):
     if "shop.collect" not in run.frozen["config"]["tasks"]: fail("任务不含采集")
     shop = db.get(MatrixShop, item.shop_id) if item.shop_id else None
     h = payload.header
+    shop_type = frozen_target(run, item).get('shop_type', 'cross_border')
+    if not shop or shop.shop_type != shop_type or (getattr(h.identity, 'shop_type', None) or 'cross_border') != shop_type:
+        fail('采集包店铺类型与执行环境不一致')
     if hasattr(h.identity, "environment_id"):
         if not shop or shop.site != h.identity.site or shop.environment_id != item.environment_id or h.identity.environment_id != item.environment_id:
             fail("采集包与执行环境不一致")
     elif not shop or shop.environment_id is not None or (shop.site, shop.external_id) != (h.identity.site, h.identity.external_id):
         fail("快照店铺身份未确认")
     header = h.model_dump(mode="json")
+    if header['identity'].get('shop_type') is None:
+        header['identity'].pop('shop_type', None)
     if set(header["metrics"]) - METRICS: fail("快照包含未允许指标", 422)
     for key, val in header["metrics"].items():
         if val is None or key == "shop_status": continue
@@ -182,6 +187,7 @@ def snapshot_view(db, row):
     from .service import instant
     return {"id": row.id, "observed_at": row.header["observed_at"], "committed_at": instant(row.committed_at), "window_start": row.header["window_start"],
         "window_end": row.header["window_end"], "timezone": row.header["timezone"], "site": row.header["identity"]["site"],
+        "shop_type": row.header['identity'].get('shop_type', 'cross_border'),
         "collection_kind": row.header.get("collection_kind", "analytics"), "on_sale_count": row.header.get("on_sale_count"),
         "currency": "MYR" if row.header["identity"]["site"] == "MY" else "IDR",
         "gmv_scope":"all_products" if row.header["metrics"].get("gmv") is not None else "on_sale", "quality": row.quality, "sections": row.header["sections"],

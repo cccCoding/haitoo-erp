@@ -11,7 +11,7 @@ from ..supply_files import read_supply_export
 from ..supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
 from . import permissions
 from .models import MatrixAllocation, MatrixItem, MatrixRun, MatrixEnvironment
-from .service import guard, enabled, fail, checked_attempt, utcnow, event
+from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
 
 
 def combination_hash(template_id, materials):
@@ -70,8 +70,7 @@ def enqueue(db, item, run):
     if earlier:
         item.stage = "waiting_supply"
         return None
-    env = next(e for e in run.frozen["environments"] if e["id"] == item.environment_id)
-    frozen = run.frozen["strategies"][env["site"]]
+    frozen = run.frozen["strategies"][profile_key(frozen_target(run, item))]
     params, candidates = copy.deepcopy(frozen["parameters"]), frozen["candidates"]
     seed = secrets.token_hex(16)
     links = []

@@ -1,7 +1,7 @@
 """秒杀续期台账；只有用户明确选择的到期活动可进入写操作。"""
 from datetime import timedelta, timezone
 from sqlalchemy import select, func, or_, update
-from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt
+from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
 from ..models import User
 from . import service as s, permissions
 
@@ -60,6 +60,10 @@ def can_reassign(db,renewal,item,run,now):
 def checked(db, agent, item_id, payload, writing=False):
     item, attempt, run = s.checked_attempt(db, agent, item_id, payload)
     if not {TASK,COLLECT_TASK}&set(run.frozen["config"]["tasks"]): s.fail("运行未包含秒杀活动任务", 403)
+    if item.shop_type == 'local':
+        shop = db.get(MatrixShop, item.shop_id) if item.shop_id else None
+        if not shop or shop.shop_type != 'local' or not shop.verified_seller_id:
+            s.fail('请先确认本次秒杀任务的马来西亚本土店身份')
     s.enabled(db, agent.company_id)
     permissions.require_tasks(db, db.get(User, run.owner_id), [TASK])
     if writing and run.stop_requested: s.fail("运行已请求停止，禁止开始新的平台写操作")
@@ -79,22 +83,22 @@ def scan(db, agent, item_id, payload):
     records = [];blocked=[]
     read_only=TASK not in run.frozen["config"]["tasks"]
     selected=run.frozen['config'].get('selected_flash_ids')
+    shop_type = s.frozen_target(run, item).get('shop_type', 'cross_border')
+    scope = (Activity.company_id==agent.company_id, Activity.environment_id==item.environment_id, Activity.shop_type==shop_type)
     if read_only and payload.scope!='all':s.fail('独立活动同步必须提交完整快照',422)
     if payload.scope=='ongoing' and (selected is not None or any(a.status!='ongoing' for a in payload.activities)):
         s.fail('进行中查询与运行范围不符',422)
     if payload.scope=='selected':
         if selected is None:s.fail('运行没有已选择活动',422)
-        allowed=set(db.scalars(select(Activity.external_id).where(Activity.company_id==agent.company_id,
-            Activity.environment_id==item.environment_id,Activity.id.in_(selected))))
+        allowed=set(db.scalars(select(Activity.external_id).where(*scope, Activity.id.in_(selected))))
         if any(a.external_id not in allowed for a in payload.activities):s.fail('提交了选择范围外的活动',422)
     # 局部查询只更新返回记录；只有全量快照可使未出现的历史记录失效。
     if payload.scope=='all':
-        db.execute(update(Activity).where(Activity.company_id==agent.company_id,Activity.environment_id==item.environment_id).values(present=False))
+        db.execute(update(Activity).where(*scope).values(present=False))
     for observed in payload.activities:
-        activity = db.scalar(select(Activity).where(Activity.company_id==agent.company_id,
-            Activity.environment_id==item.environment_id, Activity.external_id==observed.external_id))
+        activity = db.scalar(select(Activity).where(*scope, Activity.external_id==observed.external_id))
         if not activity:
-            activity = Activity(company_id=agent.company_id, environment_id=item.environment_id, external_id=observed.external_id,
+            activity = Activity(company_id=agent.company_id, environment_id=item.environment_id, external_id=observed.external_id, shop_type=shop_type,
                 dismissed_by=[])
             db.add(activity)
         activity.present=True
@@ -127,9 +131,9 @@ def scan(db, agent, item_id, payload):
     for renewal in rows(db,item.id):
         if renewal not in records: records.append(renewal)
     if payload.scope=='all':
-        snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==agent.company_id,Snapshot.environment_id==item.environment_id))
+        snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==agent.company_id,Snapshot.environment_id==item.environment_id,Snapshot.shop_type==shop_type))
         if not snapshot:
-            snapshot=Snapshot(company_id=agent.company_id,environment_id=item.environment_id)
+            snapshot=Snapshot(company_id=agent.company_id,environment_id=item.environment_id,shop_type=shop_type)
             db.add(snapshot)
         snapshot.observed_at,snapshot.source_item_id,snapshot.activity_count=now,item.id,len(payload.activities)
     ids = [r.id for r in records]
@@ -137,8 +141,7 @@ def scan(db, agent, item_id, payload):
     if selected is not None:
         observed={a.external_id for a in payload.activities}
         own={r.activity_id for r in records}
-        for activity in db.scalars(select(Activity).where(Activity.company_id==agent.company_id,
-                Activity.environment_id==item.environment_id,Activity.id.in_(selected))):
+        for activity in db.scalars(select(Activity).where(*scope, Activity.id.in_(selected))):
             if activity.id not in own and activity.id not in {b['activity_id'] for b in blocked}:
                 reason="活动已处理、状态变化或已有续期过程，未重复创建"
                 if activity.external_id not in observed:
@@ -193,7 +196,7 @@ def step(db, agent, item_id, renewal_id, payload):
         if not new_id or new_id==activity.external_id: s.fail("缺少可核对的新活动ID")
         if row.new_activity_id and new_id!=row.new_activity_id:s.fail('已返回的新活动ID不可替换')
         conflict = db.scalar(select(Renewal.id).where(Renewal.company_id==row.company_id, Renewal.id!=row.id,
-            Renewal.new_activity_id==new_id, Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id==activity.environment_id))))
+            Renewal.new_activity_id==new_id, Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id==activity.environment_id, Activity.shop_type==activity.shop_type))))
         if conflict: s.fail("新活动已关联其他续期过程")
         row.new_activity_id = new_id
     if payload.stage=="publish_intent":
@@ -238,7 +241,9 @@ def candidate_query(db,actor,start=None,end=None,apply_dates=True):
     busy_runs=select(MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,MatrixItem.status.in_(["queued","running"]))
     busy_batches=select(MatrixRun.frozen["batch_key"].as_string()).where(MatrixRun.company_id==actor.company_id,
         MatrixRun.id.in_(busy_runs),MatrixRun.frozen["batch_key"].as_string().is_not(None))
-    return activity_query(db,actor).join(MatrixItem,MatrixItem.id==Activity.source_item_id).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(
+    return activity_query(db,actor).join(MatrixEnvironment,MatrixEnvironment.id==Activity.environment_id).join(
+        MatrixItem,MatrixItem.id==Activity.source_item_id).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(
+        Activity.shop_type==MatrixEnvironment.shop_type,
         Activity.present.is_(True),Activity.status=="expired",Activity.ends_at<=now,
         *([Activity.ends_at>=start,Activity.ends_at<=min(end,now)] if apply_dates else []),
         Activity.id.not_in(available),MatrixItem.run_id.not_in(busy_runs),
@@ -248,7 +253,7 @@ def candidate_query(db,actor,start=None,end=None,apply_dates=True):
 def activity_view(db,a,can_renew=False,renewal=None):
     env=db.get(MatrixEnvironment,a.environment_id)
     return {"id":a.id,"environment_id":a.environment_id,"environment_name":env.name,"container_code":env.container_code,
-        "name":a.name,"external_id":a.external_id,"status":a.status,"starts_at":s.instant(a.starts_at),
+        "name":a.name,"external_id":a.external_id,"shop_type":a.shop_type,"status":a.status,"starts_at":s.instant(a.starts_at),
         "ends_at":s.instant(a.ends_at),"observed_at":s.instant(a.observed_at),"product_count":a.product_count,
         "can_renew":can_renew,"renewal":view(db,renewal) if renewal else None}
 
@@ -270,8 +275,8 @@ def environment_access(db,actor,identity):
 
 def environment_activities(db,actor,identity,status="",start=None,end=None,page=1,page_size=50):
     env=environment_access(db,actor,identity)
-    base=activity_query(db,actor).where(Activity.environment_id==identity,Activity.present.is_(True))
-    snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==actor.company_id,Snapshot.environment_id==identity))
+    base=activity_query(db,actor).where(Activity.environment_id==identity,Activity.shop_type==env.shop_type,Activity.present.is_(True))
+    snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==actor.company_id,Snapshot.environment_id==identity,Snapshot.shop_type==env.shop_type))
     counts=dict(db.execute(base.with_only_columns(Activity.status,func.count()).group_by(Activity.status)).all()) if snapshot else None
     query=base
     if status:query=query.where(Activity.status==status)
@@ -288,8 +293,8 @@ def environment_activities(db,actor,identity,status="",start=None,end=None,page=
     renewals={r.activity_id:r for r in db.scalars(select(Renewal).where(Renewal.activity_id.in_([a.id for a in values])))}
     active=db.scalar(select(MatrixItem).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,
         MatrixRun.agent_id==db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
-        MatrixItem.environment_id==identity,MatrixRun.owner_id==actor.id,MatrixItem.status.in_(["queued","running"])).order_by(MatrixItem.id.desc()).limit(1))
-    return {"environment":{"id":env.id,"name":env.name,"container_code":env.container_code,"site":env.override_site or env.observed_site},
+        MatrixItem.environment_id==identity,MatrixItem.shop_type==env.shop_type,MatrixRun.owner_id==actor.id,MatrixItem.status.in_(["queued","running"])).order_by(MatrixItem.id.desc()).limit(1))
+    return {"environment":{"id":env.id,"name":env.name,"container_code":env.container_code,"site":s.environment_site(env),"shop_type":env.shop_type},
         "snapshot":{"observed_at":s.instant(snapshot.observed_at),"count":snapshot.activity_count,"timezone":"Asia/Kuala_Lumpur"} if snapshot else None,
         "counts":{state:counts.get(state,0) for state in ("ongoing","scheduled","expired","terminated","unknown")} if counts is not None else None,
         "total":total,"items":[activity_view(db,a,a.id in allowed,renewals.get(a.id)) for a in values],
@@ -358,7 +363,7 @@ def resolve(db,actor,identity,payload):
         if not start or not end or end-start!=timedelta(hours=72):s.fail("请填写核对的新活动起止时间，时长须为72小时",422)
         activity=db.get(Activity,row.activity_id)
         conflict=db.scalar(select(Renewal.id).where(Renewal.company_id==actor.company_id,Renewal.id!=row.id,
-            Renewal.new_activity_id==payload.new_activity_id,Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id==activity.environment_id))))
+            Renewal.new_activity_id==payload.new_activity_id,Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id==activity.environment_id,Activity.shop_type==activity.shop_type))))
         if conflict:s.fail("新活动已经关联其他续期过程")
         row.new_activity_id,row.starts_at,row.ends_at,row.stage=payload.new_activity_id,start,end,"published"
     elif payload.action=="resume":
@@ -422,8 +427,9 @@ def recheck(db,agent,item_id,renewal_id,payload):
 
 def reconcile_manual_links(db, item, observations):
     """完整同步只补齐唯一关联，不把人工确认升级为系统验证。"""
+    shop_type = item.shop_type
     query = select(Renewal).join(Activity, Activity.id == Renewal.activity_id).where(
-        Renewal.company_id == item.company_id, Activity.environment_id == item.environment_id,
+        Renewal.company_id == item.company_id, Activity.environment_id == item.environment_id, Activity.shop_type == shop_type,
         Renewal.stage == 'published', Renewal.new_activity_id.is_(None))
     for row in db.scalars(query):
         original_item = db.get(MatrixItem, row.item_id)
@@ -439,7 +445,7 @@ def reconcile_manual_links(db, item, observations):
         if not start or end-start != timedelta(hours=72): continue
         if row.starts_at and row.starts_at != start or row.ends_at and row.ends_at != end: continue
         if db.scalar(select(Renewal.id).where(Renewal.id != row.id, Renewal.new_activity_id == observed.external_id,
-                Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id == item.environment_id)))): continue
+                Renewal.activity_id.in_(select(Activity.id).where(Activity.environment_id == item.environment_id, Activity.shop_type == shop_type)))): continue
         row.new_activity_id, row.starts_at, row.ends_at, row.updated_at = observed.external_id, start, end, s.utcnow()
         s.event(db, original_item, 'attention.linked', {'renewal_id': row.id, 'source': 'manual',
                 'message': '完整同步已补齐唯一关联的活动ID和时间；原结果仍为人工确认'})

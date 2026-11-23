@@ -4,12 +4,15 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 import httpx
 from playwright.async_api import async_playwright
+from connector import ERPRequestError
 from hubstudio import HubstudioClient
 from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
@@ -18,6 +21,7 @@ from plugins import tiktok, flash_sales
 from seller_login import SellerLogin
 
 logger=logging.getLogger(__name__)
+MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, 'attention.check'})
 
 
 def digest(value):
@@ -34,6 +38,8 @@ class MatrixRuntime:
         self.attention_claim=None
         self.claim=None;self.stop_requested=False;self.lost_lease=False;self.enabled=False;self.updater=None;self.plugin=None;self.next_heartbeat=0
         self.last_sync_version=int(time.time())
+        self.local_pilot_environment=os.environ.get('HAITOO_MATRIX_MY_LOCAL_PILOT_ENV', '').strip()
+        self.typed_shop_profiles=False
 
     @property
     def client(self):return self.host.client
@@ -44,9 +50,11 @@ class MatrixRuntime:
 
     def journal(self):return self.root/'journal'/f"{self.claim['item']['id']}.json"
 
-    def adapter(self,task=None,site=None):
+    def adapter(self,task=None,site=None,shop_type='cross_border'):
         if task is not None and site != 'MY':
-            raise RuntimeError('当前仅支持马来西亚（MY）跨境店，请更新方案和连接器')
+            raise RuntimeError('当前仅支持马来西亚（MY），请更新方案和连接器')
+        if shop_type=='local':
+            return flash_sales if task in {flash_sales.TASK, flash_sales.COLLECT_TASK} else tiktok
         # 采集固定使用马来西亚跨境店内置适配。
         if task=='shop.collect':return tiktok
         if self.plugin and (task is None or site in self.plugin.CAPABILITIES.get(task,[])):
@@ -64,16 +72,39 @@ class MatrixRuntime:
                 if task=='shop.collect':continue
                 capabilities[task]=sorted((set(capabilities.get(task,[])) | set(sites)) & {'MY'})
         capabilities['attention.check']=['MY']
+        if self.typed_shop_profiles:
+            for task in self.local_tasks():
+                capabilities[task].append('MY:local')
         return capabilities
+
+    def local_tasks(self):
+        return MY_LOCAL_VERIFIED_TASKS | {flash_sales.TASK} if self.local_pilot_environment else MY_LOCAL_VERIFIED_TASKS
+
+    def local_execution(self, environment, tasks):
+        if environment.get('shop_type', 'cross_border') != 'local':
+            return False
+        if environment['site'] != 'MY' or (self.local_pilot_environment and self.local_pilot_environment != environment['container_code']) or not set(tasks) <= self.local_tasks():
+            raise RuntimeError('当前连接器的本土店能力限于指定的验收环境')
+        return True
 
     async def heartbeat(self, process_commands=True):
         if not self.client:return
         self.plugin=load_plugin(self.root,keys(),*target())
-        result=await self.client.post('/hub-v5/agent/heartbeat',json={'install_uuid':self.install_uuid,'version':VERSION,
+        payload={'install_uuid':self.install_uuid,'version':VERSION,
             'hub_connected':bool(self.host.state.get('hub_connected')),'capabilities':self.capabilities(),
             'local_paused':bool(self.host.state.get('paused')),
+            **({'my_local_pilot_environment':self.local_pilot_environment} if self.typed_shop_profiles and self.local_pilot_environment else {}),
             'update_state':{**(self.updater.reported_state() if self.updater else {}),'plugin_version':getattr(self.adapter(),'VERSION','builtin'),
-                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin')}})
+                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin')}}
+        try:
+            result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
+        except ERPRequestError as error:
+            if error.status != 422 or not self.typed_shop_profiles: raise
+            self.typed_shop_profiles=False
+            payload.pop('my_local_pilot_environment', None)
+            payload['capabilities']=self.capabilities()
+            result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
+        self.typed_shop_profiles=result.get('typed_shop_profiles') is True
         identity=result.get('hub_identity', self.host.config.get('matrix_hub_identity'))
         if identity != self.host.config.get('matrix_hub_identity'):
             self.host.config['matrix_hub_identity']=identity
@@ -97,7 +128,9 @@ class MatrixRuntime:
             if command['kind']=='refresh':await self.host.sync()
             elif command['kind']=='open_platform':
                 payload=command['payload']
-                allowed={flash_sales.URL, 'https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MY'}
+                allowed={flash_sales.URL, tiktok.profile('MY')['url']}
+                if not self.local_pilot_environment or payload.get('container_code')==self.local_pilot_environment:
+                    allowed.update({flash_sales.LOCAL_URL, tiktok.profile('MY','local')['url']})
                 if payload.get('hub_identity')==self.host.config.get('matrix_hub_identity') and payload.get('url') in allowed:
                     hub=HubstudioClient(self.host.config.get('hubstudio_url','http://127.0.0.1:6873'))
                     if sum(e['container_code']==payload['container_code'] for e in await hub.environments())==1:
@@ -193,6 +226,9 @@ class MatrixRuntime:
                 status='succeeded' if 'listing.catalog' not in tasks or item['submission']=='confirmed' else 'partial_success'
                 await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':'仅重传原采集包完成'})
                 return
+            environment=claim['environment']
+            is_local=self.local_execution(environment, tasks)
+            profile_args={'shop_type':'local'} if is_local else {}
             await self.progress('checking_environment','正在检查目标 HubStudio 环境的访问权限')
             hub=HubstudioClient(self.host.config.get('hubstudio_url','http://127.0.0.1:6873'))
             envs=await hub.environments()
@@ -207,13 +243,21 @@ class MatrixRuntime:
                 try:
                     site=claim['environment']['site']
                     # 按任务、站点固定适配器；插件未覆盖的采集站点使用内置实现。
-                    adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site)
-                    collector=self.adapter('shop.collect',site) if 'shop.collect' in tasks else None
-                    login_session=SellerLogin(hub,claim['environment']['container_code'],self.attempt_login)
+                    adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site,**profile_args)
+                    collector=self.adapter('shop.collect',site,**profile_args) if 'shop.collect' in tasks else None
+                    attempt_login=self.attempt_login
+                    if is_local and attempt_login:
+                        async def local_login(page, account):
+                            return (tiktok.allowed(page.url, site, 'local') and tiktok.allowed(account.login_url, site, 'local')
+                                    and await self.attempt_login(page, account))
+                        attempt_login=local_login
+                    login_session=SellerLogin(hub,claim['environment']['container_code'],attempt_login)
                     # 内置上品在上传页检查登录；插件及其他任务由宿主预先完成登录。
-                    if 'listing.catalog' not in tasks or hasattr(adapter,'upload'):
-                        await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session)
-                    target=await self.client.post(self.path('environment-target'),json=self.credentials())
+                    credentials=self.credentials()
+                    if is_local or 'listing.catalog' not in tasks or hasattr(adapter,'upload'):
+                        await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
+                    if is_local:credentials['seller_id']=await tiktok.confirm_local_seller(page,self.check_stop)
+                    target=await self.client.post(self.path('environment-target'),json=credentials)
                     identity=target['identity']
                     await self.progress('environment_ready',f"目标环境已就绪：{claim['environment']['name']}，按环境归档执行结果")
                     if 'listing.catalog' in tasks and item['submission'] != 'confirmed':
@@ -235,12 +279,13 @@ class MatrixRuntime:
                         async def upload_ready():
                             await self.check_stop()
                             url=urlsplit(page.url)
-                            if not tiktok.allowed(page.url,site) or url.path!='/product/batch/publish' or parse_qs(url.query).get('shop_region')!=[site]:
-                                raise RuntimeError('未进入目标站点的跨境批量上传页，停止上传')
+                            if not tiktok.allowed(page.url,site,**profile_args) or url.path!='/product/batch/publish' or parse_qs(url.query).get('shop_region')!=[site]:
+                                raise RuntimeError('未进入目标店铺的批量上传页，停止上传')
+                            if is_local:await tiktok.confirm_local_seller(page,self.check_stop)
                         async def before_import():
                             nonlocal submitted
                             await self.check_stop()
-                            if not tiktok.allowed(page.url,site):
+                            if not tiktok.allowed(page.url,site,**profile_args):
                                 raise RuntimeError('当前页面不属于目标站点入口，尚未导入')
                             if adapter is tiktok:await upload_ready()
                             atomic(journal_path,{**journal,'submission':'intent_recorded','file_sha256':file['sha256']})
@@ -252,7 +297,7 @@ class MatrixRuntime:
                         elif adapter is tiktok:
                             result=await self.upload(port,destination,before_import=before_import,on_upload_ready=upload_ready,
                                 on_progress=self.progress,expected_count=file['expected_count'],site=site,page=page,
-                                upload_url=tiktok.profile(site)['upload_url'],check_stop=self.check_stop,login_session=login_session)
+                                upload_url=tiktok.profile(site,**profile_args)['upload_url'],check_stop=self.check_stop,login_session=login_session)
                         else:
                             account=await hub.bound_account(claim['environment']['container_code'])
                             result=await self.upload(port,destination,before_import=before_import,account=account,on_progress=self.progress,
@@ -268,15 +313,17 @@ class MatrixRuntime:
                         if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')
                     if set(tasks)&{'promotion.flash_sale.renew','promotion.flash_sale.collect'}:
                         flash_task='promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect'
-                        renewal_adapter=self.adapter(flash_task,site)
+                        renewal_adapter=self.adapter(flash_task,site,**profile_args)
                         async def flash_rpc(suffix,body):
                             await self.check_stop()
                             return await self.client.post(self.path('flash-sales/'+suffix),json={**self.credentials(),**body})
                         execute_flash=renewal_adapter.renew_flash_sales if flash_task=='promotion.flash_sale.renew' else renewal_adapter.collect_flash_sales
+                        if is_local:
+                            execute_flash=partial(execute_flash,ui_factory=partial(flash_sales.MerchantFlashPage,shop_type='local')) if flash_task==flash_sales.TASK else partial(execute_flash,shop_type='local')
                         # 即使签名插件尚未实现新界面协议，宿主也在恢复前只读检查所有未完成活动。
                         for record in claim.get('attention_renewals', []):
                             if record['stage'] in flash_sales.TERMINAL:continue
-                            checked = await flash_sales.inspect_renewal(flash_sales.ReadOnlyFlashPage(page, self.check_stop, self.progress), record)
+                            checked = await flash_sales.inspect_renewal(flash_sales.ReadOnlyFlashPage(page, self.check_stop, self.progress, **profile_args), record)
                             if checked['outcome'] not in {'not-executed', 'terminated'}:
                                 raise RuntimeError('恢复前检查发现结果已变化，请重新处理问题：'+checked['message'])
                             if checked['outcome'] == 'terminated' and not record.get('terminated'):
@@ -286,8 +333,8 @@ class MatrixRuntime:
                             raise RuntimeError('秒杀续期存在待核对活动，请查看活动明细')
                     if 'shop.collect' in tasks and item.get('collection_status') != 'committed':
                         if set(tasks)&{'listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect'}:
-                            await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session)
-                        package=await collector.collect(page,site,identity,self.check_stop,self.progress)
+                            await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
+                        package=await collector.collect(page,site,identity,self.check_stop,self.progress,**profile_args)
                         journal={**journal,'identity':identity,'collection':package};atomic(journal_path,journal)
                         await self.progress('uploading','采集完成，正在校验并提交固定数据包')
                         await self.upload_collection(package);collection_committed=True
@@ -339,6 +386,8 @@ class MatrixRuntime:
                 journal_path = self.root/'journal'/f"{item['id']}.json"
                 journal = json.loads(journal_path.read_text(encoding='utf-8')) if journal_path.exists() else {}
                 if claim['renewal']:
+                    is_local = self.local_execution(claim['environment'], ['attention.check'])
+                    profile_args = {'shop_type':'local'} if is_local else {}
                     hub = HubstudioClient(self.host.config.get('hubstudio_url', 'http://127.0.0.1:6873'))
                     environments = await hub.environments()
                     if sum(e['container_code'] == claim['environment']['container_code'] for e in environments) != 1:
@@ -348,7 +397,9 @@ class MatrixRuntime:
                         browser = await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
                         page = await browser.contexts[0].new_page()
                         try:
-                            ui = flash_sales.ReadOnlyFlashPage(page, check_stop)
+                            if is_local and claim.get('verified_seller_id'):
+                                tiktok.capture_context(page, 'MY', 'local')['expected_seller'] = claim['verified_seller_id']
+                            ui = flash_sales.ReadOnlyFlashPage(page, check_stop, **profile_args)
                             report = await flash_sales.inspect_renewal(ui, claim['renewal'])
                         finally:
                             await page.close()

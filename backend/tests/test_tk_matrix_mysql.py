@@ -49,7 +49,7 @@ class MatrixMySQLTests(unittest.TestCase):
                 db.add(MatrixDevice(agent_id=a.id,install_uuid=str(uuid4()),version='5.0.0',hub_identity='team',hub_connected=True,capabilities={'shop.collect':['MY']}))
             self.agents=agents
             db.add(MatrixCompany(company_id=self.cid,enabled=True,listing_enabled=True))
-            env=MatrixEnvironment(company_id=self.cid,hub_identity='team',container_code='same-env',name='店铺',observed_site='MY')
+            env=MatrixEnvironment(company_id=self.cid,hub_identity='team',container_code='same-env',name='店铺',observed_site='MY',shop_type='cross_border')
             db.add(env);db.flush();self.env=env.id
             self.items=[]
             for aid in agents:

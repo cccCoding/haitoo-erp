@@ -6,6 +6,9 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, StringConstraints, field_validator, field_serializer, model_validator
 
+ShopType = Literal["cross_border", "local"]
+StrategyKey = Literal["MY", "MY:local"]
+
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -32,7 +35,8 @@ class Heartbeat(Input):
     hub_identity: str | None = Field(default=None, min_length=1, max_length=120)
     hub_connected: bool
     local_paused: bool = False
-    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect", "attention.check"], list[Literal["MY", "ID"]]] = Field(default_factory=dict)
+    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect", "attention.check"], list[Literal["MY", "ID", "MY:local"]]] = Field(default_factory=dict)
+    my_local_pilot_environment: str | None = Field(default=None, min_length=1, max_length=120)
     update_state: dict = Field(default_factory=dict)
 
 
@@ -82,6 +86,7 @@ class OverrideTarget(Input):
 class BatchOverride(Input):
     environments: list[OverrideTarget] = Field(min_length=1, max_length=1000)
     site: Literal["MY", "ID"] | None = None
+    shop_type: ShopType | None = None
     activity_status: Literal["normal", "closed", "unchecked"] | None = None
     reason: str = Field(default="", max_length=500)
 
@@ -93,7 +98,7 @@ class FlashRenewalConfig(Input):
 class OperationInput(Input):
     name: str = Field(min_length=1, max_length=120)
     tasks: list[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"]] = Field(min_length=1, max_length=4)
-    strategies: dict[Literal["MY"], int] = Field(default_factory=dict)
+    strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
     expected_revision: int | None = Field(default=None, ge=1)
 
@@ -155,6 +160,7 @@ class PlanInput(Input):
 class EnvironmentFilters(Input):
     q: str = Field(default="", max_length=200)
     site: Literal["", "MY", "ID", "unknown"] = ""
+    shop_type: Literal["", "cross_border", "local", "unknown"] = ""
     executable: Literal["", "ready", "blocked"] = ""
     group: str = Field(default="", max_length=255)
     ungrouped: bool = False
@@ -189,7 +195,7 @@ class OperationPreviewInput(PreviewInput):
 
 class ManualPreviewInput(PreviewInput):
     tasks: list[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"]] = Field(min_length=1, max_length=4)
-    strategies: dict[Literal["MY"], int] = Field(default_factory=dict)
+    strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
 
     @field_validator("tasks", "environment_ids")
@@ -239,6 +245,11 @@ class EnvironmentIdentity(Input):
     site: Literal["MY"]
     environment_id: int = Field(gt=0)
     name: str = Field(min_length=1, max_length=255)
+    shop_type: ShopType | None = None
+
+
+class EnvironmentTargetInput(AttemptInput):
+    seller_id: str | None = Field(default=None, pattern=r'^[1-9][0-9]{0,29}$')
 
 
 class ListingReceipt(Input):

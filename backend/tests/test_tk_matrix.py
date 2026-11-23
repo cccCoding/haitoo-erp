@@ -51,13 +51,22 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             'capabilities':{'shop.collect':['MY','ID'],'listing.catalog':['MY','ID']}})
         self.assertEqual(result.status_code,200,result.text)
 
-    def sync(self,agent,entries,version=None):
+    def sync(self,agent,entries,version=None,configure_type=True):
         version=version or int(datetime.now().timestamp())
         start=self.ar('POST','/agent/environment-syncs',agent,json={'snapshot_key':str(uuid4()),'hub_identity':'team-1','version':version,'expected_count':len(entries),'part_count':1})
         self.assertEqual(start.status_code,200,start.text);identity=start.json()['id']
         r=self.ar('PUT',f'/agent/environment-syncs/{identity}/parts/0',agent,json={'entries':entries});self.assertEqual(r.status_code,200,r.text)
         r=self.ar('POST',f'/agent/environment-syncs/{identity}/commit',agent,json={});self.assertEqual(r.status_code,200,r.text)
-        with self.sessions() as db:return list(db.scalars(select(MatrixAccess.environment_id).where(MatrixAccess.agent_id==agent,MatrixAccess.available.is_(True))))
+        with self.sessions() as db:
+            envs = list(db.scalars(select(MatrixEnvironment).join(MatrixAccess, MatrixAccess.environment_id==MatrixEnvironment.id)
+                .where(MatrixAccess.agent_id==agent, MatrixAccess.available.is_(True))))
+            if configure_type:
+                # 原有矩阵用例以已经设置为跨境店的环境为基准。
+                for env in envs:
+                    if env.shop_type is None: env.shop_type = 'cross_border'
+            ids = [env.id for env in envs]
+            db.commit()
+            return ids
 
     def strategy_input(self, **extra):
         return super().strategy_input(**{'attributes':{'product_property/100157':'棉','product_property/100198':'花朵'},**extra})
@@ -235,7 +244,8 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(snap['traffic_covered'],1);self.assertEqual(snap['traffic_unknown'],1)
         self.assertEqual(snap['known_impressions'],100);self.assertEqual(snap['known_clicks'],5)
         products=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['products']
-        self.assertIsNone(products[0]['impressions']);self.assertIn('无记录',products[0]['traffic_reason'])
+        unavailable=next(p for p in products if p['external_id']==data['products'][0]['external_id'])
+        self.assertIsNone(unavailable['impressions']);self.assertIn('无记录',unavailable['traffic_reason'])
 
     def test_existing_partial_analysis_snapshot_recalculates_summary_and_cards(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
@@ -398,10 +408,10 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual((environment['snapshot']['with_views'],environment['snapshot']['zero_views']),(1,2))
         response=self.request('GET','/hub-v5/exports')
         table=list(csv.reader(io.StringIO(response.text.lstrip('\ufeff'))))
-        self.assertEqual(table[0],['环境名 / 编号','分组','站点','在售商品','有浏览','零浏览','动销率','曝光','点击','CTR','GMV','7日访客','违规分','采集时间'])
+        self.assertEqual(table[0],['环境名 / 编号','分组','站点','店铺类型','在售商品','有浏览','零浏览','动销率','曝光','点击','CTR','GMV','7日访客','违规分','采集时间'])
         self.assertEqual(len(table[1]),len(table[0]))
         self.assertEqual(table[1][0],f"{environment['name']}\n{environment['container_code']}")
-        self.assertEqual(table[1][3:7],['3','1','2','—'])
+        self.assertEqual(table[1][3:8],['跨境店','3','1','2','—'])
         from urllib.parse import unquote
         from zoneinfo import ZoneInfo
         filename=f"店铺数据-{datetime.now(ZoneInfo('Asia/Hong_Kong')):%Y-%m-%d}.csv"
@@ -412,7 +422,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         response=self.request('GET','/hub-v5/exports?q=未采集环境')
         table=list(csv.reader(io.StringIO(response.text.lstrip('\ufeff'))))
         self.assertEqual(len(table),2)
-        self.assertEqual(table[1][3:13],['—']*10)
+        self.assertEqual(table[1][4:14],['—']*10)
         self.assertEqual(table[1][-1],'未采集')
 
     def test_management_snapshot_rejects_incomplete_skus_and_fake_traffic(self):
@@ -493,6 +503,108 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             with self.assertRaisesRegex(Exception,'马来西亚货盘策略'):
                 s.validate_operation(db,db.get(User,1),config)
 
+    def test_mixed_shop_types_freeze_their_own_strategies_and_require_device_support(self):
+        directory = [{'container_code':'env-1','name':'跨境环境','site':'MY'},
+                     {'container_code':'env-local','name':'本土环境','site':'MY'}]
+        self.sync(1, directory, version=1999999998, configure_type=False)
+        pending = self.request('GET','/hub-v5/environments',params={'shop_type':'unknown'}).json()['items']
+        self.assertEqual([e['container_code'] for e in pending], ['env-local'])
+        local = pending[0]
+        target = {'environments':[{'id':local['id'],'expected_revision':local['revision']}], 'shop_type':'local'}
+        missing_type = self.direct_manual_preview(environment_ids=[local['id']])
+        self.assertTrue(any('请先设置店铺类型' in msg for msg in missing_type['errors']))
+        changed = self.request('PATCH','/hub-v5/environments/overrides',json=target)
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.sync(1, directory, version=1999999999, configure_type=False)
+        self.assertEqual([e['id'] for e in self.request('GET','/hub-v5/environments',params={'shop_type':'local'}).json()['items']], [local['id']])
+        self.assertEqual(self.request('PATCH','/hub-v5/environments/overrides',json=target).status_code, 409)
+
+        cross_strategy = self.create_strategy(uid=1, name='跨境上品')
+        local_strategy = self.create_strategy(uid=1, name='本土上品', category_catalog_id=3)
+        tasks = ['listing.catalog']
+        mixed = {'MY':cross_strategy, 'MY:local':local_strategy}
+        unsupported = self.direct_manual_preview(environment_ids=[self.env, local['id']], tasks=tasks, strategies=mixed)
+        self.assertTrue(any('本土环境' in msg and '连接器' in msg for msg in unsupported['errors']))
+        with self.sessions() as db:
+            device=db.get(MatrixDevice,1)
+            device.capabilities={**device.capabilities,'listing.catalog':['MY','MY:local']}
+            device.update_state={'my_local_pilot_environment':'other-env'}
+            db.commit()
+        blocked=self.request('GET','/hub-v5/environments',params={'shop_type':'local','executable':'blocked'}).json()
+        self.assertEqual(blocked['total'],1)
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).update_state={'my_local_pilot_environment':'env-local'}
+            db.commit()
+        rejected = self.request('POST','/hub-v5/operations',json={'name':'类型不匹配','tasks':tasks,'strategies':{'MY:local':cross_strategy}})
+        self.assertEqual(rejected.status_code,422,rejected.text)
+        ready=self.request('GET','/hub-v5/environments',params={'shop_type':'local','executable':'ready'}).json()
+        self.assertEqual(ready['total'],1)
+        missing=self.direct_manual_preview(environment_ids=[self.env,local['id']], tasks=tasks, strategies={'MY':cross_strategy})
+        self.assertTrue(any('本土环境' in msg and '缺少' in msg for msg in missing['errors']))
+        plan=self.plan(tasks=tasks,strategies=mixed,environment_ids=[self.env,local['id']])
+        run,_=self.make_run(plan)
+        by_type={item['shop_type']:item for item in run['items']}
+        item, credentials=self.claim({'items':[by_type['local']]})
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/environment-target',json=credentials).status_code,409)
+        binding=self.ar('POST',f'/agent/items/{item}/environment-target',json={**credentials,'seller_id':'1001'})
+        self.assertEqual(binding.status_code,200,binding.text)
+        self.assertEqual(binding.json()['identity']['shop_type'],'local')
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/environment-target',json={**credentials,'seller_id':'1002'}).status_code,409)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/listing-preparations',json=credentials).status_code,200)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixRun,run['id']).frozen['strategies']['MY:local']['strategy_id'],local_strategy)
+            self.assertEqual(db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id).snapshot['catalog_type'],'tiktok_local')
+
+    def test_type_change_preserves_original_shop_and_blocks_stale_or_running_items(self):
+        original,_=self.make_run()
+        item,credentials=self.claim(original)
+        cross=self.ar('POST',f'/agent/items/{item}/environment-target',json=credentials).json()['shop_id']
+        row=self.request('GET','/hub-v5/environments').json()['items'][0]
+        payload={'environments':[{'id':self.env,'expected_revision':row['revision']}],'shop_type':'local'}
+        self.assertEqual(self.request('PATCH','/hub-v5/environments/overrides',json=payload).status_code,409)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**credentials,'status':'failed'}).status_code,200)
+        queued,_=self.make_run()
+        self.assertEqual(self.request('PATCH','/hub-v5/environments/overrides',json=payload).status_code,200)
+        self.assertEqual(self.ar('POST',f"/agent/items/{queued['items'][0]['id']}/claim",json={}).status_code,409)
+        self.assertIsNone(self.request('GET','/hub-v5/environments').json()['items'][0]['shop'])
+        self.assertEqual(self.request('GET',f"/hub-v5/runs/{original['id']}").json()['items'][0]['shop_type'],'cross_border')
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixShop,cross).shop_type,'cross_border')
+
+    def test_flash_snapshots_for_the_same_environment_and_activity_id_are_isolated(self):
+        task='promotion.flash_sale.collect'
+        with self.sessions() as db:
+            device=db.get(MatrixDevice,1)
+            device.capabilities={**device.capabilities,task:['MY','MY:local']}
+            db.commit()
+
+        def scan(shop_type, activity_name):
+            preview=self.direct_manual_preview(tasks=[task])
+            self.assertEqual(preview['errors'],[])
+            result=self.direct_manual_run(preview, key=str(uuid4()))
+            self.assertEqual(result.status_code,200,result.text)
+            item,credentials=self.claim(result.json()['items'][0])
+            if shop_type=='local':
+                binding=self.ar('POST',f'/agent/items/{item}/environment-target',json={**credentials,'seller_id':'123'})
+                self.assertEqual(binding.status_code,200,binding.text)
+            observed={'external_id':'12345','name':activity_name,'activity_type':'商家秒杀活动','status':'terminated',
+                'ends_at':datetime.now(timezone.utc).isoformat(),'product_count':1}
+            for suffix,data in [('flash-sales/scan',{'complete':True,'activities':[observed]}),
+                ('flash-sales/complete',{}), ('report',{'status':'succeeded'})]:
+                response=self.ar('POST',f'/agent/items/{item}/{suffix}',json={**credentials,**data})
+                self.assertEqual(response.status_code,200,response.text)
+
+        scan('cross_border','跨境活动')
+        row=self.request('GET','/hub-v5/environments').json()['items'][0]
+        edit=self.request('PATCH','/hub-v5/environments/overrides',json={
+            'environments':[{'id':self.env,'expected_revision':row['revision']}],'shop_type':'local'})
+        self.assertEqual(edit.status_code,200,edit.text)
+        scan('local','本土活动')
+        with self.sessions() as db:
+            activities=db.execute(select(MatrixFlashActivity.shop_type, MatrixFlashActivity.name)).all()
+            self.assertCountEqual(activities,[('cross_border','跨境活动'),('local','本土活动')])
+            self.assertCountEqual(db.scalars(select(MatrixFlashSnapshot.shop_type)).all(), ['local','cross_border'])
+
     def test_listing_rejects_local_catalogs_and_other_market_strategies(self):
         for parameters in ({'category_catalog_id':3},{'title_site':'ID'}):
             with self.subTest(parameters=parameters):
@@ -526,7 +638,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
     def test_direct_manual_checks_tasks_and_freezes_listing_strategy(self):
         self.assertEqual(self.request('POST','/hub-v5/manual/preview',json={'tasks':[],'environment_ids':[self.env]}).status_code,422)
-        self.assertEqual(self.request('POST','/hub-v5/manual/preview',json={'tasks':['listing.catalog'],'environment_ids':[self.env]}).status_code,422)
+        missing=self.request('POST','/hub-v5/manual/preview',json={'tasks':['listing.catalog'],'environment_ids':[self.env]})
+        self.assertEqual(missing.status_code,200,missing.text)
+        self.assertIn('缺少马来西亚跨境店货盘策略',missing.json()['errors'][0])
         strategy=self.create_strategy(uid=1)
         pv=self.direct_manual_preview(tasks=['listing.catalog','shop.collect'],strategies={'MY':strategy})
         self.assertEqual(pv['errors'],[])
@@ -1937,7 +2051,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with self.sessions() as db:
             db.add(MatrixShop(id=50,company_id=1,site='MY',external_id='same-shop',name='同店'))
             db.get(MatrixEnvironment,self.env).shop_id=50
-            env=MatrixEnvironment(company_id=1,hub_identity='team-1',container_code='second-env',name='同店另一个环境',shop_id=50,observed_site='MY');db.add(env);db.flush()
+            env=MatrixEnvironment(company_id=1,hub_identity='team-1',container_code='second-env',name='同店另一个环境',shop_id=50,observed_site='MY',shop_type='cross_border');db.add(env);db.flush()
             db.add(MatrixAccess(agent_id=2,environment_id=env.id,available=True))
             for identity,owner,agent,company,status,task,created in (
                 (10,1,1,1,'succeeded','shop.collect',datetime(2026,11,5,16,30)),
@@ -1984,6 +2098,25 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
 
 class MatrixMigrationSQLTests(unittest.TestCase):
+    def test_shop_type_migration_backfills_existing_environments_only(self):
+        from alembic import command
+        from sqlalchemy import create_engine, text
+        from app.schema_version import alembic_config
+
+        engine=create_engine('sqlite://')
+        with engine.begin() as connection:
+            config=alembic_config(connection)
+            command.upgrade(config,'20261121_83')
+            insert=text("INSERT INTO matrix_environments (id, company_id, hub_identity, container_code, name, "
+                "group_name, serial, account_names, revision, observed_at) "
+                "VALUES (:id, 1, 'team', :code, '测试环境', '', '', '[]', 1, CURRENT_TIMESTAMP)")
+            connection.execute(insert,{'id':1,'code':'old'})
+            command.upgrade(config,'head')
+            connection.execute(insert,{'id':2,'code':'new'})
+            self.assertEqual(connection.execute(text('SELECT shop_type FROM matrix_environments ORDER BY id')).scalars().all(),
+                ['cross_border',None])
+        engine.dispose()
+
     def test_upgrade_from_main_preserves_legacy_locks_and_downgrade(self):
         from alembic import command
         from alembic.script import ScriptDirectory
@@ -1994,7 +2127,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
         try:
             with engine.begin() as connection:
                 config = alembic_config(connection)
-                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261121_83'])
+                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261123_84'])
                 command.upgrade(config, '20261105_69')
                 connection.execute(text("INSERT INTO hub_runtime_locks "
                     "(id, company_id, container_code, task_id) VALUES (1, 1, 'legacy-env', 42)"))

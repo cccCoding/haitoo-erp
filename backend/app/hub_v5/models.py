@@ -54,6 +54,7 @@ class MatrixEnvironment(TenantRow, Base):
     account_names: Mapped[list] = mapped_column(JSON, default=list)
     observed_site: Mapped[str | None] = mapped_column(String(8), nullable=True)
     override_site: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    shop_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
     activity_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, default=1)
     shop_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
@@ -96,9 +97,11 @@ class MatrixPart(Base):
 
 class MatrixShop(TenantRow, Base):
     __tablename__ = "matrix_shops"
-    __table_args__ = (UniqueConstraint("company_id", "site", "external_id", name="uq_matrix_shop"),
-        UniqueConstraint("company_id", "environment_id", name="uq_matrix_shop_environment"))
+    __table_args__ = (UniqueConstraint("company_id", "site", "external_id", "shop_type", name="uq_matrix_shop"),
+        UniqueConstraint("company_id", "environment_id", "shop_type", name="uq_matrix_shop_environment"))
     site: Mapped[str] = mapped_column(String(8))
+    shop_type: Mapped[str] = mapped_column(String(20), server_default="cross_border")
+    verified_seller_id: Mapped[str | None] = mapped_column(String(30), nullable=True)
     external_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     environment_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     name: Mapped[str] = mapped_column(String(255))
@@ -165,6 +168,7 @@ class MatrixItem(TenantRow, Base):
     __table_args__ = (UniqueConstraint("run_id", "environment_id", name="uq_matrix_run_env"), Index("ix_matrix_item_queue", "agent_id", "status", "id"))
     run_id: Mapped[int] = mapped_column(Integer, index=True)
     environment_id: Mapped[int] = mapped_column(Integer, index=True)
+    shop_type: Mapped[str] = mapped_column(String(20), server_default="cross_border")
     agent_id: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32), default="queued")
     stage: Mapped[str] = mapped_column(String(80), default="queued")
@@ -294,8 +298,9 @@ class ConnectorRelease(Base):
 class MatrixFlashActivity(TenantRow, Base):
     """完整扫描发现的秒杀活动；忽略提醒不删除活动。"""
     __tablename__ = "matrix_flash_activities"
-    __table_args__ = (UniqueConstraint("company_id", "environment_id", "external_id", name="uq_matrix_flash_activity"),)
+    __table_args__ = (UniqueConstraint("company_id", "environment_id", "external_id", "shop_type", name="uq_matrix_flash_activity"),)
     environment_id: Mapped[int] = mapped_column(Integer, index=True)
+    shop_type: Mapped[str] = mapped_column(String(20), server_default="cross_border")
     external_id: Mapped[str] = mapped_column(String(120))
     name: Mapped[str] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(24))
@@ -327,7 +332,8 @@ class MatrixFlashRenewal(TenantRow, Base):
 class MatrixFlashSnapshot(TenantRow, Base):
     """完整扫描的环境级标记，区分未同步与真实空列表。"""
     __tablename__ = "matrix_flash_snapshots"
-    __table_args__ = (UniqueConstraint("company_id", "environment_id", name="uq_matrix_flash_snapshot"),)
+    __table_args__ = (UniqueConstraint("company_id", "environment_id", "shop_type", name="uq_matrix_flash_snapshot"),)
+    shop_type: Mapped[str] = mapped_column(String(20), server_default="cross_border")
     environment_id: Mapped[int] = mapped_column(Integer, index=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime)
     source_item_id: Mapped[int] = mapped_column(Integer)

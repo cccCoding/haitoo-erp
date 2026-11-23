@@ -135,12 +135,15 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     # 状态仅取公开枚举，不接收路径、异常原文或凭据。
     device.update_state = {k: str(v)[:100] for k,v in payload.update_state.items() if k in {"status", "version", "plugin_version", "plugin_digest", "error_code", "target_version", "progress", "distribution", "failed_sha256", "release_id"}}
     device.update_state["manual_required"] = payload.update_state.get("manual_required") is True
+    if payload.my_local_pilot_environment:
+        device.update_state['my_local_pilot_environment'] = payload.my_local_pilot_environment
     db.commit()
     owner = db.get(User, agent.user_id)
     grant = permissions.access(db, owner)
     conf = config(owner, db)
     return {"paused": device.paused, "hub_identity": device.hub_identity, "permissions": grant,
-        "enabled": conf["enabled"] and grant["enabled"], "listing_enabled": conf["listing_enabled"] and grant["listing_enabled"]}
+        "enabled": conf["enabled"] and grant["enabled"], "listing_enabled": conf["listing_enabled"] and grant["listing_enabled"],
+        "typed_shop_profiles": True}
 
 
 @router.put("/agents/{identity}/connection")
@@ -277,15 +280,15 @@ def plan_environments(agent_id: int = Query(gt=0), actor=Depends(matrix_user), d
         s.fail("请选择自己的执行设备", 422)
     query = s.environment_query(db, actor, {"agent_id": agent_id})
     shops = {shop.id: shop.name for shop in db.scalars(select(MatrixShop).where(MatrixShop.company_id == actor.company_id))}
-    return {"items": [{"id": env.id, "name": env.name, "container_code": env.container_code,
+    return {"items": [{"id": env.id, "name": env.name, "container_code": env.container_code, "site": s.environment_site(env), "shop_type": env.shop_type,
         "group": env.group_name, "shop_name": shops.get(env.shop_id), "account_names": env.account_names}
         for env in db.scalars(query)]}
 
 
 @router.get("/environments")
-def environments(q: str = "", site: str = "", group: str = "", agent_id: int | None = None, status: str = "", collection: str = "", exact: str = "", executable: str = "", ungrouped: bool = False, collected: bool | None = None,
+def environments(q: str = "", site: str = "", shop_type: ShopType | Literal['', 'unknown'] = "", group: str = "", agent_id: int | None = None, status: str = "", collection: str = "", exact: str = "", executable: str = "", ungrouped: bool = False, collected: bool | None = None,
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), actor=Depends(matrix_user), db=Depends(get_db)):
-    filters = {"q": q, "site": site, "group": group, "ungrouped": ungrouped, "collected": collected, "agent_id": agent_id, "status": status, "collection": collection, "executable": executable, "exact": exact.splitlines() if exact else []}
+    filters = {"q": q, "site": site, "shop_type": shop_type, "group": group, "ungrouped": ungrouped, "collected": collected, "agent_id": agent_id, "status": status, "collection": collection, "executable": executable, "exact": exact.splitlines() if exact else []}
     query = s.environment_query(db, actor, filters)
     count = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
     envs = db.scalars(query.offset((page-1)*page_size).limit(page_size)).all()
@@ -315,13 +318,30 @@ def override(identity: int, payload: Override, actor=Depends(matrix_user), db=De
 @router.patch("/environments/overrides")
 def batch_override(payload: BatchOverride, actor=Depends(matrix_user), db=Depends(get_db)):
     s.guard(db, actor.company_id)
-    fields = payload.model_fields_set & {"site", "activity_status"}
-    if not fields or ("activity_status" in fields and payload.activity_status is None): s.fail("请选择要修改的站点或活跃状态",422)
+    fields = payload.model_fields_set & {"site", "shop_type", "activity_status"}
+    if not fields or any(getattr(payload, field) is None for field in fields & {'shop_type', 'activity_status'}):
+        s.fail('请选择要修改的站点、店铺类型或活跃状态', 422)
     expected={t.id:t.expected_revision for t in payload.environments}
     if len(expected)!=len(payload.environments):s.fail("环境不能重复",422)
     rows=db.scalars(s.environment_query(db,actor).where(MatrixEnvironment.id.in_(expected))).all()
     if len(rows)!=len(expected):s.fail("部分环境已不可访问",404)
     if any(row.revision!=expected[row.id] for row in rows):s.fail("部分环境已修改，整批未保存；请刷新后重新选择")
+    if 'shop_type' in fields:
+        changed = [row for row in rows if row.shop_type != payload.shop_type]
+        s.require_idle_shop_types(db, actor, changed)
+        queued = db.scalars(select(MatrixItem).where(MatrixItem.company_id == actor.company_id,
+            MatrixItem.status == 'queued', MatrixItem.environment_id.in_([row.id for row in changed]))).all() if changed else []
+        for item in queued:
+            s.cancel_queued(db, item, '环境店铺类型已变更，请重新预览执行')
+        for run_id in {item.run_id for item in queued}:
+            s.recompute(db, db.get(MatrixRun, run_id))
+        for row in changed:
+            row.shop_id = db.scalar(select(MatrixShop.id).where(MatrixShop.company_id == actor.company_id,
+                MatrixShop.environment_id == row.id, MatrixShop.shop_type == payload.shop_type))
+            if row.shop_id is None:
+                row.shop_id = db.scalar(select(MatrixShop.id).join(MatrixItem, MatrixItem.shop_id == MatrixShop.id).where(
+                    MatrixShop.company_id == actor.company_id, MatrixItem.environment_id == row.id,
+                    MatrixShop.shop_type == payload.shop_type).order_by(MatrixItem.id.desc()).limit(1))
     for row in rows:
         for field in sorted(fields):
             attr = "override_site" if field == "site" else field
@@ -512,17 +532,7 @@ def cancel_queued_item(identity:int, actor=Depends(matrix_user), db=Depends(get_
         s.fail("任务状态已变化，仅排队中的任务可以取消，请刷新记录")
     if item.submission in {"request_sent", "unknown"}:
         s.fail("提交结果未知，须先核对提交结果")
-    item.status, item.stage, item.error = "cancelled", "cancelled", "用户取消排队任务"
-    for row in db.scalars(select(MatrixAllocation).where(
-        MatrixAllocation.item_id == identity, MatrixAllocation.state.in_(("reserved", "prepared")))):
-        row.state = "released"
-    if item.upload_task_id and item.submission == "not_started":
-        task = db.get(HubUploadTask, item.upload_task_id)
-        if task and task.status == "queued":
-            task.status, task.stage, task.completed_at = "cancelled", "cancelled", s.utcnow()
-            task.claim_token = task.lease_expires_at = None
-    s.release_guard(db, item)
-    s.event(db, item, "item.result", {"status":"cancelled", "stage":"queued", "message":item.error})
+    s.cancel_queued(db, item, '用户取消排队任务')
     s.audit(db, actor, "item.cancel", identity, {"reason":"queued"})
     s.recompute(db, run)
     db.commit()
@@ -579,7 +589,7 @@ def bind_identity(identity:int,payload:IdentityInput,agent=Depends(agent_auth),d
 
 
 @router.post("/agent/items/{identity}/environment-target")
-def bind_environment_target(identity:int,payload:AttemptInput,agent=Depends(agent_auth),db=Depends(get_db)):
+def bind_environment_target(identity:int,payload:EnvironmentTargetInput,agent=Depends(agent_auth),db=Depends(get_db)):
     return s.bind_environment_target(db,agent,identity,payload)
 
 
@@ -687,8 +697,8 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
 
 
 @router.get("/shops/metrics")
-def metrics(q:str="",site:str="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
-    envs=db.scalars(s.environment_query(db,actor,{"q":q,"site":site,"group":group,"ungrouped":ungrouped,"collected":collected,"agent_id":agent_id,"status":status,"collection":collection,"executable":executable,"exact":exact.splitlines() if exact else []}).limit(20001)).all()
+def metrics(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
+    envs=db.scalars(s.environment_query(db,actor,{"q":q,"site":site,"shop_type":shop_type,"group":group,"ungrouped":ungrouped,"collected":collected,"agent_id":agent_id,"status":status,"collection":collection,"executable":executable,"exact":exact.splitlines() if exact else []}).limit(20001)).all()
     if len(envs)>20000:s.fail("环境数量超过汇总上限",413)
     unique={}
     for env in envs:
@@ -743,17 +753,17 @@ def csv_value(value):
 
 
 @router.get("/exports")
-def export(q:str="",site:str="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
+def export(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
     output=io.StringIO();writer=csv.writer(output)
-    writer.writerow(["环境名 / 编号","分组","站点","在售商品","有浏览","零浏览","动销率","曝光","点击","CTR","GMV","7日访客","违规分","采集时间"])
-    envs=db.scalars(s.environment_query(db,actor,{"q":q,"site":site,"group":group,"ungrouped":ungrouped,"collected":collected,"agent_id":agent_id,"status":status,"collection":collection,"executable":executable,"exact":exact.splitlines() if exact else []}).limit(20001)).all()
+    writer.writerow(["环境名 / 编号","分组","站点","店铺类型","在售商品","有浏览","零浏览","动销率","曝光","点击","CTR","GMV","7日访客","违规分","采集时间"])
+    envs=db.scalars(s.environment_query(db,actor,{"q":q,"site":site,"shop_type":shop_type,"group":group,"ungrouped":ungrouped,"collected":collected,"agent_id":agent_id,"status":status,"collection":collection,"executable":executable,"exact":exact.splitlines() if exact else []}).limit(20001)).all()
     if len(envs)>20000:s.fail("导出超过20000环境",413)
     for env in envs:
         snapshot=s.own_snapshot(db,actor,env.shop_id) if env.shop_id else None
         snap=c.snapshot_view(db,snapshot) if snapshot else {}
         observed = snap.get("observed_at")
         collected_at = datetime.fromisoformat(observed.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Hong_Kong")).strftime("%Y/%m/%d %H:%M:%S") if observed else "未采集"
-        writer.writerow([csv_value(v) for v in [f"{env.name}\n{env.container_code}",env.group_name or "未分组",env.override_site or env.observed_site or "未知",
+        writer.writerow([csv_value(v) for v in [f"{env.name}\n{env.container_code}",env.group_name or "未分组",s.environment_site(env) or "未知",s.SHOP_TYPES.get(env.shop_type, '待设置'),
             *[snap.get(k) if snap.get(k) is not None else "—" for k in ("active","with_views","zero_views")],
             f"{snap['sell_through_rate']:.2%}" if snap.get("sell_through_rate") is not None else "—",
             *[snap.get(k) if snap.get(k) is not None else "—" for k in ("impressions","clicks")],

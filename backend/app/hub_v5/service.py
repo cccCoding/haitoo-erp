@@ -18,6 +18,41 @@ from . import permissions
 ACTIVE = ("queued", "running", "awaiting_attention")
 TERMINAL = ("succeeded", "partial_success", "failed", "cancelled")
 MARKETS = {"MY", "ID"}
+SHOP_TYPES = {"cross_border": "跨境店", "local": "本土店"}
+PROFILE_KEYS = {("MY", "cross_border"): "MY", ("MY", "local"): "MY:local"}
+CATALOG_TYPES = {"MY": "tiktok_cross_border", "MY:local": "tiktok_local"}
+
+
+def frozen_target(run, item):
+    return next(e for e in run.frozen['environments'] if e['id'] == item.environment_id)
+
+
+def profile_key(target):
+    return PROFILE_KEYS.get((target['site'], target.get('shop_type', 'cross_border')))
+
+
+def device_supports(device, task, key, container_code):
+    pilot = device.update_state.get('my_local_pilot_environment') if key == 'MY:local' else None
+    return key in device.capabilities.get(task, []) and (not pilot or pilot == container_code)
+
+
+def environment_site(env):
+    return env.override_site or env.observed_site
+
+
+def require_idle_shop_types(db, actor, environments):
+    if not environments:
+        return
+    from .flash_sales import TERMINAL as FLASH_TERMINAL
+    items = select(MatrixItem.id).where(MatrixItem.company_id == actor.company_id,
+        MatrixItem.environment_id.in_([env.id for env in environments]))
+    if (db.scalar(items.where(or_(MatrixItem.status.in_(('running', 'awaiting_attention')),
+            MatrixItem.submission.in_(('request_sent', 'unknown')))).limit(1))
+        or db.scalar(select(MatrixFlashRenewal.id).where(MatrixFlashRenewal.item_id.in_(items),
+            MatrixFlashRenewal.stage.not_in(FLASH_TERMINAL)).limit(1))
+        or db.scalar(select(MatrixAttentionCheck.id).where(MatrixAttentionCheck.item_id.in_(items),
+            MatrixAttentionCheck.status.in_(('queued', 'running')), MatrixAttentionCheck.expires_at > utcnow()).limit(1))):
+        fail('所选环境有运行中或待核对的任务，请先处理后再修改店铺类型')
 
 
 def utcnow():
@@ -123,11 +158,20 @@ def environment_query(db, actor, filters=None):
         query = query.where(func.coalesce(MatrixEnvironment.override_site, MatrixEnvironment.observed_site).is_(None))
     elif f.get("site"):
         query = query.where(func.coalesce(MatrixEnvironment.override_site, MatrixEnvironment.observed_site) == f["site"])
+    if f.get('shop_type') == 'unknown':
+        query = query.where(MatrixEnvironment.shop_type.is_(None))
+    elif f.get('shop_type'):
+        query = query.where(MatrixEnvironment.shop_type == f['shop_type'])
     if f.get("executable"):
         company=db.get(MatrixCompany,actor.company_id)
         grant=permissions.access(db,actor)
-        capability=or_(*(and_(func.coalesce(MatrixEnvironment.override_site,MatrixEnvironment.observed_site)==site,
-            or_(and_(grant['collect_enabled'],MatrixDevice.capabilities['shop.collect'].contains(site)),and_(bool(company and company.enabled and grant['listing_enabled']),MatrixDevice.capabilities['listing.catalog'].contains(site)))) for site in ('MY',)))
+        pilot = MatrixDevice.update_state['my_local_pilot_environment'].as_string()
+        capability = or_(*(and_(func.coalesce(MatrixEnvironment.override_site, MatrixEnvironment.observed_site) == site,
+            MatrixEnvironment.shop_type == shop_type,
+            or_(pilot.is_(None), pilot == MatrixEnvironment.container_code) if shop_type == 'local' else True,
+            or_(and_(grant['collect_enabled'], MatrixDevice.capabilities['shop.collect'].contains(f'"{key}"')),
+                and_(bool(company and company.enabled and grant['listing_enabled']), MatrixDevice.capabilities['listing.catalog'].contains(f'"{key}"'))))
+            for (site, shop_type), key in PROFILE_KEYS.items()))
         ready=select(MatrixAccess.environment_id).join(HubAgent,HubAgent.id==MatrixAccess.agent_id).join(MatrixDevice,MatrixDevice.agent_id==HubAgent.id).join(MatrixEnvironment,MatrixEnvironment.id==MatrixAccess.environment_id).where(
             MatrixAccess.available.is_(True),MatrixAccess.seen_at>utcnow()-timedelta(minutes=5),HubAgent.company_id==actor.company_id,
             HubAgent.is_active.is_(True),HubAgent.last_seen_at>utcnow()-timedelta(seconds=45),MatrixDevice.hub_connected.is_(True),
@@ -147,7 +191,9 @@ def environment_query(db, actor, filters=None):
     if f.get("exact"):
         values = list(dict.fromkeys(str(x).strip() for x in f["exact"] if str(x).strip()))[:500]
         query = query.where(or_(MatrixEnvironment.name.in_(values), MatrixEnvironment.container_code.in_(values), MatrixEnvironment.serial.in_(values)))
-    latest = select(func.max(MatrixItem.id)).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).where(MatrixItem.company_id == actor.company_id)
+    latest = select(func.max(MatrixItem.id)).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).join(
+        MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(
+        MatrixItem.company_id == actor.company_id, MatrixItem.shop_type == MatrixEnvironment.shop_type)
     latest = latest.where(MatrixRun.owner_id == actor.id)
     latest = latest.group_by(MatrixItem.environment_id)
     if f.get("status"):
@@ -184,8 +230,10 @@ def operation_views(db, environment_ids, actor):
     if not views:
         return views
     for name, task in (("listing", "listing.catalog"), ("collection", "shop.collect")):
-        base = select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).where(
+        base = select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).join(
+            MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(
             MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id,
+            MatrixItem.shop_type == MatrixEnvironment.shop_type,
             MatrixRun.owner_id == actor.id, MatrixItem.environment_id.in_(environment_ids),
             MatrixRun.frozen["config"]["tasks"].cast(String).contains('"' + task + '"'))
         if db.info.get("matrix_local_agent_id"):
@@ -231,13 +279,13 @@ def env_view(db, env, actor, operations=None):
         MatrixAccess.available.is_(True), HubAgent.company_id == actor.company_id, HubAgent.is_active.is_(True),
         HubAgent.user_id == actor.id,
         HubAgent.id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True)).all()
-    item = db.scalar(select(MatrixItem).where(MatrixItem.environment_id == env.id,
+    item = db.scalar(select(MatrixItem).where(MatrixItem.environment_id == env.id, MatrixItem.shop_type == env.shop_type,
         MatrixItem.agent_id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
         MatrixItem.run_id.in_(select(MatrixRun.id).where(MatrixRun.owner_id == actor.id))).order_by(MatrixItem.id.desc()).limit(1))
     shop = db.get(MatrixShop, env.shop_id) if env.shop_id else None
     snap = own_snapshot(db, actor, shop.id) if shop else None
     return {"id": env.id, "name": env.name, "container_code": env.container_code, "serial": env.serial, "group": env.group_name,
-        "site": env.override_site or env.observed_site, "site_source": "manual" if env.override_site else "observed", "revision": env.revision,
+        "site": environment_site(env), "site_source": "manual" if env.override_site else "observed", "shop_type": env.shop_type, "revision": env.revision,
         "activity_status": env.activity_status or ("normal" if snap and snap.header.get("metrics", {}).get("shop_status") == "normal" else "unchecked"),
         "account_names": env.account_names, "hub_identity": env.hub_identity, "observed_at": instant(env.observed_at),
         "shop": {"id": shop.id, "external_id": shop.external_id, "name": shop.name} if shop else None,
@@ -267,15 +315,14 @@ def get_operation(db, actor, identity):
     return operation
 
 
-def validate_operation(db, actor, config):
+def validate_operation(db, actor, config, *, require_strategy=True):
     permissions.require_tasks(db, actor, config["tasks"])
-    if set(config["strategies"]) - {"MY"}: fail("当前仅支持马来西亚货盘策略", 422)
-    for strategy_id in config["strategies"].values():
+    if set(config["strategies"]) - CATALOG_TYPES.keys(): fail("当前仅支持马来西亚货盘策略", 422)
+    for key, strategy_id in config["strategies"].items():
         strategy = owned(db, SupplyStrategy, strategy_id, actor, "user_id")
         _, catalog, _, _ = validate_strategy(db, actor, copy.deepcopy(strategy.parameters))
-        if catalog.template_type != "tiktok_cross_border" or catalog.site != "MY" or strategy.parameters.get('title_site', 'MY') != 'MY':
-            fail("自动上品仅支持马来西亚跨境类目库的策略", 422)
-    if "listing.catalog" in config["tasks"] and not config["strategies"]:
+        require_strategy_profile(key, catalog, strategy.parameters)
+    if require_strategy and "listing.catalog" in config["tasks"] and not config["strategies"]:
         fail("请选择站点对应的货盘策略", 422)
 
 
@@ -350,12 +397,17 @@ def save_plan(db, actor, payload, identity=None):
     return plan_view(plan)
 
 
-def freeze_strategy(db, actor, strategy_id):
+def require_strategy_profile(key, catalog, parameters):
+    if catalog.template_type != CATALOG_TYPES[key] or catalog.site != 'MY' or parameters.get('title_site', 'MY') != 'MY':
+        shop_label = '本土' if key == 'MY:local' else '跨境'
+        fail(f'自动上品仅支持马来西亚{shop_label}类目库的策略', 422)
+
+
+def freeze_strategy(db, actor, strategy_id, key='MY'):
     strategy = owned(db, SupplyStrategy, strategy_id, actor, "user_id")
     parameters = copy.deepcopy(strategy.parameters)
     template, catalog, snapshot, rows = validate_strategy(db, actor, parameters)
-    if catalog.template_type != "tiktok_cross_border" or catalog.site != "MY" or parameters.get('title_site', 'MY') != 'MY':
-        fail("自动上品仅支持马来西亚跨境类目库的策略", 422)
+    require_strategy_profile(key, catalog, parameters)
     version = template_version(snapshot)
     candidates = eligible_materials(db, actor.company_id, template.id, version, parameters.get("infringement_filter", "include"))
     if len(candidates) > 20000: fail("单站点候选素材超过20000条，请缩小公开货盘模板范围", 422)
@@ -395,23 +447,27 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     if not device.hub_connected:errors.append('HubStudio连接异常')
     if device.paused or device.local_paused:errors.append('执行设备已暂停领取')
     for env in envs:
-        site = env.override_site or env.observed_site
+        site = environment_site(env)
+        key = PROFILE_KEYS.get((site, env.shop_type))
         if site not in MARKETS: errors.append(f"{env.name}：站点未确认")
-        elif site != 'MY': errors.append(f"{env.name}：当前仅支持马来西亚（MY）跨境店")
+        elif site != 'MY': errors.append(f"{env.name}：当前仅支持马来西亚（MY）跨境店和本土店")
+        if not env.shop_type: errors.append(f'{env.name}：请先设置店铺类型')
         if env.hub_identity != device.hub_identity: errors.append(f"{env.name}：Hub身份不匹配")
         access=db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id==agent.id,MatrixAccess.environment_id==env.id))
         if not access or access.seen_at<utcnow()-timedelta(minutes=5):errors.append(f'{env.name}：目录已过期，请同步环境')
         for task in config["tasks"]:
-            if site in MARKETS and site not in device.capabilities.get(task, []):
-                market = {"MY": "马来西亚", "ID": "印尼"}[site]
+            if key and not device_supports(device, task, key, env.container_code):
                 action = {"shop.collect": "店铺采集", "listing.catalog": "自动上品", "promotion.flash_sale.renew": "秒杀续期", "promotion.flash_sale.collect":"同步秒杀活动"}[task]
-                errors.append(f"{env.name}：连接器暂未提供{market}站{action}能力，请更新或重启连接器后重试")
-        if "listing.catalog" in config["tasks"]:
+                market = '马来西亚本土店的' if env.shop_type == 'local' else '马来西亚站'
+                errors.append(f"{env.name}：连接器暂未提供{market}{action}能力，请更新或重启连接器后重试")
+        if key and "listing.catalog" in config["tasks"]:
             enabled(db, actor.company_id, listing=True)
-            sid = config.get("strategies", {}).get(site)
-            if not sid: errors.append(f"{env.name}：缺少站点货盘策略")
-            elif site not in strategies: strategies[site] = freeze_strategy(db, actor, sid)
-        summaries.append({"id": env.id, "name": env.name, "site": site, "revision": env.revision, "container_code": env.container_code, "hub_identity": env.hub_identity})
+            sid = config.get("strategies", {}).get(key)
+            if not sid: errors.append(f"{env.name}：缺少马来西亚{SHOP_TYPES[env.shop_type]}货盘策略")
+            elif key not in strategies: strategies[key] = freeze_strategy(db, actor, sid, key)
+        summaries.append({"id": env.id, "name": env.name, "site": site, "shop_type": env.shop_type, "revision": env.revision,
+            "container_code": env.container_code, "hub_identity": env.hub_identity,
+            "strategy_name": strategies[key]['name'] if key in strategies else None})
     raw = secrets.token_urlsafe(32)
     frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation.name if operation else "临时执行", "agent_id": agent_id, "strategies": strategies, "errors": errors,
         "executor": {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}}
@@ -445,7 +501,7 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     if not agent or not agent.is_active or agent.user_id != actor.id or not device: fail("设备授权已变更")
     if "listing.catalog" in pv.payload["config"]["tasks"]: enabled(db, actor.company_id, True)
     for target in pv.payload["environments"]:
-        if target['site'] != 'MY': fail('当前仅支持马来西亚（MY）跨境店，请重新预览', 422)
+        if not profile_key(target): fail('站点或店铺类型不受支持，请重新预览', 422)
         env = db.get(MatrixEnvironment, target["id"])
         access = db.scalar(select(MatrixAccess.id).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == target["id"], MatrixAccess.available.is_(True)))
         if not env or env.revision != target["revision"] or not access or env.hub_identity != device.hub_identity: fail("环境目录已变化，请重新预览")
@@ -455,7 +511,8 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
         idempotency_key=key, request_hash=request_hash, frozen=frozen)
     db.add(run); db.flush()
     for env in pv.payload["environments"]:
-        db.add(MatrixItem(company_id=actor.company_id, run_id=run.id, environment_id=env["id"], agent_id=agent.id))
+        db.add(MatrixItem(company_id=actor.company_id, run_id=run.id, environment_id=env["id"], agent_id=agent.id,
+            shop_type=env.get('shop_type', 'cross_border')))
     audit(db, actor, "run.create", run.id, {"plan_revision": revision, "count": len(pv.payload["environments"])})
     if commit: db.commit()
     return run_view(db, run)
@@ -466,7 +523,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None):
     guard(db, actor.company_id); enabled(db, actor.company_id)
     config = {"tasks": payload.tasks, "strategies": payload.strategies if "listing.catalog" in payload.tasks else {}, "flash_sale": payload.flash_sale.model_dump()}
     if selected_flash_ids is not None: config["selected_flash_ids"] = selected_flash_ids
-    validate_operation(db, actor, config)
+    validate_operation(db, actor, config, require_strategy=False)
     query = environment_query(db, actor, payload.filters.model_dump())
     if not payload.all_filtered: query = query.where(MatrixEnvironment.id.in_(payload.environment_ids))
     envs = db.scalars(query.limit(1001)).all()
@@ -482,11 +539,11 @@ def manual_preview(db, actor, payload, selected_flash_ids=None):
         if db.info.get("matrix_local_agent_id"):
             choices = [choice for choice in choices if choice[1].id == db.info["matrix_local_agent_id"]]
         if not choices: fail(f"{env.name}：没有自己已授权且可访问此环境的设备，请同步环境", 422)
-        site = env.override_site or env.observed_site
+        key = PROFILE_KEYS.get((environment_site(env), env.shop_type))
         def rank(choice):
             access, agent, device = choice
             ready = bool(agent.last_seen_at and agent.last_seen_at>now-timedelta(seconds=45) and device.hub_connected and not device.paused and not device.local_paused
-                and access.seen_at>now-timedelta(minutes=5) and all(site in device.capabilities.get(t, []) for t in config["tasks"]))
+                and access.seen_at>now-timedelta(minutes=5) and all(device_supports(device, t, key, env.container_code) for t in config["tasks"]))
             return (not ready, agent.id not in groups, agent.id)
         _, agent, _ = min(choices, key=rank)
         groups.setdefault(agent.id, []).append(env.id)
@@ -546,7 +603,8 @@ def run_view(db, run, item_ids=None, *, frozen=None):
         }
         env = frozen_envs.get(item.environment_id, {})
         shop = shops.get(item.shop_id)
-        view.update(environment_name=env.get("name"), container_code=env.get("container_code"),
+        view.update(environment_name=env.get("name"), container_code=env.get("container_code"), site=env.get('site'),
+            shop_type=env.get('shop_type', 'cross_border'),
             shop={"name": shop.name, "external_id": shop.external_id, "site": shop.site} if shop else None,
             attempts=[{"id": a.id, "number": a.number, "status": a.status, "started_at": instant(a.started_at)} for a in attempts if a.item_id == item.id])
         views.append(view)
@@ -629,8 +687,9 @@ def claim(db, agent, item_id):
     if item.status != "queued" or run.stop_requested: fail("任务已领取或已取消")
     if not agent.last_seen_at or agent.last_seen_at < utcnow() - timedelta(seconds=45): fail("设备已离线")
     if not retransmit and env.hub_identity != device.hub_identity: fail("Hub身份已变更")
-    target = next(e for e in run.frozen["environments"] if e["id"] == env.id)
-    if not retransmit and target['site'] != 'MY': fail('当前仅支持马来西亚（MY）跨境店', 422)
+    target = frozen_target(run, item)
+    key = profile_key(target)
+    if not retransmit and not key: fail('站点或店铺类型不受支持', 422)
     expected_executor = item.result.get("attention_executor") or run.frozen.get("executor")
     actual_executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
     if not retransmit and expected_executor and expected_executor != actual_executor: reject_queued(db, item, "执行器或插件版本已变化，请重新预览创建运行")
@@ -638,8 +697,12 @@ def claim(db, agent, item_id):
     access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
     if not retransmit and (not access or access.seen_at < utcnow() - timedelta(minutes=5)): fail("目录已过期，请先完整同步")
     for task in run.frozen["config"]["tasks"]:
-        if not retransmit and target["site"] not in device.capabilities.get(task, []): fail("插件能力已变化")
-    if not retransmit and "listing.catalog" in run.frozen["config"]["tasks"]: enabled(db, agent.company_id, True)
+        if not retransmit and not device_supports(device, task, key, target['container_code']): fail("设备能力已变化，请更新连接器或重新预览")
+    if not retransmit and "listing.catalog" in run.frozen["config"]["tasks"]:
+        enabled(db, agent.company_id, True)
+        strategy = run.frozen.get('strategies', {}).get(key)
+        if not strategy or strategy.get('catalog_site') != target['site'] or strategy.get('catalog_type') != CATALOG_TYPES[key]:
+            reject_queued(db, item, '冻结的货盘策略与店铺类型不匹配，请重新预览')
     if db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == "running")) or db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == "running")):
         fail("设备正在执行其他任务")
     from .attention import active as active_checks
@@ -664,7 +727,8 @@ def claim(db, agent, item_id):
     if config.get('selected_flash_ids') is not None:
         config['flash_sale_targets']=[{'external_id':a.external_id,'name':a.name} for a in db.scalars(
             select(MatrixFlashActivity).where(MatrixFlashActivity.company_id==agent.company_id,
-                MatrixFlashActivity.environment_id==item.environment_id,MatrixFlashActivity.id.in_(config['selected_flash_ids'])))]
+                MatrixFlashActivity.environment_id==item.environment_id, MatrixFlashActivity.shop_type==target.get('shop_type', 'cross_border'),
+                MatrixFlashActivity.id.in_(config['selected_flash_ids'])))]
     return {"item": item_view(item), "attempt_id": attempt.id, "claim_token": raw, "fencing": attempt.fencing, "environment": target,
         "tasks": run.frozen["config"]["tasks"], "config": config, "lease_seconds": 90,
         "attention_renewals": [flash_sales.view(db, r) for r in db.scalars(select(MatrixFlashRenewal).where(MatrixFlashRenewal.item_id == item.id))] if item.result.get("attention_resume") else []}
@@ -676,6 +740,20 @@ def reject_queued(db, item, message):
     recompute(db, db.get(MatrixRun, item.run_id))
     db.commit()
     fail(message)
+
+
+def cancel_queued(db, item, message):
+    item.status, item.stage, item.error = 'cancelled', 'cancelled', message
+    for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id,
+            MatrixAllocation.state.in_(('reserved', 'prepared')))):
+        row.state = 'released'
+    if item.upload_task_id and item.submission == 'not_started':
+        task = db.get(HubUploadTask, item.upload_task_id)
+        if task and task.status == 'queued':
+            task.status, task.stage, task.completed_at = 'cancelled', 'cancelled', utcnow()
+            task.claim_token = task.lease_expires_at = None
+    release_guard(db, item)
+    event(db, item, 'item.result', {'status':'cancelled', 'stage':'queued', 'message':message})
 
 
 def checked_attempt(db, agent, item_id, payload, allow_attention=False):
@@ -701,15 +779,20 @@ def bind_environment_target(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     permissions.require_tasks(db, db.get(User, agent.user_id), run.frozen["config"]["tasks"])
     env = db.get(MatrixEnvironment, item.environment_id)
-    target = next(e for e in run.frozen["environments"] if e["id"] == env.id)
-    if target["site"] != "MY": fail("当前仅支持马来西亚（MY）跨境店", 422)
-    shop = db.scalar(select(MatrixShop).where(MatrixShop.company_id==agent.company_id, MatrixShop.environment_id==env.id))
+    target = frozen_target(run, item)
+    if not profile_key(target): fail('站点或店铺类型不受支持', 422)
+    shop_type = target.get('shop_type', 'cross_border')
+    shop = db.scalar(select(MatrixShop).where(MatrixShop.company_id==agent.company_id, MatrixShop.environment_id==env.id, MatrixShop.shop_type==shop_type))
+    if shop_type == 'local' and (not payload.seller_id or shop and shop.verified_seller_id not in (None, payload.seller_id)):
+        fail('本土店的平台身份未确认或与历史绑定不一致，请核对 HubStudio 环境')
     if not shop:
-        shop = MatrixShop(company_id=agent.company_id, environment_id=env.id, external_id=None, site=target["site"], name=env.name)
+        shop = MatrixShop(company_id=agent.company_id, environment_id=env.id, external_id=None, site=target["site"], shop_type=shop_type, name=env.name)
         db.add(shop); db.flush()
     shop.name, shop.site = env.name, target["site"]
+    if shop_type == 'local': shop.verified_seller_id = payload.seller_id
     env.shop_id, item.shop_id = shop.id, shop.id
     identity = {"site": target["site"], "environment_id": env.id, "name": env.name}
+    if shop_type == 'local': identity['shop_type'] = shop_type
     event(db, item, "environment.bound", {"environment_id": env.id, "message": "采集和上品结果按所选环境归档"})
     db.commit()
     return {"shop_id": shop.id, "identity": identity}
@@ -718,12 +801,15 @@ def bind_environment_target(db, agent, item_id, payload):
 def bind_identity(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     env = db.get(MatrixEnvironment, item.environment_id)
-    site = next(e["site"] for e in run.frozen["environments"] if e["id"] == env.id)
+    target = frozen_target(run, item)
+    site, shop_type = target['site'], target.get('shop_type', 'cross_border')
+    if shop_type == 'local': fail('本土店请使用环境绑定接口', 422)
     identity = payload.identity
     if identity.site != site: fail("平台站点与方案不一致")
-    shop = db.scalar(select(MatrixShop).where(MatrixShop.company_id == agent.company_id, MatrixShop.site == site, MatrixShop.external_id == identity.external_id))
+    shop = db.scalar(select(MatrixShop).where(MatrixShop.company_id == agent.company_id, MatrixShop.site == site,
+        MatrixShop.shop_type == shop_type, MatrixShop.external_id == identity.external_id))
     if not shop:
-        shop = MatrixShop(company_id=agent.company_id, site=site, external_id=identity.external_id, name=identity.name)
+        shop = MatrixShop(company_id=agent.company_id, site=site, shop_type=shop_type, external_id=identity.external_id, name=identity.name)
         db.add(shop); db.flush()
     if env.shop_id and env.shop_id != shop.id: fail("店铺身份与历史绑定冲突，请人工核对")
     env.shop_id, env.observed_site, item.shop_id, shop.name = shop.id, site, shop.id, identity.name

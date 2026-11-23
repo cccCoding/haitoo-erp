@@ -10,10 +10,11 @@ from ..models import HubAgent, HubUploadTask, User, SupplyJob
 from ..supply_common import digest
 from . import service as s, permissions, flash_sales as flash, listing
 from .models import (MatrixAttentionCheck as Check, MatrixItem, MatrixRun, MatrixEnvironment,
-                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixAllocation, MatrixCollection)
+                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixAllocation, MatrixCollection, MatrixShop)
 
 CAPABILITY = 'attention.check'
 EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
+PLATFORM_ORIGINS = {'MY': 'https://seller.tiktokshopglobalselling.com', 'MY:local': 'https://seller-my.tiktok.com'}
 
 
 def revision(db, item):
@@ -67,12 +68,13 @@ def context(db, actor, item, run, row):
     state = check.status if usable else 'idle'
     device, agent = db.get(MatrixDevice, item.agent_id), db.get(HubAgent, item.agent_id)
     reason = None
-    site = next(e['site'] for e in run.frozen['environments'] if e['id'] == item.environment_id)
-    if site != 'MY':
-        reason = '当前仅支持马来西亚（MY）跨境店的处理检查'
+    target_env = s.frozen_target(run, item)
+    key = s.profile_key(target_env)
+    if not key:
+        reason = '当前站点或店铺类型暂不支持处理检查'
     elif not agent or not agent.is_active or not agent.last_seen_at or agent.last_seen_at < s.utcnow()-timedelta(seconds=45):
         reason = '设备离线，请连接原设备后重新检查'
-    elif not device or 'MY' not in device.capabilities.get(CAPABILITY, []):
+    elif not device or not s.device_supports(device, CAPABILITY, key, target_env['container_code']):
         reason = '原连接器不支持处理检查，请更新连接器；仍可人工确认'
     elif device.hub_identity != db.get(MatrixEnvironment, item.environment_id).hub_identity:
         reason = '原设备的 Hub 团队身份已变化，请检查设备配置'
@@ -112,11 +114,14 @@ def context(db, actor, item, run, row):
             'message': result.get('message') or reason or ('正在读取原环境结果…' if pending else '尚未检查当前结果'),
             'outcome': result.get('outcome'), 'source': decision.get('source') or result.get('source'), 'actions': actions, 'completed': bool(row and row.stage == 'published' or not row and item.status == 'succeeded'),
             'manual_actions': manual, 'check_available': not reason and item.status not in {'queued', 'running'},
-            'check_unavailable_reason': reason, 'platform_url': flash_url() if row else 'https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MY'}
+            'check_unavailable_reason': reason, 'platform_url': platform_url(key, row is not None)}
 
 
-def flash_url():
-    return 'https://seller.tiktokshopglobalselling.com/promotion/marketing-tools/management?tab=1&shop_region=MY'
+def platform_url(key, flash_sale=False):
+    if key not in PLATFORM_ORIGINS:
+        return None
+    path = '/promotion/marketing-tools/management?tab=1&' if flash_sale else '/product/manage?'
+    return f'{PLATFORM_ORIGINS[key]}{path}shop_region=MY'
 
 
 def start(db, actor, item_id, renewal_id=None):
@@ -147,7 +152,7 @@ def agent_context(db, agent, check):
     access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
     if not device or device.hub_identity != env.hub_identity or not access or access.seen_at < s.utcnow()-timedelta(minutes=5): s.fail('原环境身份或访问权限已变化')
     require_idle(db, item)
-    if next(e['site'] for e in run.frozen['environments'] if e['id'] == item.environment_id) != 'MY': s.fail('当前仅支持马来西亚（MY）跨境店', 422)
+    if not s.profile_key(s.frozen_target(run, item)): s.fail('当前站点或店铺类型暂不支持处理检查', 422)
     if check.expires_at <= s.utcnow() or check.revision != revision(db, item): s.fail('检查已过期，请重新检查')
     return item, run, row, env, device
 
@@ -156,7 +161,9 @@ def claim(db, agent, check_id):
     s.guard(db, agent.company_id)
     check = db.get(Check, check_id)
     item, run, row, env, device = agent_context(db, agent, check)
-    if check.status != 'queued' or device.paused or device.local_paused or not device.hub_connected or 'MY' not in device.capabilities.get(CAPABILITY, []): s.fail('检查当前不可领取')
+    target_env = s.frozen_target(run, item)
+    key = s.profile_key(target_env)
+    if check.status != 'queued' or device.paused or device.local_paused or not device.hub_connected or not s.device_supports(device, CAPABILITY, key, target_env['container_code']): s.fail('检查当前不可领取')
     if active(db, agent.id) or db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == 'running')) or db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == 'running')): s.fail('设备正在执行其他任务')
     lock = hub.runtime_guard(db, agent.company_id, env.container_code, create=True)
     if lock.matrix_item_id not in {None, item.id} or lock.task_id not in {None, item.upload_task_id}: s.fail('环境正在执行其他任务')
@@ -168,8 +175,9 @@ def claim(db, agent, check_id):
     check.status, check.token_hash, check.fencing = 'running', digest(raw), lock.fencing
     check.expires_at = s.utcnow()+timedelta(seconds=90)
     db.commit()
-    target_env = next(e for e in run.frozen['environments'] if e['id'] == env.id)
+    shop = db.get(MatrixShop, item.shop_id) if key == 'MY:local' and item.shop_id else None
     return {'id': check.id, 'claim_token': raw, 'fencing': check.fencing, 'environment': target_env,
+            'verified_seller_id': shop.verified_seller_id if shop else None,
             'item': s.item_view(item), 'renewal': flash.view(db, row) if row else None,
             'tasks': run.frozen['config']['tasks']}
 
@@ -228,7 +236,7 @@ def report(db, agent, identity, payload):
             start, end = flash.utc(payload.starts_at), flash.utc(payload.ends_at)
             if end-start != timedelta(hours=72): s.fail('检查回报的活动时长不一致', 422)
             if row.new_activity_id and row.new_activity_id != payload.new_activity_id or row.starts_at and row.starts_at != start or row.ends_at and row.ends_at != end: s.fail('检查结果与已保存活动不一致')
-            if db.scalar(select(flash.Renewal.id).where(flash.Renewal.id != row.id, flash.Renewal.new_activity_id == payload.new_activity_id, flash.Renewal.activity_id.in_(select(flash.Activity.id).where(flash.Activity.environment_id == item.environment_id)))): s.fail('活动已关联其他续期')
+            if db.scalar(select(flash.Renewal.id).where(flash.Renewal.id != row.id, flash.Renewal.new_activity_id == payload.new_activity_id, flash.Renewal.activity_id.in_(select(flash.Activity.id).where(flash.Activity.environment_id == item.environment_id, flash.Activity.shop_type == s.frozen_target(run, item).get('shop_type', 'cross_border'))))): s.fail('活动已关联其他续期')
             row.new_activity_id, row.starts_at, row.ends_at, row.stage, row.error = payload.new_activity_id, start, end, 'published', None
             row.evidence = payload.message
             row.updated_at = s.utcnow()
