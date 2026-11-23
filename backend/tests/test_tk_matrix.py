@@ -623,7 +623,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('DELETE',f"/hub-v5/operations/{plan['operation_id']}?expected_revision=1").status_code,200)
         self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}").status_code,200)
 
-    def test_run_pagination_keeps_large_frozen_payloads_out_of_sorting(self):
+    def test_run_pagination_and_queue_do_not_fetch_full_frozen_payloads(self):
         from sqlalchemy import event
         older,_=self.make_run()
         newer,_=self.make_run()
@@ -634,15 +634,19 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 row.frozen={**row.frozen,'strategies':{'MY':{'catalog':'x'*1000000}}}
             db.commit()
         statements=[]
+        matrix_run_columns=[]
         def capture(conn,cursor,statement,parameters,context,executemany):
             statements.append(statement)
-        event.listen(self.engine,'before_cursor_execute',capture)
+            if 'matrix_runs' in statement and cursor.description:
+                matrix_run_columns.extend(column[0].removeprefix('matrix_runs_') for column in cursor.description)
+        event.listen(self.engine,'after_cursor_execute',capture)
         try:
             first=self.request('GET','/hub-v5/runs?page_size=1')
             second=self.request('GET','/hub-v5/runs?page=2&page_size=1')
             empty=self.request('GET','/hub-v5/runs?page=3&page_size=1')
+            queue=self.ar('GET','/agent/queue')
         finally:
-            event.remove(self.engine,'before_cursor_execute',capture)
+            event.remove(self.engine,'after_cursor_execute',capture)
         for response in (first,second,empty):
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['total'],2)
@@ -653,7 +657,13 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(empty.json()['items'],[])
         sorted_runs=[sql for sql in statements if 'matrix_runs' in sql and 'ORDER BY' in sql]
         self.assertTrue(sorted_runs)
-        self.assertTrue(all('matrix_runs.frozen' not in sql for sql in sorted_runs))
+        self.assertTrue(all('matrix_runs.frozen' not in sql for sql in sorted_runs if 'matrix_items' not in sql))
+        self.assertTrue(matrix_run_columns)
+        self.assertNotIn('frozen', matrix_run_columns)
+        self.assertEqual(queue.status_code,200,queue.text)
+        self.assertIn(newer['id'],[item['run_id'] for item in queue.json()['items']])
+        detail=self.request('GET',f"/hub-v5/runs/{newer['id']}")
+        self.assertEqual(first.json()['active'],detail.json())
         self.assertEqual(self.request('GET','/hub-v5/runs',uid=2).json()['total'],0)
         self.assertEqual(self.request('GET','/hub-v5/runs',uid=5).json()['total'],0)
 

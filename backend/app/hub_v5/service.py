@@ -511,14 +511,16 @@ def run_access(db, actor, identity, manage=False):
     return run
 
 
-def run_view(db, run, item_ids=None):
+def run_view(db, run, item_ids=None, *, frozen=None):
     require_local_agent(db, run.agent_id)
+    if frozen is None:
+        frozen = run.frozen
     query = select(MatrixItem).where(MatrixItem.run_id == run.id)
     if item_ids is not None: query = query.where(MatrixItem.id.in_(item_ids))
     items = db.scalars(query.order_by(MatrixItem.id)).all()
     attempts = db.scalars(select(MatrixAttempt).where(MatrixAttempt.item_id.in_([i.id for i in items])).order_by(MatrixAttempt.item_id, MatrixAttempt.number)).all()
     shops = {shop.id: shop for shop in db.scalars(select(MatrixShop).where(MatrixShop.id.in_([i.shop_id for i in items if i.shop_id])))}
-    frozen_envs = {e["id"]: e for e in run.frozen.get("environments", [])}
+    frozen_envs = {e["id"]: e for e in frozen.get("environments") or []}
     current_attempts = {a.id: a for a in attempts if any(i.attempt_id == a.id for i in items)}
     latest_events = select(func.max(MatrixEvent.id)).where(
         MatrixEvent.run_id == run.id, MatrixEvent.attempt_id.in_(current_attempts),
@@ -552,12 +554,13 @@ def run_view(db, run, item_ids=None):
     owner = db.get(User, run.owner_id)
     version = db.scalar(select(MatrixPlanVersion).where(MatrixPlanVersion.plan_id==run.plan_id,MatrixPlanVersion.revision==run.plan_revision))
     scheduled = db.scalar(select(MatrixFire.id).where(MatrixFire.run_id==run.id).limit(1)) is not None
+    executor = frozen.get("executor") or {}
     return {"id": run.id, "plan_id": run.plan_id, "plan_revision": run.plan_revision, "owner_id": run.owner_id, "agent_id": run.agent_id,
         "status": run.status, "stop_requested": run.stop_requested, "created_at": instant(run.created_at), "completed_at": instant(run.completed_at),
-        "plan_name": version.payload.get("name") if version else None, "operation_name": run.frozen.get("operation_name"), "trigger": "scheduled" if scheduled else "manual", "device_name": agent.name if agent else None,
+        "plan_name": version.payload.get("name") if version else None, "operation_name": frozen.get("operation_name"), "trigger": "scheduled" if scheduled else "manual", "device_name": agent.name if agent else None,
         "owner_name": owner.name if owner else None,
-        "executor": {key: run.frozen.get("executor", {}).get(key) for key in ("agent_version", "plugin_version", "plugin_digest")},
-        "tasks": run.frozen["config"]["tasks"], "items": views}
+        "executor": {key: executor.get(key) for key in ("agent_version", "plugin_version", "plugin_digest")},
+        "tasks": frozen["config"]["tasks"], "items": views}
 
 
 def event(db, item, kind, payload, source_id=None):

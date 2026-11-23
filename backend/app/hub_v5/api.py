@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Request, Query, Response, HTTPException
 from sqlalchemy import select, func, or_
+from sqlalchemy.orm import defer
 from ..database import get_db
 from ..security import current_user
 from ..models import HubAgent, HubUploadTask, User, Role, Company
@@ -446,14 +447,26 @@ def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), envi
         query = query.where(MatrixRun.id.in_(select(MatrixItem.run_id).where(MatrixItem.id.in_(item_ids))))
     subquery = query.with_only_columns(MatrixRun.status).subquery()
     summary = dict(db.execute(select(subquery.c.status, func.count()).group_by(subquery.c.status)).all())
-    # 大型冻结货盘 JSON 不参与 MySQL 排序；只按 ID 分页，再按主键读取整条记录。
+    # 列表只需要运行摘要。按 ID 分页后仅提取展示所需的快照字段。
     ids = query.with_only_columns(MatrixRun.id)
     active_id = db.scalar(ids.where(MatrixRun.status.in_(["running", "queued", "awaiting_attention"])).order_by(MatrixRun.id).limit(1))
-    active = db.get(MatrixRun, active_id) if active_id is not None else None
     page_ids = list(db.scalars(ids.order_by(MatrixRun.id.desc()).offset((page-1)*page_size).limit(page_size)))
-    records = {row.id: row for row in db.scalars(query.where(MatrixRun.id.in_(page_ids)))} if page_ids else {}
-    return {"items":[s.run_view(db,records[identity],item_ids) for identity in page_ids if identity in records],
-        "total":db.scalar(select(func.count()).select_from(subquery)), "summary":summary, "active":s.run_view(db,active,item_ids) if active else None}
+    run_ids = set(page_ids)
+    if active_id is not None:
+        run_ids.add(active_id)
+    views = {}
+    if run_ids:
+        snapshot = MatrixRun.frozen
+        rows = db.execute(query.where(MatrixRun.id.in_(run_ids)).options(defer(snapshot, raiseload=True)).add_columns(
+            snapshot["environments"], snapshot["operation_name"].as_string(),
+            snapshot["executor"], snapshot["config"]["tasks"],
+        ))
+        for run, environments, operation_name, executor, tasks in rows:
+            frozen = {"environments": environments, "operation_name": operation_name, "executor": executor,
+                      "config": {"tasks": tasks}}
+            views[run.id] = s.run_view(db, run, item_ids, frozen=frozen)
+    return {"items": [views[identity] for identity in page_ids if identity in views],
+        "total": db.scalar(select(func.count()).select_from(subquery)), "summary": summary, "active": views.get(active_id)}
 
 
 @router.get("/runs/{identity}")
@@ -521,9 +534,16 @@ def queue(agent=Depends(agent_auth), db=Depends(get_db)):
     s.sweep(db, agent.company_id)
     conf=db.get(MatrixCompany,agent.company_id); device=db.get(MatrixDevice,agent.id)
     if not conf or not conf.enabled or not device or device.paused: return {"items":[]}
-    query=select(MatrixItem).join(MatrixRun, MatrixRun.id==MatrixItem.run_id).where(MatrixItem.agent_id==agent.id,MatrixRun.owner_id==agent.user_id,MatrixItem.status=="queued",MatrixRun.stop_requested.is_(False)).order_by(MatrixItem.id).limit(20)
+    query = select(MatrixItem, MatrixRun.frozen["config"]["tasks"]).join(
+        MatrixRun, MatrixRun.id == MatrixItem.run_id,
+    ).where(
+        MatrixItem.agent_id == agent.id,
+        MatrixRun.owner_id == agent.user_id,
+        MatrixItem.status == "queued",
+        MatrixRun.stop_requested.is_(False),
+    ).order_by(MatrixItem.id).limit(20)
     owner = db.get(User, agent.user_id)
-    return {"items":[s.item_view(i) for i in db.scalars(query) if permissions.tasks_allowed(db, owner, db.get(MatrixRun, i.run_id).frozen["config"]["tasks"])]}
+    return {"items": [s.item_view(item) for item, tasks in db.execute(query) if permissions.tasks_allowed(db, owner, tasks)]}
 
 
 @router.post("/agent/items/{identity}/claim")

@@ -1,5 +1,6 @@
 """待处理检查的 HTTP 权限、租约和结构化确认回归。"""
 from datetime import timedelta
+from sqlalchemy import event
 from app.hub_v5.models import MatrixDevice, MatrixItem, MatrixAttentionCheck, MatrixFlashRenewal, MatrixRun
 from app.hub_v5 import service as s
 from test_flash_sales import FlashSaleTests
@@ -37,6 +38,19 @@ class AttentionChecksTests(FlashSaleTests):
         rid = records[0]['id']
         info = self.attention_start(item, rid)
         self.assertEqual(info['check_id'], self.attention_start(item, rid)['check_id'])
+        run_columns = []
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if 'matrix_runs' in statement and cursor.description:
+                run_columns.extend(column[0].removeprefix('matrix_runs_') for column in cursor.description)
+        event.listen(self.engine, 'after_cursor_execute', capture)
+        try:
+            queue = self.ar('GET', '/agent/attention-checks')
+        finally:
+            event.remove(self.engine, 'after_cursor_execute', capture)
+        self.assertEqual(queue.status_code, 200, queue.text)
+        self.assertEqual(queue.json(), {'items': [{'id': info['check_id']}]})
+        self.assertIn('stop_requested', run_columns)
+        self.assertNotIn('frozen', run_columns)
         creds = self.attention_claim(info['check_id'])
         blocked = self.attention_decide(item, info, 'completed', rid)
         self.assertEqual(blocked.status_code, 409)

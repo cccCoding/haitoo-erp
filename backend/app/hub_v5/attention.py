@@ -3,6 +3,7 @@ import hmac
 import secrets
 from datetime import timedelta
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 from fastapi.encoders import jsonable_encoder
 from .. import hub
 from ..models import HubAgent, HubUploadTask, User, SupplyJob
@@ -16,7 +17,7 @@ EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
 
 
 def revision(db, item):
-    run = db.get(MatrixRun, item.run_id)
+    run = db.get(MatrixRun, item.run_id, options=(load_only(MatrixRun.stop_requested),))
     return digest(jsonable_encoder({'item': s.item_view(item), 'attempt': item.attempt_id, 'stop': run.stop_requested,
                    'renewals': [flash.view(db, r) for r in flash.rows(db, item.id)]}))
 
