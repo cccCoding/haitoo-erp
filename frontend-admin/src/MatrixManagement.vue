@@ -37,12 +37,15 @@ const stats=ref<any>({current:{},summary:{},by_member:[],daily:[]})
 const filteredDevices=computed(()=>devices.value.filter(d=>!deviceUser.value||String(d.user_id)===String(deviceUser.value)))
 const filterDevices=computed(()=>devices.value.filter(d=>!filters.value.user_id||String(d.user_id)===String(filters.value.user_id)))
 const maxDaily=computed(()=>Math.max(1,...stats.value.daily.map((d:any)=>d.total)))
+const environmentExecutions=computed(()=>stats.value.summary.environment_executions)
 const cards=computed(()=>[
  {name:'授权成员',value:display(stats.value.current.authorized_members),hint:'公司当前授权人数'},
  {name:'在线设备',value:`${stats.value.current.online_devices??'—'} / ${stats.value.current.devices??'—'}`,hint:'当前在线 / 未撤销设备'},
  {name:'环境 / 店铺',value:`${stats.value.current.environments??'—'} / ${stats.value.current.shops??'—'}`,hint:'店铺按身份去重'},
  {name:'运行次数',value:display(stats.value.summary.total),hint:'所选日期内创建的运行'},
- {name:'运行成功率',value:percent(stats.value.summary.success_rate),hint:'成功 / 已结束，不含取消'},
+ {name:'环境执行成功率',value:percent(environmentExecutions.value?.success_rate),hint:environmentExecutions.value
+   ? `共 ${environmentExecutions.value.total} 次执行 · 成功 ${environmentExecutions.value.successes} / 已结束 ${environmentExecutions.value.completed}`
+   : '成功 / 已结束，不含取消'},
  {name:'期内待人工',value:display(stats.value.summary.awaiting_attention),hint:'所选日期内的当前状态'},
 ])
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
@@ -252,8 +255,26 @@ defineExpose({refresh})
         <p v-else class="mm-empty">{{loading?'正在统计…':statsLoaded?'所选日期暂无运行记录':'请查询统计数据'}}</p>
       </section>
       <section class="panel mm-panel">
-        <div class="mm-section-title"><h2>成员执行统计</h2><small>成功率按成功 /（成功 + 失败 + 部分成功）计算；取消不计入分母</small></div>
-        <div class="mm-table-wrap"><table><thead><tr><th>成员</th><th>运行次数</th><th>排队中</th><th>执行中</th><th>成功</th><th>失败</th><th>部分成功</th><th>待人工</th><th>已取消</th><th>成功率</th></tr></thead><tbody><tr v-for="m in stats.by_member" :key="m.user_id"><td><button type="button" class="mm-member-link" :aria-label="`查看 ${m.name} 的用户视角`" @click="openMemberView(m.user_id)">{{m.name}}</button></td><td><button class="mm-member-link" @click="openRuns('',m.user_id)">{{m.total}}</button></td><td><button class="mm-member-link" @click="openRuns('queued',m.user_id)">{{m.queued}}</button></td><td><button class="mm-member-link" @click="openRuns('running',m.user_id)">{{m.running}}</button></td><td><button class="mm-member-link" @click="openRuns('succeeded',m.user_id)">{{m.succeeded}}</button></td><td><button class="mm-member-link" @click="openRuns('failed',m.user_id)">{{m.failed}}</button></td><td><button class="mm-member-link" @click="openRuns('partial_success',m.user_id)">{{m.partial_success}}</button></td><td><button class="mm-member-link" @click="openRuns('awaiting_attention',m.user_id)">{{m.awaiting_attention}}</button></td><td><button class="mm-member-link" @click="openRuns('cancelled',m.user_id)">{{m.cancelled}}</button></td><td>{{percent(m.success_rate)}}</td></tr><tr v-if="!stats.by_member.length"><td colspan="10" class="mm-empty">暂无符合筛选条件的运行</td></tr></tbody></table></div>
+        <div class="mm-section-title"><h2>成员执行统计</h2><small>成功率按环境执行计算，采集部分成功计入成功，取消不计入分母。</small></div>
+        <div class="mm-table-wrap"><table>
+          <thead><tr><th>成员</th><th>运行次数</th><th>排队中</th><th>执行中</th><th>运行成功</th><th>运行失败</th><th>部分成功</th><th>待人工</th><th>已取消</th><th>环境执行次数</th><th>环境执行成功率</th></tr></thead>
+          <tbody>
+            <tr v-for="m in stats.by_member" :key="m.user_id">
+              <td><button type="button" class="mm-member-link" :aria-label="`查看 ${m.name} 的用户视角`" @click="openMemberView(m.user_id)">{{m.name}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('',m.user_id)">{{m.total}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('queued',m.user_id)">{{m.queued}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('running',m.user_id)">{{m.running}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('succeeded',m.user_id)">{{m.succeeded}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('failed',m.user_id)">{{m.failed}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('partial_success',m.user_id)">{{m.partial_success}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('awaiting_attention',m.user_id)">{{m.awaiting_attention}}</button></td>
+              <td><button class="mm-member-link" @click="openRuns('cancelled',m.user_id)">{{m.cancelled}}</button></td>
+              <td>{{display(m.environment_executions?.total)}}</td>
+              <td>{{percent(m.environment_executions?.success_rate)}} <small v-if="m.environment_executions?.completed">（{{m.environment_executions.successes}} / {{m.environment_executions.completed}}）</small></td>
+            </tr>
+            <tr v-if="!stats.by_member.length"><td colspan="11" class="mm-empty">暂无符合筛选条件的运行</td></tr>
+          </tbody>
+        </table></div>
       </section>
     </template>
     <template v-else-if="tab==='devices'">

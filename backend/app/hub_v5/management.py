@@ -4,13 +4,13 @@ from types import SimpleNamespace
 from typing import Literal
 from datetime import date, datetime, time, timedelta
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select, func, or_
+from sqlalchemy import case, select, func, or_
 from ..database import get_db
 from ..models import User, Role, HubAgent, Company
 from ..security import current_user, create_matrix_view_token
 from .api import matrix_admin, config as matrix_config, set_connection as set_device_connection, device_command as run_device_command
 from .installers import installers_impl, installer_download, installer_download_url
-from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment, MatrixShop, MatrixEvent, MatrixAttempt, MatrixPlan, MatrixPlanVersion, MatrixFire
+from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment, MatrixShop, MatrixEvent, MatrixAttempt, MatrixPlan, MatrixPlanVersion, MatrixFire, MatrixCollection
 from .schemas import MemberPermissionInput, ConnectionInput, DeviceCommand
 from . import service as s, permissions
 
@@ -130,17 +130,43 @@ def statistics_payload(db, actor, start=None, end=None, user_id=None, agent_id=N
     if user_id:query=query.where(MatrixRun.owner_id==user_id)
     if agent_id:query=query.where(MatrixRun.agent_id==agent_id)
     if task:query=query.where(MatrixRun.frozen['config']['tasks'].contains(task))
+    collection_quality = select(MatrixCollection.quality).where(
+        MatrixCollection.item_id == MatrixItem.id, MatrixCollection.company_id == actor.company_id,
+        MatrixCollection.status == "committed",
+    ).order_by(MatrixCollection.id.desc()).limit(1).scalar_subquery()
+    environment_query = query.with_only_columns(
+        MatrixRun.owner_id, MatrixItem.status, MatrixItem.collection_status, MatrixRun.frozen['config']['tasks'],
+        case(((MatrixItem.status == "partial_success") & (MatrixItem.collection_status == "committed"), collection_quality)),
+    ).select_from(MatrixRun).join(MatrixItem, MatrixItem.run_id == MatrixRun.id).where(MatrixItem.company_id == actor.company_id)
     if site:
         env_site=func.coalesce(MatrixEnvironment.override_site,MatrixEnvironment.observed_site)
+        site_filter = env_site.is_(None) if site == "unknown" else env_site == site
         ids=select(MatrixItem.run_id).join(MatrixEnvironment,MatrixEnvironment.id==MatrixItem.environment_id).where(MatrixItem.company_id==actor.company_id,
-            env_site.is_(None) if site=="unknown" else env_site==site)
+            site_filter)
         query=query.where(MatrixRun.id.in_(ids))
+        environment_query = environment_query.join(MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(site_filter)
     statuses=Counter();by_member=defaultdict(Counter);by_day=defaultdict(Counter)
     for uid,status,created in db.execute(query.with_only_columns(MatrixRun.owner_id,MatrixRun.status,MatrixRun.created_at).execution_options(yield_per=1000)):
         statuses[status]+=1;by_member[uid][status]+=1;by_day[(created+timedelta(hours=8)).date().isoformat()][status]+=1
+    environment_statuses = Counter()
+    environments_by_member = defaultdict(Counter)
+    for uid, status, collection_status, tasks, quality in db.execute(environment_query.execution_options(yield_per=1000)):
+        # 组合任务可能因上品或续期失败而部分成功，只有采集本身部分成功时才计入。
+        if (status == "partial_success" and task in ("", "shop.collect") and collection_status == "committed"
+                and (tasks == ["shop.collect"] or ("shop.collect" in (tasks or []) and (quality or {}).get("optional_errors")))):
+            status = "succeeded"
+        environment_statuses[status] += 1
+        environments_by_member[uid][status] += 1
+
     def totals(counts):
         completed=counts['succeeded']+counts['failed']+counts['partial_success']
         return {**{status:counts[status] for status in (*s.ACTIVE,*s.TERMINAL)},"total":sum(counts.values()),"success_rate":counts['succeeded']/completed if completed else None}
+
+    def environment_totals(counts):
+        successes = counts['succeeded']
+        completed = successes + counts['failed'] + counts['partial_success']
+        return {"total": sum(counts.values()), "successes": successes, "completed": completed,
+                "success_rate": successes / completed if completed else None}
     agent_query=select(HubAgent).where(HubAgent.company_id==actor.company_id,HubAgent.is_active.is_(True))
     if user_id:agent_query=agent_query.where(HubAgent.user_id==user_id)
     if agent_id:agent_query=agent_query.where(HubAgent.id==agent_id)
@@ -155,10 +181,11 @@ def statistics_payload(db, actor, start=None, end=None, user_id=None, agent_id=N
     if user_id:people_query=people_query.where(User.id==user_id)
     people=list(db.scalars(people_query))
     names={u.id:u.name for u in people}
-    return {"start":start,"end":end,"summary":totals(statuses),
+    return {"start":start,"end":end,"summary":{**totals(statuses), "environment_executions": environment_totals(environment_statuses)},
         "current":{"authorized_members":sum(permissions.access(db,u)['enabled'] for u in people),"devices":len(current_agents),
             "online_devices":sum(bool(a.last_seen_at and a.last_seen_at>s.utcnow()-timedelta(seconds=45)) for a in current_agents),"environments":env_count,"shops":shop_count},
-        "by_member":[{"user_id":uid,"name":names.get(uid,"已移除成员"),**totals(counts)} for uid,counts in sorted(by_member.items())],
+        "by_member":[{"user_id":uid,"name":names.get(uid,"已移除成员"),**totals(counts),
+                      "environment_executions": environment_totals(environments_by_member[uid])} for uid,counts in sorted(by_member.items())],
         "daily":[{"date":(start+timedelta(days=n)).isoformat(),**totals(by_day[(start+timedelta(days=n)).isoformat()])} for n in range((end-start).days+1)]}
 
 

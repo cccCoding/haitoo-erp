@@ -1,12 +1,13 @@
 """平台公司矩阵开关、跨公司矩阵管理边界与公司端只读边界。"""
 import unittest
+from datetime import datetime
 
 from sqlalchemy import select
 
 from app import main
 from app.hub_v5.api import router
 from app.hub_v5.management import platform_router
-from app.hub_v5.models import MatrixCompany, MatrixAudit, MatrixCommand, MatrixMemberPermission
+from app.hub_v5.models import MatrixCompany, MatrixAudit, MatrixCommand, MatrixMemberPermission, MatrixCollection, MatrixEnvironment, MatrixItem, MatrixRun
 from app.hub_v5 import service
 from app.models import HubAgent, User, Role
 from app.security import create_access_token
@@ -93,6 +94,53 @@ class AdminMatrixConfigTests(SupplyFixture, unittest.TestCase):
             self.assertEqual(self.request('GET', '/admin/matrix/companies/1/statistics', uid=uid).status_code, 403)
         self.assertEqual(self.request('GET', '/admin/matrix/companies/999/members', uid=8).status_code, 404)
         self.assertEqual(self.request('GET', '/admin/matrix/companies/999/statistics', uid=8).status_code, 404)
+
+    def test_statistics_count_each_environment_and_credit_partial_collection(self):
+        collect = 'shop.collect'
+        listing = 'listing.catalog'
+        with self.sessions() as db:
+            db.add_all([MatrixEnvironment(id=env_id, company_id=1, hub_identity='test-team',
+                                         name=f'环境 {env_id}', container_code=str(env_id), observed_site=site)
+                        for env_id, site in ((101, 'MY'), (102, 'ID'), (103, 'MY'))])
+            for run_id, owner, status, tasks in (
+                (1, 1, 'partial_success', [collect]), (2, 2, 'partial_success', [listing, collect]),
+                (3, 2, 'partial_success', [listing]), (4, 1, 'running', [collect]),
+            ):
+                db.add(MatrixRun(id=run_id, company_id=1, owner_id=owner, agent_id=owner, plan_revision=1,
+                                 idempotency_key=str(run_id), request_hash='test', frozen={'config': {'tasks': tasks}},
+                                 status=status, created_at=datetime(2026, 11, 22, 16, 30)))
+            for item_id, run_id, owner, env_id, status, collection_status in (
+                (1, 1, 1, 101, 'partial_success', 'committed'), (2, 1, 1, 102, 'succeeded', 'committed'),
+                (3, 2, 2, 101, 'partial_success', 'committed'), (4, 2, 2, 102, 'partial_success', 'committed'),
+                (5, 2, 2, 103, 'partial_success', 'validation_failed'), (6, 3, 2, 101, 'partial_success', 'not_requested'),
+                (7, 4, 1, 101, 'cancelled', 'not_requested'), (8, 4, 1, 103, 'running', 'not_requested'),
+            ):
+                db.add(MatrixItem(id=item_id, company_id=1, run_id=run_id, environment_id=env_id,
+                                  agent_id=owner, status=status, collection_status=collection_status))
+            for snapshot_id, item_id, errors in ((1, 3, ['metrics']), (2, 4, ['metrics']), (3, 4, [])):
+                db.add(MatrixCollection(id=snapshot_id, company_id=1, item_id=item_id, shop_id=1,
+                                        content_hash=str(snapshot_id), part_count=1, header={}, status='committed',
+                                        quality={'optional_errors': errors}))
+            db.commit()
+
+        url = '/admin/matrix/companies/1/statistics?start=2026-11-23&end=2026-11-23'
+        response = self.request('GET', url, uid=8)
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data['summary']['total'], 4)
+        self.assertEqual(data['summary']['environment_executions'],
+                         {'total': 8, 'successes': 3, 'completed': 6, 'success_rate': 0.5})
+        self.assertEqual(data['by_member'][0]['environment_executions'],
+                         {'total': 4, 'successes': 2, 'completed': 2, 'success_rate': 1})
+        for filters, expected in (
+            ('&site=ID', {'total': 2, 'successes': 1, 'completed': 2, 'success_rate': 0.5}),
+            ('&task=listing.catalog', {'total': 4, 'successes': 0, 'completed': 4, 'success_rate': 0}),
+            ('&task=shop.collect&user_id=1', {'total': 4, 'successes': 2, 'completed': 2, 'success_rate': 1}),
+            ('&site=unknown', {'total': 0, 'successes': 0, 'completed': 0, 'success_rate': None}),
+        ):
+            with self.subTest(filters=filters):
+                filtered = self.request('GET', url + filters, uid=8).json()
+                self.assertEqual(filtered['summary']['environment_executions'], expected)
 
     def test_old_listing_flag_no_longer_blocks_enabled_company(self):
         with self.sessions() as db:
