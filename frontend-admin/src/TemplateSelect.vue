@@ -29,14 +29,14 @@ const options = computed(() => [
 </template>
 
 <style scoped>
-.template-select{position:relative;width:100%;min-width:0;max-width:100%;margin-top:7px;--template-primary:var(--admin-primary,#7054e7);--template-border:var(--admin-border,#e2dff0);--template-text:var(--admin-text,#25233a);--template-muted:var(--admin-muted,#9892a7);--template-soft:var(--admin-primary-soft,#f3efff)}
+.template-select{position:relative;width:100%;min-width:0;max-width:100%;margin-top:7px;--template-primary:var(--admin-primary,var(--erp-primary));--template-border:var(--admin-border,var(--erp-control-border));--template-text:var(--admin-text,var(--erp-text));--template-muted:var(--admin-muted,var(--erp-muted));--template-soft:var(--admin-primary-soft,var(--erp-primary-soft))}
 .template-select.is-open{z-index:30}
 .template-select :deep(.search-select-trigger){display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:var(--admin-control-height,38px);margin:0;padding:9px 11px;border:1px solid var(--template-border);border-radius:8px;background:#fff;color:var(--template-text);font:inherit;font-size:13px;font-weight:600;text-align:left;cursor:pointer}
 .template-select :deep(.search-select-trigger:focus-visible),.template-select.is-open :deep(.search-select-trigger){outline:none;border-color:var(--template-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--template-primary) 13%,transparent)}
 .template-select :deep(.search-select-trigger:disabled){opacity:.6;cursor:not-allowed}
 .template-select :deep(.search-select-value){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .template-select :deep(.search-select-value.is-placeholder),.template-select :deep(.search-select-caret){color:var(--template-muted)}
-.template-select :deep(.search-select-panel){position:absolute;z-index:30;top:calc(100% + 6px);left:0;right:0;min-width:0;padding:10px;border:1px solid var(--template-border);border-radius:12px;background:#fff;box-shadow:0 14px 36px #30295424}
+.template-select :deep(.search-select-panel){position:absolute;z-index:30;top:calc(100% + 6px);left:0;right:0;min-width:0;padding:10px;border:1px solid var(--template-border);border-radius:12px;background:#fff;box-shadow:0 14px 36px rgb(var(--erp-shadow-rgb) / 14.1%)}
 .template-select :deep(.search-select-search input){display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;height:auto;min-height:38px;margin:0;padding:9px 11px;border:1px solid var(--template-border);border-radius:8px;background:#fff;color:var(--template-text);font:inherit;font-size:13px}
 .template-select :deep(.search-select-search input:focus){outline:none;border-color:var(--template-primary)}
 .template-select :deep(.search-select-list){max-height:240px;margin:8px 0 0;padding:0;overflow:auto;list-style:none}

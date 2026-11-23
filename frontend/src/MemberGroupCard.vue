@@ -51,27 +51,27 @@ const sortedMembers = computed(() => [...props.members].sort((a, b) =>
 </template>
 
 <style scoped>
-.member-group-card{display:flex;align-items:flex-start;min-width:0;background:#fff;border:1px solid #ebe9f3;border-radius:12px;overflow:hidden}
+.member-group-card{display:flex;align-items:flex-start;min-width:0;background:#fff;border:1px solid var(--erp-border);border-radius:12px;overflow:hidden}
 .member-group-summary{display:block;flex:1;min-width:0;padding:16px;text-align:left;cursor:pointer}
-.member-group-summary:focus-visible{outline:2px solid #7054e7;outline-offset:-3px;border-radius:12px}
+.member-group-summary:focus-visible{outline:2px solid var(--erp-primary);outline-offset:-3px;border-radius:12px}
 .member-group-title{display:block;margin-bottom:6px;font-size:15px;font-weight:700;overflow-wrap:anywhere}
-.member-group-overview{display:block;color:#817d8f;font-size:12px;line-height:1.5}
-.member-group-view{display:block;margin-top:10px;color:#6c52ca;font-size:12px}
-.member-group-actions{display:flex;gap:10px;flex-shrink:0;padding:18px 16px 0 0;white-space:nowrap}.member-group-actions button{padding:0;color:#5d42d4;font-size:12px}.member-group-actions .negative{color:#bd6546}
+.member-group-overview{display:block;color:var(--erp-muted);font-size:12px;line-height:1.5}
+.member-group-view{display:block;margin-top:10px;color:var(--erp-primary);font-size:12px}
+.member-group-actions{display:flex;gap:10px;flex-shrink:0;padding:18px 16px 0 0;white-space:nowrap}.member-group-actions button{padding:0;color:var(--erp-primary);font-size:12px}.member-group-actions .negative{color:#bd6546}
 .member-group-backdrop{z-index:30;padding:16px}
 .member-group-dialog{display:flex;flex-direction:column;width:min(900px,100%);max-height:calc(100dvh - 32px);min-width:0}
 .member-group-dialog-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px}
-.member-group-dialog-heading h2{overflow-wrap:anywhere;font-size:20px}.member-group-dialog-heading p{margin:8px 0 0;color:#817d8f;font-size:13px}
-.member-group-close{flex-shrink:0;padding:0 4px;font-size:25px;line-height:1;color:#817d8f}
-.member-group-table-wrap{min-height:0;overflow:auto;border:1px solid #ebe9f3;border-radius:10px}
+.member-group-dialog-heading h2{overflow-wrap:anywhere;font-size:20px}.member-group-dialog-heading p{margin:8px 0 0;color:var(--erp-muted);font-size:13px}
+.member-group-close{flex-shrink:0;padding:0 4px;font-size:25px;line-height:1;color:var(--erp-muted)}
+.member-group-table-wrap{min-height:0;overflow:auto;border:1px solid var(--erp-border);border-radius:10px}
 .member-group-table-wrap table{width:100%;min-width:640px;border-collapse:collapse;font-size:13px;text-align:left}
-.member-group-table-wrap th{position:sticky;top:0;background:#faf9fc;color:#817d8f;font-size:12px;white-space:nowrap}
-.member-group-table-wrap th,.member-group-table-wrap td{padding:14px 16px;border-bottom:1px solid #eeeaf5;vertical-align:middle}
+.member-group-table-wrap th{position:sticky;top:0;background:var(--erp-surface-subtle);color:var(--erp-muted);font-size:12px;white-space:nowrap}
+.member-group-table-wrap th,.member-group-table-wrap td{padding:14px 16px;border-bottom:1px solid var(--erp-border);vertical-align:middle}
 .member-group-table-wrap tbody tr:last-child td{border-bottom:0}
 .member-group-table-wrap td:first-child{min-width:140px;overflow-wrap:anywhere}
-.member-group-leader{display:inline-block;margin-left:7px;font-size:11px;padding:2px 5px;border-radius:5px;color:#6546ce;background:#f0eaff;white-space:nowrap}
+.member-group-leader{display:inline-block;margin-left:7px;font-size:11px;padding:2px 5px;border-radius:5px;color:var(--erp-primary);background:var(--erp-primary-soft);white-space:nowrap}
 .member-group-email{max-width:280px;overflow-wrap:anywhere}
 .member-group-status{display:inline-block;padding:3px 6px;border-radius:5px;background:#eaf4ff;color:#2772bf;font-size:11px;white-space:nowrap}.member-group-status.inactive{background:#fff2df;color:#ad7017}
-.member-group-empty{padding:30px!important;color:#817d8f;text-align:center}
+.member-group-empty{padding:30px!important;color:var(--erp-muted);text-align:center}
 @media(max-width:600px){.member-group-dialog{padding:20px}.member-group-dialog-heading h2{font-size:18px}}
 </style>

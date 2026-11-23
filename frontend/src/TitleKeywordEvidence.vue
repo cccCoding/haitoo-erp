@@ -34,5 +34,5 @@ onUnmounted(()=>{revision++})
 </template>
 
 <style scoped>
-.keyword-evidence-list{display:grid;gap:16px;min-width:0}.keyword-evidence-scroll{overflow:auto;max-height:40vh}.keyword-evidence-scroll article{border-bottom:1px solid #eee;padding:12px 0;overflow-wrap:anywhere}.keyword-evidence-scroll p{margin:6px 0;line-height:1.6}.keyword-evidence-scroll small{color:#81788d}.keyword-evidence-note{white-space:pre-wrap}.keyword-evidence-list>p{margin:0}
+.keyword-evidence-list{display:grid;gap:16px;min-width:0}.keyword-evidence-scroll{overflow:auto;max-height:40vh}.keyword-evidence-scroll article{border-bottom:1px solid #eee;padding:12px 0;overflow-wrap:anywhere}.keyword-evidence-scroll p{margin:6px 0;line-height:1.6}.keyword-evidence-scroll small{color:var(--erp-muted)}.keyword-evidence-note{white-space:pre-wrap}.keyword-evidence-list>p{margin:0}
 </style>

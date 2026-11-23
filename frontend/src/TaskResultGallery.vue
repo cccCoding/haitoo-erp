@@ -58,19 +58,19 @@ function imageUrl(url:string) { return /^https?:\/\//i.test(url) ? url : `${impo
 </template>
 <style scoped>
 .result-review-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:12px 0;font-size:13px}
-.result-review-table-wrap{max-height:55vh;overflow:auto;border:1px solid #e8e3f0;border-radius:10px}
+.result-review-table-wrap{max-height:55vh;overflow:auto;border:1px solid var(--erp-border);border-radius:10px}
 .result-review-table{width:100%;min-width:720px;border-collapse:collapse;font-size:13px;text-align:left}
-.result-review-table th{position:sticky;top:0;z-index:1;background:#faf9fc;color:#817b91;font-size:12px;white-space:nowrap}
-.result-review-table th,.result-review-table td{padding:12px 14px;border-bottom:1px solid #eeeaf5;vertical-align:middle}
+.result-review-table th{position:sticky;top:0;z-index:1;background:var(--erp-surface-subtle);color:var(--erp-muted);font-size:12px;white-space:nowrap}
+.result-review-table th,.result-review-table td{padding:12px 14px;border-bottom:1px solid var(--erp-border);vertical-align:middle}
 .result-review-table tbody tr:last-child td{border-bottom:0}
-.result-review-table tr.selected{background:#f8f5ff}.result-review-table tr.rejected{background:#fff8fa}
+.result-review-table tr.selected{background:var(--erp-primary-soft)}.result-review-table tr.rejected{background:#fff8fa}
 .result-review-table .result-select-cell{width:48px;text-align:center;padding-left:12px;padding-right:12px}
-.result-select-cell input{width:16px;height:16px;margin:0;accent-color:#7054e7;cursor:pointer}
-.result-preview{display:block;width:76px;height:90px;padding:0;border:1px solid #ebe7f1;border-radius:7px;background:white;overflow:hidden}
+.result-select-cell input{width:16px;height:16px;margin:0;accent-color:var(--erp-primary);cursor:pointer}
+.result-preview{display:block;width:76px;height:90px;padding:0;border:1px solid var(--erp-border);border-radius:7px;background:white;overflow:hidden}
 .result-preview img{display:block;width:100%;height:100%;object-fit:contain}
 .result-task-cell{font-weight:600;white-space:nowrap}
-.result-quality-status{display:inline-block;padding:4px 7px;border-radius:6px;background:#f0edf5;color:#817b91;font-size:12px;white-space:nowrap}.result-quality-status.rejected{background:#fce7ec;color:#c53e5b;font-weight:600}
-.result-review-info{min-width:150px;overflow-wrap:anywhere}.result-review-info small{display:block;margin-top:5px;font-size:12px;color:#817b91}
+.result-quality-status{display:inline-block;padding:4px 7px;border-radius:6px;background:var(--erp-fill);color:var(--erp-muted);font-size:12px;white-space:nowrap}.result-quality-status.rejected{background:#fce7ec;color:#c53e5b;font-weight:600}
+.result-review-info{min-width:150px;overflow-wrap:anywhere}.result-review-info small{display:block;margin-top:5px;font-size:12px;color:var(--erp-muted)}
 .result-review-actions{white-space:nowrap}.result-review-actions button{padding:8px 0;font-size:12px}.result-review-actions button:disabled{cursor:wait;opacity:.6}
-.result-review-table .result-review-empty{padding:36px;text-align:center;color:#817b91}
+.result-review-table .result-review-empty{padding:36px;text-align:center;color:var(--erp-muted)}
 </style>

@@ -271,7 +271,7 @@ defineExpose({refresh})
 .mm-tabs button{width:auto;margin:0 0 -1px;padding:0 2px;min-height:42px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--admin-muted);font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
 .mm-tabs button:hover{color:var(--admin-primary)}
 .mm-tabs button.active{border-bottom-color:var(--admin-primary);color:var(--admin-primary);font-weight:600}
-.mm-issue-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;margin-left:6px;padding:0 6px;border-radius:10px;background:#eff6ff;color:var(--admin-primary);font-size:11px;font-variant-numeric:tabular-nums}
+.mm-issue-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;margin-left:6px;padding:0 6px;border-radius:10px;background:var(--admin-primary-soft);color:var(--admin-primary);font-size:11px;font-variant-numeric:tabular-nums}
 .mm-issue-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:16px 20px;margin-bottom:16px}
 .mm-issue-summary h2{margin:0;font-size:16px}.mm-issue-summary h2 span{margin-left:10px;color:var(--admin-primary);font-size:14px}
 .mm-issue-summary p{margin:8px 0 0;color:var(--admin-muted);font-size:12px;line-height:1.7}.mm-issue-summary p.mm-issue-error{color:#b4233b}
@@ -307,7 +307,7 @@ defineExpose({refresh})
 .mm-chart{display:flex;gap:10px;overflow:auto;padding:22px 20px 16px}
 .mm-chart-day{display:flex;flex:1 0 32px;min-width:32px;flex-direction:column;align-items:center;gap:8px;font-size:10px;color:var(--admin-muted)}
 .mm-chart-track{display:flex;align-items:flex-end;justify-content:center;width:100%;height:100px;border-bottom:1px solid #e6ebf2}
-.mm-chart-track i{display:block;width:26px;max-width:75%;border-radius:4px 4px 0 0;background:#93b4fd}
+.mm-chart-track i{display:block;width:26px;max-width:75%;border-radius:4px 4px 0 0;background:var(--erp-primary-border)}
 .mm-chart-day span{color:var(--admin-primary);font-size:11px}
 .mm-chart-day small{font-size:10px}
 .mm-member-link{width:auto;min-height:28px;margin:0;padding:2px 0;border:0;border-radius:2px;background:transparent;color:var(--admin-primary);font:inherit;text-align:left;cursor:pointer}

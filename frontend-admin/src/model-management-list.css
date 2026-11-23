@@ -7,17 +7,17 @@
 .provider-platform-name { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px; }
 .provider-platform-name b { color: var(--admin-text); font-size: 13px; font-weight: 600; line-height: 1.6; }
 .provider-row code { overflow-wrap: anywhere; color: #475569; font-size: 11px; line-height: 1.7; }
-.provider-row em { flex-shrink: 0; padding: 2px 6px; border: 1px solid #bfdbfe; border-radius: 5px; background: var(--admin-primary-soft); color: var(--admin-primary); font-size: 10px; font-style: normal; line-height: 20px; }
+.provider-row em { flex-shrink: 0; padding: 2px 6px; border: 1px solid var(--erp-primary-border); border-radius: 5px; background: var(--admin-primary-soft); color: var(--admin-primary); font-size: 10px; font-style: normal; line-height: 20px; }
 .provider-enabled span { display: inline-block; padding: 4px 8px; border-radius: 5px; font-size: 11px; font-weight: 500; }
 .provider-enabled .ok { background: #effaf4; }
 .provider-enabled .bad { background: #fff1f2; }
 .provider-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .provider-row-actions button { min-height: 34px; padding: 6px 10px; font-size: 11px; }
-.provider-row-actions .primary { border-color: #bfdbfe; background: var(--admin-primary-soft); color: var(--admin-primary); }
-.provider-row-actions .primary:hover { background: #dbeafe; color: var(--admin-primary-hover); }
+.provider-row-actions .primary { border-color: var(--erp-primary-border); background: var(--admin-primary-soft); color: var(--admin-primary); }
+.provider-row-actions .primary:hover { background: var(--admin-primary-soft); color: var(--admin-primary-hover); }
 .provider-modal { width: min(560px,100%); }
 .modal-field-grid { display: grid; grid-template-columns: 1fr; }
-.modal-tip { margin-top: 20px; padding: 14px 16px; border: 1px solid #bfdbfe; border-radius: 8px; background: var(--admin-primary-soft); color: #475569; font-size: 12px; line-height: 1.8; }
+.modal-tip { margin-top: 20px; padding: 14px 16px; border: 1px solid var(--erp-primary-border); border-radius: 8px; background: var(--admin-primary-soft); color: #475569; font-size: 12px; line-height: 1.8; }
 .modal-tip b, .modal-tip span { display: block; }
 .modal-tip b { margin-bottom: 4px; color: #1e40af; font-weight: 600; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--admin-border); }

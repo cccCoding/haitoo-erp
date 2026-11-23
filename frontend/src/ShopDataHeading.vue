@@ -26,16 +26,16 @@ const dialog = ref<HTMLDialogElement | null>(null)
 
 <style scoped>
 .shop-data-heading{display:flex;align-items:center;gap:6px}
-.shop-data-info{display:grid;place-items:center;flex:none;width:24px;height:24px;margin:0;padding:2px;border:0;border-radius:50%;background:transparent;color:#858092;cursor:pointer}
-.shop-data-info:hover{background:#eeeaff;color:#6043d4}
-.shop-data-info:focus-visible{outline:2px solid #6043d4;outline-offset:2px}
+.shop-data-info{display:grid;place-items:center;flex:none;width:24px;height:24px;margin:0;padding:2px;border:0;border-radius:50%;background:transparent;color:var(--erp-muted);cursor:pointer}
+.shop-data-info:hover{background:var(--erp-primary-soft);color:var(--erp-primary)}
+.shop-data-info:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
 .shop-data-info svg{width:18px;height:18px}
-.shop-data-help{width:min(420px,calc(100vw - 32px));max-height:calc(100vh - 32px);margin:auto;padding:0;border:0;border-radius:16px;background:#fff;color:#25233a;box-shadow:0 20px 60px #25233a33;overflow:auto}
-.shop-data-help::backdrop{background:#16132966}
+.shop-data-help{width:min(420px,calc(100vw - 32px));max-height:calc(100vh - 32px);margin:auto;padding:0;border:0;border-radius:16px;background:#fff;color:var(--erp-text);box-shadow:0 20px 60px rgb(var(--erp-shadow-rgb) / 20%);overflow:auto}
+.shop-data-help::backdrop{background:rgb(var(--erp-shadow-rgb) / 40%)}
 .shop-data-help section{position:relative;padding:28px}
 .shop-data-help h2{margin:0 28px 18px 0;font-size:18px}
-.shop-data-help p{margin:12px 0 0;font-size:14px;line-height:1.7;color:#6d687c}
-.shop-data-help .shop-data-format{padding:10px 12px;border-radius:8px;background:#f5f2ff;color:#6043d4;font-weight:600}
-.shop-data-help-close{position:absolute;top:14px;right:14px;width:28px;height:28px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:#858092;font-size:24px;line-height:1;cursor:pointer}
-.shop-data-help-close:hover{background:#eeeaff;color:#6043d4}
+.shop-data-help p{margin:12px 0 0;font-size:14px;line-height:1.7;color:var(--erp-text-secondary)}
+.shop-data-help .shop-data-format{padding:10px 12px;border-radius:8px;background:var(--erp-surface-subtle);color:var(--erp-primary);font-weight:600}
+.shop-data-help-close{position:absolute;top:14px;right:14px;width:28px;height:28px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:var(--erp-muted);font-size:24px;line-height:1;cursor:pointer}
+.shop-data-help-close:hover{background:var(--erp-primary-soft);color:var(--erp-primary)}
 </style>

@@ -18,5 +18,5 @@ const site = ref<TitleSite>('MY')
 </template>
 
 <style scoped>
-.title-site-picker{display:flex;align-items:center;gap:12px;margin:0;font-size:14px;white-space:nowrap}.title-site-picker select{width:auto;max-width:100%;padding:9px 12px;border:1px solid #e2dcf0;border-radius:8px;background:white;font:inherit;color:#302844}
+.title-site-picker{display:flex;align-items:center;gap:12px;margin:0;font-size:14px;white-space:nowrap}.title-site-picker select{width:auto;max-width:100%;padding:9px 12px;border:1px solid var(--erp-control-border);border-radius:8px;background:white;font:inherit;color:var(--erp-text)}
 </style>

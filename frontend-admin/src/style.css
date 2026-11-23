@@ -1,13 +1,15 @@
-/* Admin 基础规范：页面样式使用这些变量，避免逐页添加颜色和尺寸。 */
+@import '../../frontend/src/theme.css';
+
+/* 管理端复用 ERP 配色，并保留独立的导航和布局。 */
 :root {
-  --admin-primary: #2563eb;
-  --admin-primary-hover: #1d4ed8;
-  --admin-primary-soft: #eff6ff;
-  --admin-text: #17243b;
-  --admin-muted: #64748b;
-  --admin-border: #e2e8f0;
-  --admin-canvas: #f5f7fb;
-  --admin-surface: #fff;
+  --admin-primary: var(--erp-primary);
+  --admin-primary-hover: var(--erp-primary-hover);
+  --admin-primary-soft: var(--erp-primary-soft);
+  --admin-text: var(--erp-text);
+  --admin-muted: var(--erp-muted);
+  --admin-border: var(--erp-border);
+  --admin-canvas: var(--erp-canvas);
+  --admin-surface: var(--erp-surface);
   --admin-radius: 12px;
   --admin-control-height: 40px;
   font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
@@ -24,12 +26,12 @@ button, input, select { font: inherit; }
 button { border: 0; cursor: pointer; }
 button, a, input, select, summary { transition: background-color .15s, border-color .15s, box-shadow .15s; }
 button:disabled, input:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
-button:focus-visible, a:focus-visible, summary:focus-visible { outline: 3px solid #93b4fd; outline-offset: 3px; }
+button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--admin-primary); outline-offset: 3px; }
 input:not([type=checkbox]), select {
-  min-height: var(--admin-control-height); border: 1px solid #cbd5e1;
+  min-height: var(--admin-control-height); border: 1px solid var(--erp-control-border);
   border-radius: 8px; background: var(--admin-surface); color: var(--admin-text);
 }
-input:not([type=checkbox]):focus, select:focus { outline: 0; border-color: var(--admin-primary); box-shadow: 0 0 0 3px #2563eb1a; }
+input:not([type=checkbox]):focus, select:focus { outline: 0; border-color: var(--admin-primary); box-shadow: var(--erp-focus-shadow); }
 input[type=checkbox] { accent-color: var(--admin-primary); }
 #app { min-height: 100vh; display: flex; flex-direction: column; }
 .primary, .refresh, .secondary {
@@ -39,8 +41,8 @@ input[type=checkbox] { accent-color: var(--admin-primary); }
 }
 .primary { border: 1px solid var(--admin-primary); background: var(--admin-primary); color: white; }
 .primary:hover:not(:disabled) { background: var(--admin-primary-hover); border-color: var(--admin-primary-hover); }
-.refresh, .secondary { border: 1px solid #cbd5e1; background: white; color: #475569; }
-.refresh:hover:not(:disabled), .secondary:hover:not(:disabled) { border-color: #94a3b8; background: #f8fafc; color: var(--admin-text); }
+.refresh, .secondary { border: 1px solid var(--erp-control-border); background: var(--admin-surface); color: var(--erp-text-secondary); }
+.refresh:hover:not(:disabled), .secondary:hover:not(:disabled) { border-color: var(--erp-primary-border); background: var(--erp-primary-tint); color: var(--admin-primary-hover); }
 .compact { min-height: 38px; }
 .eyebrow { margin: 0 0 5px; color: var(--admin-muted); font-size: 10px; font-weight: 600; letter-spacing: .12em; }
 .error { color: #b4233b; }
@@ -49,7 +51,7 @@ input[type=checkbox] { accent-color: var(--admin-primary); }
 .bad { color: #b4233b; }
 
 /* 登录与应用外壳 */
-.login-page { flex: 1; display: grid; place-items: center; padding: 40px 20px; background: var(--admin-canvas); }
+.login-page { flex: 1; display: grid; place-items: center; padding: 40px 20px; background: radial-gradient(circle at 50% 0, var(--admin-primary-soft), transparent 40%), var(--admin-canvas); }
 .login-card { width: min(420px, 100%); padding: 36px; background: white; border: 1px solid var(--admin-border); border-radius: 16px; box-shadow: 0 12px 40px #17243b08; }
 .mark, .brand img { display: block; width: 34px; height: 34px; flex-shrink: 0; object-fit: contain; }
 .login-card .eyebrow { margin-top: 24px; }
@@ -66,7 +68,8 @@ input[type=checkbox] { accent-color: var(--admin-primary); }
 nav { display: grid; gap: 6px; }
 nav a { display: block; padding: 11px 14px; border-radius: 8px; color: #bac6d8; text-decoration: none; font-size: 13px; font-weight: 500; }
 nav a:hover { background: #ffffff0a; color: white; }
-nav a.active { background: var(--admin-primary); color: #fff; box-shadow: 0 4px 14px #2563eb40; font-weight: 600; }
+nav a.active { background: var(--admin-primary); color: #fff; box-shadow: 0 4px 14px color-mix(in srgb, var(--admin-primary) 25%, transparent); font-weight: 600; }
+.shell > aside :focus-visible { outline-color: var(--erp-primary-border); }
 .operator { margin-top: auto; padding: 22px 10px 0; border-top: 1px solid #ffffff14; }
 .operator b, .operator small { display: block; }
 .operator b { font-size: 13px; font-weight: 600; }

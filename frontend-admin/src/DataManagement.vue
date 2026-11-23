@@ -170,7 +170,7 @@ defineExpose({ refresh })
         <p v-else-if="!companyId" class="data-empty">{{companies.length?'请选择公司查看数据。':'暂无公司。'}}</p>
         <p v-else-if="!rows.length && !error" class="data-empty">{{isRanking && !snapshotDate?'该公司暂无榜单快照。':'没有符合筛选条件的数据。'}}</p>
       </div>
-      <footer v-if="tab!=='templates' && tab!=='creative'" class="data-pagination"><span>共 {{total}} 条</span><template v-if="!isShops && !isTop"><label>每页 <select v-model.number="pageSize" :disabled="loading" @change="search"><option v-for="size in [20,50,100,200]" :key="size" :value="size">{{size}}</option></select> 条</label><button class="secondary" :disabled="loading || page<=1" @click="changePage(page-1)">上一页</button><span>第 {{page}} / {{pageCount}} 页</span><button class="secondary" :disabled="loading || page>=pageCount" @click="changePage(page+1)">下一页</button></template></footer>
+      <footer v-if="tab!=='templates' && tab!=='creative'" class="data-pagination"><span><span :class="{ 'data-result-count': !loading && total > 0 }">共 {{total}} 条</span></span><template v-if="!isShops && !isTop"><label>每页 <select v-model.number="pageSize" :disabled="loading" @change="search"><option v-for="size in [20,50,100,200]" :key="size" :value="size">{{size}}</option></select> 条</label><button class="secondary" :disabled="loading || page<=1" @click="changePage(page-1)">上一页</button><span>第 {{page}} / {{pageCount}} 页</span><button class="secondary" :disabled="loading || page>=pageCount" @click="changePage(page+1)">下一页</button></template></footer>
       </div>
     </div>
   </section>
@@ -217,6 +217,7 @@ summary { cursor:pointer; }
 .data-empty { margin:0; padding:44px 24px; color:var(--admin-muted); font-size:13px; text-align:center; }
 .data-pagination { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:12px; padding:18px 24px; color:var(--admin-muted); font-size:12px; }
 .data-pagination > span:first-child { margin-right:auto; }
+.data-result-count { display: inline-block; padding: 3px 8px; border-radius: 6px; background: var(--erp-highlight); color: var(--erp-highlight-text); font-weight: 600; }
 .data-pagination select { min-height:32px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; }
 .data-pagination .secondary { min-height:32px; padding:5px 10px; font-size:12px; }
 .data-preview, .data-orders { width:min(1100px,100%); max-height:calc(100dvh - 48px); overflow:auto; padding:24px; border:1px solid var(--admin-border); border-radius:14px; background:white; box-shadow:0 24px 80px #0f172a26; }

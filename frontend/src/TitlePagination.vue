@@ -18,5 +18,5 @@ const pages = computed(() => Math.max(1, Math.ceil(props.total / props.pageSize)
 </template>
 
 <style scoped>
-.library-pagination{display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:0;flex-wrap:wrap;min-width:0}.library-pagination label{width:auto;display:flex;margin:0;line-height:1.5;align-items:center;gap:6px}.library-pagination>span{white-space:nowrap;line-height:1.5}.library-pagination select{box-sizing:border-box;display:inline-block;width:auto;min-width:76px;margin:0;padding:6px 26px 6px 9px;border:1px solid #e2dcf0;border-radius:7px;font:inherit;background:white;color:#302844}@media(max-width:700px){.library-pagination{justify-content:flex-start;gap:10px}}
+.library-pagination{display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:0;flex-wrap:wrap;min-width:0}.library-pagination label{width:auto;display:flex;margin:0;line-height:1.5;align-items:center;gap:6px}.library-pagination>span{white-space:nowrap;line-height:1.5}.library-pagination select{box-sizing:border-box;display:inline-block;width:auto;min-width:76px;margin:0;padding:6px 26px 6px 9px;border:1px solid var(--erp-control-border);border-radius:7px;font:inherit;background:white;color:var(--erp-text)}@media(max-width:700px){.library-pagination{justify-content:flex-start;gap:10px}}
 </style>

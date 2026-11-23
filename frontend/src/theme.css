@@ -1,0 +1,21 @@
+:root {
+  --erp-primary: #2456e8;
+  --erp-primary-hover: #1844c7;
+  --erp-primary-soft: #e8f0ff;
+  --erp-primary-tint: #f2f6ff;
+  --erp-primary-border: #bdcff6;
+  --erp-highlight: #d8f477;
+  --erp-highlight-text: #253414;
+
+  --erp-text: #17243b;
+  --erp-text-secondary: #475569;
+  --erp-muted: #5b687c;
+  --erp-canvas: #f5f7fb;
+  --erp-surface: #fff;
+  --erp-surface-subtle: #f8fafc;
+  --erp-fill: #edf1f6;
+  --erp-border: #e2e8f0;
+  --erp-control-border: #cbd5e1;
+  --erp-shadow-rgb: 23 36 59;
+  --erp-focus-shadow: 0 0 0 3px color-mix(in srgb, var(--erp-primary) 14%, transparent);
+}

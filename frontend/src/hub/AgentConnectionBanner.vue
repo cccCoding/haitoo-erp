@@ -104,8 +104,8 @@ onUnmounted(() => {
 .local-agent-status.is-ready{color:#28765f}.local-agent-status.is-ready i{background:#20a278}
 .local-agent-status.is-legacy,.local-agent-status.is-unreachable{color:#996b24}.local-agent-status.is-legacy i,.local-agent-status.is-unreachable i{background:#cc943a}
 .local-agent .local-agent-recheck{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;min-height:0;margin:0;padding:5px;border:0;border-radius:6px;background:transparent;color:#8891a0}
-.local-agent-recheck svg{width:16px;height:16px}.local-agent .local-agent-recheck:hover{background:#eeedf6;color:#6043d4}
-.local-agent button:focus-visible{outline:2px solid #7256e7;outline-offset:2px}.local-agent button:disabled{opacity:.5;cursor:default}
+.local-agent-recheck svg{width:16px;height:16px}.local-agent .local-agent-recheck:hover{background:var(--erp-fill);color:var(--erp-primary)}
+.local-agent button:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}.local-agent button:disabled{opacity:.5;cursor:default}
 .local-agent-notice{margin:12px 0 0;padding:12px 14px;border:1px solid #f0dfc4;border-radius:8px;background:#fffbf3;color:#94652d;font-size:12px}
 .local-agent-installers{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}.local-agent-installers strong{font-size:12px;font-weight:600}
 .local-agent-installers button{width:auto;min-height:30px;margin:0;padding:5px 10px;border:1px solid #e7cfac;border-radius:6px;background:#fff;color:inherit;font:inherit;cursor:pointer}

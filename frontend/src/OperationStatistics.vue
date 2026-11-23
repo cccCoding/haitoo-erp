@@ -21,10 +21,10 @@ const pendingMembers = ref<number[]>([])
 const memberRequests = new Map<number, AbortController>()
 const visibleMetrics = ref<Record<Metric, boolean>>({ adopted_count: true, download_count: false })
 const metrics: { key: Metric; label: string; color: string }[] = [
-  { key: 'adopted_count', label: '已采用', color: '#7152dc' },
+  { key: 'adopted_count', label: '已采用', color: 'var(--erp-primary)' },
   { key: 'download_count', label: '下载', color: '#209f97' },
 ]
-const colors = ['#7152dc', '#209f97', '#d97706', '#d34575', '#287ac0', '#738824', '#aa4cbd', '#896046']
+const colors = ['var(--erp-primary)', '#209f97', '#d97706', '#d34575', '#287ac0', '#738824', '#aa4cbd', '#896046']
 const roles: Record<string, string> = { company_admin:'管理员', member:'普通运营', team_leader:'运营组长', designer:'普通美工', design_leader:'美工组长' }
 let controller: AbortController | undefined
 function abortMembers() {
@@ -164,7 +164,7 @@ onBeforeUnmount(() => { controller?.abort(); abortMembers(); resizeObserver?.dis
           <div ref="plot" class="chart-plot" @pointerleave="hoveredIndex=null">
             <svg :viewBox="`0 0 ${chartWidth} 320`" role="img" tabindex="0" :aria-label="`${chartTitle}，左右方向键查看每日数据，Esc 关闭提示`" :aria-describedby="hoveredIndex!==null ? 'statistics-tooltip' : undefined" @pointermove="inspectChart" @pointerdown="inspectChart" @focus="!loading && activeMetrics.length && rows.length && (hoveredIndex=0)" @blur="hoveredIndex=null" @keydown="inspectWithKeyboard">
               <defs><pattern id="statistics-download-pattern" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="white" opacity=".45"/></pattern></defs>
-              <g v-for="tick in [0,1,2,3,4]" :key="tick"><line :x1="plotLeft" :x2="plotRight" :y1="y(maxValue*tick/4)" :y2="y(maxValue*tick/4)" stroke="#eceaf3"/><text :x="plotLeft-10" :y="y(maxValue*tick/4)+4" text-anchor="end">{{maxValue*tick/4}}</text></g>
+              <g v-for="tick in [0,1,2,3,4]" :key="tick"><line :x1="plotLeft" :x2="plotRight" :y1="y(maxValue*tick/4)" :y2="y(maxValue*tick/4)" stroke="var(--erp-border)"/><text :x="plotLeft-10" :y="y(maxValue*tick/4)+4" text-anchor="end">{{maxValue*tick/4}}</text></g>
               <template v-if="!loading && isSingleDay">
                 <g v-for="(item,index) in series" :key="item.id" :data-series="item.id">
                   <g v-for="(metric,metricIndex) in activeMetrics" :key="metric.key" :data-metric="metric.key">
@@ -175,7 +175,7 @@ onBeforeUnmount(() => { controller?.abort(); abortMembers(); resizeObserver?.dis
                 </g>
               </template>
               <template v-else-if="!loading">
-                <line v-if="hoveredIndex!==null" :x1="x(hoveredIndex)" :x2="x(hoveredIndex)" :y1="plotTop" :y2="plotBottom" stroke="#b8afd2" stroke-dasharray="4 4"/>
+                <line v-if="hoveredIndex!==null" :x1="x(hoveredIndex)" :x2="x(hoveredIndex)" :y1="plotTop" :y2="plotBottom" stroke="var(--erp-primary-border)" stroke-dasharray="4 4"/>
                 <g v-for="item in series" :key="item.id" :data-series="item.id"><g v-for="metric in activeMetrics" :key="metric.key" :data-metric="metric.key"><polyline :points="points(item.daily,metric.key)" fill="none" :stroke="lineColor(item,metric.key)" stroke-width="2.5" :stroke-dasharray="metric.key==='download_count' ? '7 5' : undefined"/><circle v-for="(row,index) in item.daily" :key="row.date" :cx="x(index)" :cy="y(row[metric.key])" :r="hoveredIndex===index ? 5 : rows.length>15 ? 2 : 3" :fill="lineColor(item,metric.key)"/></g></g>
                 <template v-for="(row,index) in rows" :key="row.date"><text v-if="index===0 || index===rows.length-1 || index%Math.max(1,Math.ceil(rows.length/(chartWidth<450 ? 4 : 6)))===0 && index<rows.length-2" :x="x(index)" y="296" text-anchor="middle">{{row.date.slice(5)}}</text></template>
               </template>
@@ -207,84 +207,84 @@ onBeforeUnmount(() => { controller?.abort(); abortMembers(); resizeObserver?.dis
 .operation-statistics{width:100%;min-width:0}
 .statistics-filters,.period-control,.period-options{display:flex;align-items:center;gap:12px}
 .statistics-filters{justify-content:space-between;margin-bottom:20px}
-.period-control>span{font-size:13px;color:#655e76;white-space:nowrap}
-.period-options{gap:4px;padding:4px;border:1px solid #e7e3f2;border-radius:11px;background:#fff}
-.period-options button{padding:8px 14px;border-radius:7px;font-size:13px;white-space:nowrap;color:#6f687e}
-.period-options button[aria-pressed=true]{background:#eee9ff;color:#6041ca;font-weight:700}
+.period-control>span{font-size:13px;color:var(--erp-text-secondary);white-space:nowrap}
+.period-options{gap:4px;padding:4px;border:1px solid var(--erp-border);border-radius:11px;background:#fff}
+.period-options button{padding:8px 14px;border-radius:7px;font-size:13px;white-space:nowrap;color:var(--erp-text-secondary)}
+.period-options button[aria-pressed=true]{background:var(--erp-primary-soft);color:var(--erp-primary);font-weight:700}
 .refresh-button{font-size:13px;white-space:nowrap}
-.statistics-overview{display:grid;grid-template-columns:minmax(140px,.65fr) repeat(2,minmax(0,1fr));gap:24px;margin-bottom:20px;padding:22px 24px;background:#fff;border:1px solid #ebe9f3;border-radius:14px}
+.statistics-overview{display:grid;grid-template-columns:minmax(140px,.65fr) repeat(2,minmax(0,1fr));gap:24px;margin-bottom:20px;padding:22px 24px;background:#fff;border:1px solid var(--erp-border);border-radius:14px}
 .overview-label{display:flex;flex-direction:column;justify-content:center;gap:8px}
 .overview-label strong{font-size:15px}
-.overview-label small,.overview-metric span,.overview-metric small{color:#817b91;font-size:12px}
-.overview-metric{border-left:1px solid #eeebf5;padding-left:24px}
+.overview-label small,.overview-metric span,.overview-metric small{color:var(--erp-muted);font-size:12px}
+.overview-metric{border-left:1px solid var(--erp-border);padding-left:24px}
 .overview-metric span,.overview-metric small{display:block;line-height:1.6}
-.overview-metric strong{display:block;color:#493292;font-size:30px;margin:4px 0}
+.overview-metric strong{display:block;color:var(--erp-primary-hover);font-size:30px;margin:4px 0}
 .statistics-workspace{display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:20px;align-items:start}
-.statistics-chart,.statistics-members{min-width:0;border:1px solid #ebe9f3;border-radius:14px;background:#fff}
+.statistics-chart,.statistics-members{min-width:0;border:1px solid var(--erp-border);border-radius:14px;background:#fff}
 .statistics-chart{padding:24px}
 .chart-heading,.members-heading{display:flex;justify-content:space-between;gap:12px;align-items:center}
 h2{font-size:17px;margin:0}
-.chart-heading p{margin:7px 0 0;color:#817b91;font-size:12px}
+.chart-heading p{margin:7px 0 0;color:var(--erp-muted);font-size:12px}
 .statistics-legend{display:flex;gap:8px;flex-shrink:0}
-.statistics-legend button{display:inline-flex;align-items:center;gap:6px;padding:7px 9px;border:1px solid #d8d0ef;border-radius:8px;color:#5f48b6;background:#f6f3ff;font-size:12px}
-.statistics-legend button.muted{border-color:#e7e3ed;color:#888191;background:#fff}
+.statistics-legend button{display:inline-flex;align-items:center;gap:6px;padding:7px 9px;border:1px solid var(--erp-primary-border);border-radius:8px;color:var(--erp-primary);background:var(--erp-surface-subtle);font-size:12px}
+.statistics-legend button.muted{border-color:var(--erp-border);color:var(--erp-muted);background:#fff}
 .statistics-legend button.muted .legend-line{opacity:.35}
 .legend-line{width:18px;border-top:3px solid currentColor}
 .legend-line.dashed{border-top-style:dashed}
 .chart-plot{position:relative;margin-top:16px}
 .chart-plot svg{display:block;width:100%;height:320px;touch-action:pan-y;outline-offset:3px}
-.chart-plot text{font-size:11px;fill:#817b91}
-.chart-message{position:absolute;inset:0;display:grid;place-items:center;padding:24px;background:#ffffffd9;color:#817b91;text-align:center;font-size:13px;pointer-events:none}
-.chart-tooltip{position:absolute;right:12px;top:8px;max-width:calc(100% - 24px);max-height:235px;overflow:auto;padding:12px;background:#fff;border:1px solid #e2dcef;border-radius:10px;box-shadow:0 8px 25px #3929601f;font-size:12px}
+.chart-plot text{font-size:11px;fill:var(--erp-muted)}
+.chart-message{position:absolute;inset:0;display:grid;place-items:center;padding:24px;background:#ffffffd9;color:var(--erp-muted);text-align:center;font-size:13px;pointer-events:none}
+.chart-tooltip{position:absolute;right:12px;top:8px;max-width:calc(100% - 24px);max-height:235px;overflow:auto;padding:12px;background:#fff;border:1px solid var(--erp-control-border);border-radius:10px;box-shadow:0 8px 25px rgb(var(--erp-shadow-rgb) / 12.2%);font-size:12px}
 .chart-tooltip>strong{font-size:12px}
 .chart-tooltip table{margin-top:7px}
 .chart-tooltip td,.chart-tooltip th{padding:7px 9px}
 .chart-tooltip td:first-child{max-width:140px;overflow-wrap:anywhere}
 .chart-tooltip th:not(:first-child),.chart-tooltip td:not(:first-child){text-align:right}
-.chart-selection{border-top:1px solid #eeebf5;padding-top:14px;min-height:48px;font-size:12px;color:#817b91}
+.chart-selection{border-top:1px solid var(--erp-border);padding-top:14px;min-height:48px;font-size:12px;color:var(--erp-muted)}
 .statistics-comparison{display:flex;flex-wrap:wrap;gap:7px}
-.statistics-comparison button{display:inline-flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid #e6e0f3;border-radius:7px;font-size:12px;color:#514662;background:#faf9fd}
-.statistics-comparison .clear-members{border:0;background:none;color:#7051ce}
-.statistics-comparison small{color:#817b91}
+.statistics-comparison button{display:inline-flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--erp-control-border);border-radius:7px;font-size:12px;color:var(--erp-text-secondary);background:var(--erp-surface-subtle)}
+.statistics-comparison .clear-members{border:0;background:none;color:var(--erp-primary)}
+.statistics-comparison small{color:var(--erp-muted)}
 .statistics-comparison button>span:last-child{font-size:16px;line-height:1}
 .member-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex-shrink:0;margin-right:5px}
 .statistics-comparison .member-dot{margin:0}
-.chart-hint{font-size:11px;color:#817b91;margin:12px 0 16px;line-height:1.7}
+.chart-hint{font-size:11px;color:var(--erp-muted);margin:12px 0 16px;line-height:1.7}
 .statistics-members{padding-top:20px;overflow:hidden}
 .members-heading,.statistics-members>.statistics-note{margin-left:18px;margin-right:18px}
-.members-heading>span{font-size:12px;color:#817b91}
-.statistics-note{font-size:12px;color:#817b91;line-height:1.8}
+.members-heading>span{font-size:12px;color:var(--erp-muted)}
+.statistics-note{font-size:12px;color:var(--erp-muted);line-height:1.8}
 .statistics-members>.statistics-note{margin-top:8px;margin-bottom:14px}
-.member-search{display:block;width:calc(100% - 36px);margin:0 18px 16px;padding:10px 12px;border:1px solid #e3deee;border-radius:8px;font-size:13px;background:#fcfbfe;min-width:0}
+.member-search{display:block;width:calc(100% - 36px);margin:0 18px 16px;padding:10px 12px;border:1px solid var(--erp-control-border);border-radius:8px;font-size:13px;background:var(--erp-surface-subtle);min-width:0}
 .members-scroll{max-height:350px;overflow:auto;scrollbar-gutter:stable}
 .members-scroll thead{position:sticky;top:0;z-index:1}
 .members-scroll th:first-child{width:60%}
 .members-scroll th,.members-scroll td{padding:13px 14px}
 .members-scroll th:not(:first-child),.members-scroll td:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
 .members-scroll th button{padding:0;white-space:nowrap;font-size:12px}
-.members-scroll th button[aria-pressed=true]{color:#6041ca}
+.members-scroll th button[aria-pressed=true]{color:var(--erp-primary)}
 .members-scroll tbody tr{cursor:pointer}
-.members-scroll tbody tr:hover{background:#faf8ff}
-.members-scroll .selected{background:#f5f1ff}
+.members-scroll tbody tr:hover{background:var(--erp-surface-subtle)}
+.members-scroll .selected{background:var(--erp-primary-soft)}
 .member-label{display:flex;align-items:center;gap:9px;cursor:pointer}
-.member-label input{width:15px;height:15px;flex-shrink:0;margin:0;accent-color:#7152dc;cursor:pointer}
+.member-label input{width:15px;height:15px;flex-shrink:0;margin:0;accent-color:var(--erp-primary);cursor:pointer}
 .member-label>span{min-width:0}
-.member-name{display:flex;align-items:center;overflow-wrap:anywhere;font-size:13px;color:#443b55}
-.member-label small{display:block;font-size:10px;color:#817b91;margin:5px 0 0 13px;line-height:1.5}
-.member-loading{display:block;font-size:11px;color:#817b91;margin:6px 0 0 24px}
+.member-name{display:flex;align-items:center;overflow-wrap:anywhere;font-size:13px;color:var(--erp-text)}
+.member-label small{display:block;font-size:10px;color:var(--erp-muted);margin:5px 0 0 13px;line-height:1.5}
+.member-loading{display:block;font-size:11px;color:var(--erp-muted);margin:6px 0 0 24px}
 .member-error{font-size:11px;color:#c1445b;margin:6px 0 0 24px;line-height:1.6}
-.member-error button{color:#7152dc;text-decoration:underline;padding:3px 5px}
-.members-footer{padding:14px 18px;border-top:1px solid #eeebf5;font-size:11px;color:#817b91;line-height:1.7}
+.member-error button{color:var(--erp-primary);text-decoration:underline;padding:3px 5px}
+.members-footer{padding:14px 18px;border-top:1px solid var(--erp-border);font-size:11px;color:var(--erp-muted);line-height:1.7}
 table{width:100%;border-collapse:collapse;font-size:12px}
-td,th{padding:12px;text-align:left;border-bottom:1px solid #eeeaf6}
-th{color:#817b91;background:#faf9fc;font-weight:500;white-space:nowrap}
+td,th{padding:12px;text-align:left;border-bottom:1px solid var(--erp-border)}
+th{color:var(--erp-muted);background:var(--erp-surface-subtle);font-weight:500;white-space:nowrap}
 .statistics-detail{overflow-x:auto;max-height:320px}
 .statistics-detail td{white-space:nowrap}
-summary{cursor:pointer;color:#6d50cc;font-size:12px}
-.statistics-empty{text-align:center!important;color:#817b91;padding:36px 12px!important;cursor:default}
+summary{cursor:pointer;color:var(--erp-primary);font-size:12px}
+.statistics-empty{text-align:center!important;color:var(--erp-muted);padding:36px 12px!important;cursor:default}
 .history-note{margin:16px 0 0}
-.initial-loading{padding:80px 20px;text-align:center;color:#817b91}
-button:focus-visible,input:focus-visible,svg:focus-visible{outline:2px solid #7152dc;outline-offset:3px}
+.initial-loading{padding:80px 20px;text-align:center;color:var(--erp-muted)}
+button:focus-visible,input:focus-visible,svg:focus-visible{outline:2px solid var(--erp-primary);outline-offset:3px}
 @media(max-width:1100px){.statistics-workspace{grid-template-columns:minmax(0,1fr) 310px;gap:14px}.statistics-chart{padding:20px 16px}.chart-heading{align-items:flex-start;flex-direction:column}.statistics-overview{gap:16px;padding:20px}.overview-metric{padding-left:16px}}
 @media(max-width:850px){.statistics-workspace{grid-template-columns:minmax(0,1fr)}.statistics-members{order:-1}.members-scroll{max-height:220px}.statistics-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-label{grid-column:1/-1;flex-direction:row;justify-content:space-between;align-items:center}.overview-metric{padding:0;border:0}.statistics-filters{align-items:flex-start;gap:12px}.period-control{align-items:flex-start;flex-direction:column;gap:8px}}
 @media(max-width:500px){.operation-statistics{padding:20px 14px}.statistics-filters{flex-wrap:wrap}.period-options{gap:0;width:100%}.period-control{width:100%}.period-options button{flex:1;padding:8px 10px}.refresh-button{margin-left:auto}.statistics-overview{padding:16px;gap:14px}.overview-metric strong{font-size:26px}.overview-metric small{font-size:10px}.statistics-chart{padding:18px 12px}.chart-heading{gap:12px}.chart-tooltip{right:4px;max-width:calc(100% - 8px)}.chart-plot svg{height:320px}}
