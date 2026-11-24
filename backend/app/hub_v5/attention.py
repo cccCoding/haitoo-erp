@@ -209,13 +209,15 @@ def settle(db, item, run):
         item.result = {**item.result, 'flash_sale': summary}
     listing_done = 'listing.catalog' not in tasks or item.submission == 'confirmed'
     collect_done = 'shop.collect' not in tasks or item.collection_status == 'committed'
+    reports_done = not item.result.get('collect_reports') or (
+        item.result.get('order_sync') and item.result.get('settlement_sync', {}).get('complete'))
     flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
     rejected = bool(item.result.get('listing', {}).get('rejected'))
     optional_errors = any(c.quality.get('optional_errors') for c in db.scalars(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.status == 'committed'))) if 'shop.collect' in tasks else False
     completed_any = item.submission == 'confirmed' or item.collection_status == 'committed' or any(r.stage == 'published' for r in rows)
     if waiting or item.submission in {'request_sent', 'unknown'}:
         item.status = 'awaiting_attention'
-    elif listing_done and collect_done and flash_done:
+    elif listing_done and collect_done and flash_done and reports_done:
         failures = rejected or flash.has_failures(db, item.id) or optional_errors
         item.status = ('partial_success' if completed_any else 'failed') if failures else 'succeeded'
         if rows and all(r.stage in {'cancelled', 'skipped'} for r in rows) and not completed_any: item.status = 'cancelled'

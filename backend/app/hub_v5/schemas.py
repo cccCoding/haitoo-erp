@@ -8,6 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, StringConstrai
 
 ShopType = Literal["cross_border", "local"]
 StrategyKey = Literal["MY", "MY:local"]
+SETTLEMENT_TASK = "shop.settlements.collect"
+ORDERS_TASK = "shop.orders.collect"
+REPORTS_TASK = "shop.reports.collect"
+COLLECTION_REPORTS_CAPABILITY = "shop.collect.reports"
 
 
 class Input(BaseModel):
@@ -35,7 +39,7 @@ class Heartbeat(Input):
     hub_identity: str | None = Field(default=None, min_length=1, max_length=120)
     hub_connected: bool
     local_paused: bool = False
-    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect", "attention.check"], list[Literal["MY", "ID", "MY:local"]]] = Field(default_factory=dict)
+    capabilities: dict[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect", "attention.check", "shop.settlements.collect", "shop.orders.collect", "shop.reports.collect", "shop.collect.reports"], list[Literal["MY", "ID", "MY:local"]]] = Field(default_factory=dict)
     my_local_pilot_environment: str | None = Field(default=None, min_length=1, max_length=120)
     update_state: dict = Field(default_factory=dict)
 
@@ -208,6 +212,18 @@ class ManualPreviewInput(PreviewInput):
 class RunInput(Input):
     preview_token: str = Field(min_length=20, max_length=100)
     expected_revision: int = Field(ge=1)
+
+
+class SettlementPreviewInput(ManualPreviewInput):
+    tasks: list[Literal["shop.settlements.collect"]] = Field(default_factory=lambda: [SETTLEMENT_TASK], min_length=1, max_length=1)
+
+
+class OrdersPreviewInput(ManualPreviewInput):
+    tasks: list[Literal["shop.orders.collect"]] = Field(default_factory=lambda: [ORDERS_TASK], min_length=1, max_length=1)
+
+
+class ReportsPreviewInput(ManualPreviewInput):
+    tasks: list[Literal["shop.reports.collect"]] = Field(default_factory=lambda: [REPORTS_TASK], min_length=1, max_length=1)
 
 
 class ManualRunsInput(Input):

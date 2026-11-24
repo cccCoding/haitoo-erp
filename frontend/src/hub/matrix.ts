@@ -161,6 +161,12 @@ export function runEnvironmentScope(items:{environment_name?:string|null;contain
 }
 
 Object.assign(statusLabels,{flash_scan:'扫描商家秒杀活动',flash_pending:'待处理',flash_prepared:'续期数据已准备',flash_terminate_intent:'准备终止',flash_terminated:'旧活动已终止',flash_copy_intent:'准备复制',flash_draft_confirmed:'草稿已确认',flash_publish_intent:'准备发布',flash_created:'新活动已创建，正在核对',flash_published:'新活动已发布',flash_unknown:'结果待核对',flash_failed:'续期失败',flash_skipped:'已跳过',flash_cancelled:'已取消',flash_attention:'待核对活动',flash_resolved:'人工核对完成'})
+Object.assign(statusLabels,{
+ opening_statements:'打开结算单',exporting_settlements:'请求导出',waiting_settlement_export:'等待报表生成',
+ downloading_settlement_export:'下载报表',saving_settlement_export:'导入报表','settlements.batch_saved':'结算报表已保存',
+ opening_order_export:'打开管理订单',exporting_orders:'导出全部订单',downloading_orders:'下载订单报表',
+ saving_orders:'保存订单','orders.saved':'订单报表已保存',
+})
 
 export function listingSummary(listing:any):string {
  if(!listing)return ''
@@ -173,7 +179,8 @@ export function listingSummary(listing:any):string {
 
 const taskNames:Record<string,string>={
  'listing.catalog':'自动上品','promotion.flash_sale.renew':'秒杀续期',
- 'promotion.flash_sale.collect':'同步秒杀活动','shop.collect':'店铺采集',
+ 'promotion.flash_sale.collect':'同步秒杀活动','shop.collect':'店铺采集','shop.settlements.collect':'同步结算单',
+ 'shop.orders.collect':'同步订单','shop.reports.collect':'同步订单和结算单',
 }
 export const historyTaskName=(tasks:string[]=[])=>Object.keys(taskNames).filter(task=>tasks.includes(task)).map(task=>taskNames[task]).join(' + ')||'—'
 

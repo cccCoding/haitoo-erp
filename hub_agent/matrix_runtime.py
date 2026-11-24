@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 import time
 import uuid
 from functools import partial
@@ -17,11 +18,13 @@ from hubstudio import HubstudioClient
 from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
 from error_diagnostics import execution_error, safe_text
-from plugins import tiktok, flash_sales
+from plugins import tiktok, flash_sales, orders, settlements
 from seller_login import SellerLogin
 
 logger=logging.getLogger(__name__)
 MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, 'attention.check'})
+REPORTS_TASK = 'shop.reports.collect'
+COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
 
 
 def digest(value):
@@ -40,6 +43,10 @@ class MatrixRuntime:
         self.last_sync_version=int(time.time())
         self.local_pilot_environment=os.environ.get('HAITOO_MATRIX_MY_LOCAL_PILOT_ENV', '').strip()
         self.typed_shop_profiles=False
+        self.settlement_exports=False
+        self.order_exports=False
+        self.combined_order_exports=False
+        self.collection_reports=False
 
     @property
     def client(self):return self.host.client
@@ -67,9 +74,17 @@ class MatrixRuntime:
         capabilities={task:list(sites) for task,sites in tiktok.CAPABILITIES.items()}
         capabilities[flash_sales.TASK]=['MY']
         capabilities[flash_sales.COLLECT_TASK]=['MY']
+        if self.settlement_exports:
+            capabilities[settlements.TASK]=['MY']
+        if self.order_exports:
+            capabilities[orders.TASK]=['MY']
+        if self.combined_order_exports:
+            capabilities[REPORTS_TASK]=['MY']
+        if self.collection_reports:
+            capabilities[COLLECTION_REPORTS_CAPABILITY]=['MY']
         if self.plugin:
             for task,sites in self.plugin.CAPABILITIES.items():
-                if task=='shop.collect':continue
+                if task in {'shop.collect', settlements.TASK, orders.TASK, REPORTS_TASK, COLLECTION_REPORTS_CAPABILITY}:continue
                 capabilities[task]=sorted((set(capabilities.get(task,[])) | set(sites)) & {'MY'})
         capabilities['attention.check']=['MY']
         if self.typed_shop_profiles:
@@ -99,12 +114,20 @@ class MatrixRuntime:
         try:
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
         except ERPRequestError as error:
-            if error.status != 422 or not self.typed_shop_profiles: raise
+            if error.status != 422 or not (self.typed_shop_profiles or self.settlement_exports or self.order_exports or self.combined_order_exports or self.collection_reports): raise
             self.typed_shop_profiles=False
+            self.settlement_exports=False
+            self.order_exports=False
+            self.combined_order_exports=False
+            self.collection_reports=False
             payload.pop('my_local_pilot_environment', None)
             payload['capabilities']=self.capabilities()
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
         self.typed_shop_profiles=result.get('typed_shop_profiles') is True
+        self.settlement_exports=result.get('settlement_exports') is True
+        self.order_exports=result.get('order_exports') is True
+        self.combined_order_exports=result.get('combined_order_exports') is True
+        self.collection_reports=result.get('collection_reports') is True
         identity=result.get('hub_identity', self.host.config.get('matrix_hub_identity'))
         if identity != self.host.config.get('matrix_hub_identity'):
             self.host.config['matrix_hub_identity']=identity
@@ -188,6 +211,41 @@ class MatrixRuntime:
         await self.progress('validating_collection','分片上传完成，正在校验商品分页、SKU数量、流量窗口和执行环境' if header.get('collection_kind') in {'product_management','product_analysis'} else '分片上传完成，正在校验完整性、执行环境和数据窗口')
         await self.client.post(self.path(f"collections/{row['id']}/commit"),json=self.credentials())
 
+    async def sync_settlement_reports(self, page, site, login):
+        plan = await self.client.post(self.path('settlements/prepare'), json=self.credentials())
+        with tempfile.TemporaryDirectory(prefix='haitoo-settlements-') as directory:
+            destination = Path(directory) / 'settlements.xlsx'
+            for index, window in enumerate(plan['windows'][plan['next_batch']:], plan['next_batch']):
+                await settlements.open_statements(page, site, login, self.check_stop, self.progress)
+                await settlements.download_report(page, window, destination, self.check_stop, self.progress)
+                await self.progress('saving_settlement_export', f"正在导入结算报表 {index+1}/{len(plan['windows'])}")
+                with destination.open('rb') as stream:
+                    await self.client.post(
+                        self.path(f'settlements/batches/{index}'),
+                        data=self.credentials(),
+                        files={'file': (destination.name, stream, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+                    )
+                destination.unlink()
+
+    async def sync_orders_report(self, page, site, login):
+        with tempfile.TemporaryDirectory(prefix='haitoo-orders-') as directory:
+            source = Path(directory) / 'original.csv'
+            retained = Path(directory) / 'orders.csv'
+            await orders.download_orders(page, site, login, source, self.check_stop, self.progress)
+            await asyncio.to_thread(orders.retain_order_fields, source, retained)
+            await self.progress('saving_orders', '正在保存订单、SKU 和状态')
+            with retained.open('rb') as stream:
+                await self.client.post(self.path('orders/report'), data=self.credentials(),
+                                       files={'file': (retained.name, stream, 'text/csv')})
+
+    async def sync_order_and_settlement_reports(self, page, site, login, result):
+        if not result.get('order_sync'):
+            await self.check_stop()
+            await self.sync_orders_report(page, site, login)
+        if not result.get('settlement_sync', {}).get('complete'):
+            await self.check_stop()
+            await self.sync_settlement_reports(page, site, login)
+
     async def run_next(self):
         if not self.enabled or self.host.state.get('matrix_paused'):return False
         if await self.run_attention():return True
@@ -217,13 +275,21 @@ class MatrixRuntime:
             return False
 
     async def execute(self):
-        claim=self.claim;item=claim['item'];tasks=claim['tasks'];submitted=False;listing_confirmed=False;collection_committed=False
+        claim=self.claim;item=claim['item'];tasks=claim['tasks'];submitted=False;listing_confirmed=False
+        collection_committed = item.get('collection_status') == 'committed'
+        collect_reports = 'shop.collect' in tasks and item['result'].get('collect_reports') is True
+        settlement_only = tasks == [settlements.TASK]
+        orders_only = tasks == [orders.TASK]
+        both_reports = tasks == [REPORTS_TASK]
+        report_only = settlement_only or orders_only or both_reports
         journal_path=self.journal();journal=json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
         try:
             if item['result'].get('retransmit_only'):
                 if not journal.get('collection'):raise RuntimeError('本机没有固定采集包，不能重传；请在原设备核对')
                 await self.upload_collection(journal['collection']);collection_committed=True
                 status='succeeded' if 'listing.catalog' not in tasks or item['submission']=='confirmed' else 'partial_success'
+                if collect_reports and not (item['result'].get('order_sync') and item['result'].get('settlement_sync', {}).get('complete')):
+                    status = 'partial_success'
                 await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':'仅重传原采集包完成'})
                 return
             environment=claim['environment']
@@ -239,9 +305,25 @@ class MatrixRuntime:
             async with async_playwright() as playwright:
                 browser=await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
                 if not browser.contexts:raise RuntimeError('HubStudio 浏览器没有可用上下文，请检查目标环境是否已关闭或断开')
+                download_session = None
+                collection_report_phase = False
                 page=await browser.contexts[0].new_page();keep=False
                 try:
                     site=claim['environment']['site']
+                    if report_only:
+                        download_session = await browser.new_browser_cdp_session()
+                        login = SellerLogin(hub, environment['container_code'], self.attempt_login)
+                        if both_reports:
+                            await self.sync_order_and_settlement_reports(page, site, login, item['result'])
+                        elif orders_only:
+                            await self.sync_orders_report(page, site, login)
+                        else:
+                            await self.check_stop()
+                            await self.sync_settlement_reports(page, site, login)
+                        await self.client.post(self.path('report'), json={
+                            **self.credentials(), 'status': 'succeeded', 'message': '报表同步完成',
+                        })
+                        return
                     # 按任务、站点固定适配器；插件未覆盖的采集站点使用内置实现。
                     adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site,**profile_args)
                     collector=self.adapter('shop.collect',site,**profile_args) if 'shop.collect' in tasks else None
@@ -338,11 +420,24 @@ class MatrixRuntime:
                         journal={**journal,'identity':identity,'collection':package};atomic(journal_path,journal)
                         await self.progress('uploading','采集完成，正在校验并提交固定数据包')
                         await self.upload_collection(package);collection_committed=True
+                    if collect_reports:
+                        await self.check_stop()
+                        collection_report_phase = True
+                        download_session = await browser.new_browser_cdp_session()
+                        await self.sync_order_and_settlement_reports(page, site, login_session, item['result'])
                     await self.client.post(self.path('report'),json={**self.credentials(),'status':'succeeded','message':'全部必需步骤及数据确认完成'})
                 except BaseException:
-                    keep=True;raise
+                    keep = not (report_only or collection_report_phase)
+                    raise
                 finally:
-                    if not keep:await page.close()
+                    try:
+                        if not keep:await page.close()
+                    finally:
+                        if download_session and browser.is_connected():
+                            try:
+                                await download_session.send('Browser.setDownloadBehavior', {'behavior': 'default'})
+                            except Exception:
+                                logger.warning('无法恢复报表任务结束后的浏览器下载处理方式')
                     # async_playwright 上下文退出时断开CDP，不调用浏览器关闭接口。
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise

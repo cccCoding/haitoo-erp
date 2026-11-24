@@ -6,9 +6,9 @@ from typing import Literal
 from uuid import UUID
 from urllib.parse import quote
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
-from fastapi import APIRouter, Depends, Request, Query, Response, HTTPException
+from fastapi import APIRouter, Depends, File, Form, Request, Query, Response, HTTPException, UploadFile
 from sqlalchemy import select, func, or_
 from sqlalchemy.orm import defer
 from ..database import get_db
@@ -16,9 +16,10 @@ from ..security import current_user
 from ..models import HubAgent, HubUploadTask, User, Role, Company
 from .. import hub
 from ..supply_common import digest
+from ..finance_import import MAX_BYTES
 from .models import *
 from .schemas import *
-from . import service as s, collections as c, listing, permissions
+from . import service as s, collections as c, listing, orders, permissions, settlements
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
 
@@ -143,7 +144,8 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     conf = config(owner, db)
     return {"paused": device.paused, "hub_identity": device.hub_identity, "permissions": grant,
         "enabled": conf["enabled"] and grant["enabled"], "listing_enabled": conf["listing_enabled"] and grant["listing_enabled"],
-        "typed_shop_profiles": True}
+        "typed_shop_profiles": True, "settlement_exports": True, "order_exports": True, "combined_order_exports": True,
+        "collection_reports": True}
 
 
 @router.put("/agents/{identity}/connection")
@@ -844,6 +846,88 @@ def environment_flash_sales(identity:int,status:Literal["","ongoing","scheduled"
 def sync_flash_sales(identity:int,request:Request,payload:Input,actor=Depends(matrix_user),db=Depends(get_db)):
     from . import flash_sales
     return flash_sales.sync_environment(db,actor,identity,request.headers.get("Idempotency-Key"))
+
+
+@router.get("/environments/{identity}/settlements")
+def store_settlements(identity: int, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
+                      actor=Depends(matrix_user), db=Depends(get_db)):
+    return settlements.list_orders(db, actor, identity, page, page_size)
+
+
+@router.get("/environments/{identity}/orders")
+def store_orders(identity: int, start: date | None = None, end: date | None = None,
+                 order_number: str | None = Query(None, max_length=120),
+                 page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
+                 actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.list_orders(db, actor, identity, start, end, page, page_size, order_number=order_number)
+
+
+@router.post("/environments/{identity}/orders/sync")
+def synchronize_orders(identity: int, request: Request, payload: Input,
+                       actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.start_sync(db, actor, identity, request.headers.get("Idempotency-Key"))
+
+
+@router.post("/environments/{identity}/orders/sync-all")
+def synchronize_order_reports(identity: int, request: Request, payload: Input,
+                              actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.start_report_sync(db, actor, identity, request.headers.get("Idempotency-Key"))
+
+
+def order_csv(file: UploadFile):
+    if not (file.filename or "").lower().endswith(".csv"):
+        s.fail("仅支持订单 CSV 报表", 422)
+    data = file.file.read(orders.MAX_ORDER_BYTES + 1)
+    if len(data) > orders.MAX_ORDER_BYTES:
+        s.fail("订单 CSV 超过 64MB", 422)
+    return data
+
+
+@router.post("/environments/{identity}/orders/import")
+def import_order_file(identity: int, file: UploadFile = File(...), actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.import_file(db, actor, identity, order_csv(file))
+
+
+@router.post("/agent/items/{identity}/orders/report")
+def submit_orders(identity: int, file: UploadFile = File(...),
+                  claim_token: str = Form(..., min_length=20, max_length=100), fencing: int = Form(..., gt=0),
+                  agent=Depends(agent_auth), db=Depends(get_db)):
+    return orders.commit_report(db, agent, identity, AttemptInput(claim_token=claim_token, fencing=fencing), order_csv(file))
+
+
+@router.post("/environments/{identity}/settlements/sync")
+def synchronize_settlements(identity: int, request: Request, payload: Input,
+                            actor=Depends(matrix_user), db=Depends(get_db)):
+    return settlements.start_sync(db, actor, identity, request.headers.get("Idempotency-Key"))
+
+
+def settlement_xlsx(file: UploadFile):
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        s.fail("仅支持 XLSX 文件", 422)
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        s.fail("Excel 文件不能超过 20MB", 422)
+    return data
+
+
+@router.post("/environments/{identity}/settlements/import")
+def import_settlement_file(identity: int, file: UploadFile = File(...),
+                           sheet_name: str | None = Form(None, max_length=31),
+                           actor=Depends(matrix_user), db=Depends(get_db)):
+    return settlements.import_file(db, actor, identity, settlement_xlsx(file), sheet_name)
+
+
+@router.post("/agent/items/{identity}/settlements/prepare")
+def prepare_settlements(identity: int, payload: AttemptInput, agent=Depends(agent_auth), db=Depends(get_db)):
+    return settlements.prepare(db, agent, identity, payload)
+
+
+@router.post("/agent/items/{identity}/settlements/batches/{index}")
+def submit_settlements(identity: int, index: int, file: UploadFile = File(...),
+                       claim_token: str = Form(..., min_length=20, max_length=100), fencing: int = Form(..., gt=0),
+                       agent=Depends(agent_auth), db=Depends(get_db)):
+    return settlements.commit_batch(db, agent, identity, AttemptInput(claim_token=claim_token, fencing=fencing),
+                                    index, settlement_xlsx(file))
 
 
 @router.get('/run-items/{identity}/attention')

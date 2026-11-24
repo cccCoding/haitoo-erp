@@ -3,15 +3,17 @@ import {ref,computed,onMounted,onUnmounted,watch,nextTick} from 'vue'
 import {useRoute,useRouter} from 'vue-router'
 import axios from 'axios'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {operationDisplay,label,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,environmentSyncTargets,sortMatrixRows,runEnvironmentScope,matrixRequestError,needsVerification,verificationItems,runDisplayStatus,shopTypeLabel} from './matrix'
+import {operationDisplay,label,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,environmentSyncTargets,sortMatrixRows,runEnvironmentScope,matrixRequestError,needsVerification,verificationItems,runDisplayStatus,shopTypeLabel,historyTaskName as taskNames} from './matrix'
 import AgentUpdateHelp from './AgentUpdateHelp.vue'
 import {updateRecovery} from './update-recovery'
 import AgentConnectionBanner from './AgentConnectionBanner.vue'
 import MatrixDevices from './MatrixDevices.vue'
 import MatrixRunViewer from './MatrixRunViewer.vue'
 import FlashSalesPanel from './FlashSalesPanel.vue'
+import MatrixOrdersPanel from './MatrixOrdersPanel.vue'
 import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
 const flashItemId=ref<number|null>(null),flashEnvironment=ref<any>(null)
+const orderEnvironment=ref<{id:number;name:string}|null>(null)
 import MatrixRunHistory from './MatrixRunHistory.vue'
 import {createRunViewer,formatRunLogs} from './run-viewer'
 import PlanShopSelect from './PlanShopSelect.vue'
@@ -77,7 +79,6 @@ const historyScope=ref<any>(null),historyRuns=ref<any[]>([]),historyPage=ref(1),
 const runFromHistory=ref(false)
 let historyRequest=0
 let historyTrigger:HTMLElement|null=null
-const taskNames=(tasks:string[])=>['listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect','shop.collect'].filter(task=>tasks.includes(task)).map(task=>({'shop.collect':'店铺采集','listing.catalog':'自动上品','promotion.flash_sale.renew':'秒杀续期','promotion.flash_sale.collect':'同步秒杀活动'}[task])).join(' + ')
 const timeText=(value:string)=>value?new Date(value).toLocaleString('zh-CN'):'—'
 const detail=ref<any>(null),detailPage=ref(1),detailSize=ref(50),detailQ=ref(''),detailTotal=ref(0),shopId=ref<number|null>(null)
 const detailSort=ref('sales_count')
@@ -158,6 +159,7 @@ let generation=0,poll:ReturnType<typeof setInterval>|undefined,disposed=false,po
 async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value='';try{await fn()}catch(e:any){handle(e)}finally{busy.value=false}}
 function handle(e:any){if(axios.isCancel(e))return;if(e.response?.status===401)emit('unauthorized');error.value=matrixRequestError(e)}
 function clearDeviceScope(){
+ orderEnvironment.value=null
  ++generation;++historyRequest;localScopeNeedsRefresh=true;loading.value=false;configLoaded.value=false;viewer.close();rows.value=[];total.value=0;groupOptions.value=[];devices.value=[];operations.value=[];strategies.value=[];catalogs.value=[];plans.value=[];planShops.value=[];runs.value=[];runTotal.value=0;runSummary.value={};activeRun.value=null;stats.value={windows:[]};historyRuns.value=[];historyScope.value=null;selected.value=[];selectedEnvs.clear();allFiltered.value=false;previewData.value=null;executeKey.value='';syncPending.value=[];syncMessage.value='';flashEnvironment.value=null;flashItemId.value=null;detail.value=null;shopId.value=null;page.value=1;runPage.value=1
  if(dialog.value!=='devices')dialog.value=''
 }
@@ -391,7 +393,7 @@ async function checkAccess(){
  const previous=access.value
  const {data}=await api.get('/hub-v5/access',auth());access.value=data;accessLoaded.value=true;emit('access-change',!!data.enabled)
  if(!data.enabled||previous.view_scope!==data.view_scope){selected.value=[];allFiltered.value=false;selectedEnvs.clear();viewer.close();run.value=null;events.value=[];historyRuns.value=[];historyScope.value=null;syncPending.value=[];syncMessage.value='';syncHelp.value=false;dialog.value='';close()}
- if(!data.enabled){devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
+ if(!data.enabled){orderEnvironment.value=null;devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
  return !previous.enabled&&data.enabled
 }
 const canManageRun=(value:any)=>!props.readOnly&&value&&(access.value.is_admin||value.owner_id===props.user.id)
@@ -408,6 +410,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   <div v-else-if="!access.enabled" class="mx-access-state"><h2>尚未获得矩阵使用授权</h2><p>请联系公司管理员，为你的账号启用“使用矩阵”。</p><p v-if="error" class="error">{{error}}</p><button @click="initialize">重新检查授权</button></div>
   <template v-else>
   <FlashSalesPanel v-if="readOnly||localDevice" :key="`${user.id}:${localIdentity}`" :install-uuid="readOnly?undefined:localIdentity" :token="token" :read-only="readOnly" :item-id="flashItemId" :environment="flashEnvironment" :can-manage="!!canManageRun(run)" @close-item="flashItemId=null" @close-store="flashEnvironment=null" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
+  <MatrixOrdersPanel v-if="orderEnvironment" :key="orderEnvironment.id" :install-uuid="readOnly?undefined:localIdentity" :token="token" :read-only="readOnly" :environment="orderEnvironment" @close="orderEnvironment=null" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
   <AgentConnectionBanner :token="token" :read-only="readOnly">
     <template #navigation>
       <nav class="mx-tabs" role="tablist" aria-label="矩阵页面">
@@ -444,7 +447,14 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <tr v-for="row in visibleRows" :key="row.id" :class="{selected:allFiltered||selected.includes(row.id)}"><td v-if="tab==='environments'"><input type="checkbox" :aria-label="`选择环境 ${row.container_code}`" :disabled="busy||loading" :checked="allFiltered||selected.includes(row.id)" @change="toggle(row.id)"/></td><td><b>{{row.name}}</b><small>{{row.container_code}}</small></td><td>{{row.group||'未分组'}}</td><td><span class="mx-tag">{{row.site||'未知'}}</span></td><td>{{shopTypeLabel(row.shop_type)}}</td>
       <template v-if="tab==='environments'"><td>{{row.shop?.name||'待识别'}}<small>{{row.shop?.external_id}}</small></td><td>{{row.account_names.map(accountNameText).join(' / ')||'—'}}</td><td :title="row.snapshot?.observed_at">{{display(row.snapshot?.active)}}</td><td :title="row.snapshot?.orders_total!=null?'管理订单－全部标签页显示数量':row.snapshot?.orders==null?'尚未采集订单数据':`近7天订单：${row.snapshot.window_start} — ${row.snapshot.window_end}`">{{display(row.snapshot?.orders_total ?? row.snapshot?.orders)}}</td><td><span :class="{'mx-activity-normal':row.activity_status==='normal','mx-activity-closed':row.activity_status==='closed'}">{{row.activity_status==='normal'?'正常':row.activity_status==='closed'?'封店':'未检测'}}</span></td><td v-for="cell in row.operationCells" :key="cell.kind" class="mx-operation-cell" :title="cell.title"><span class="mx-state" :class="cell.tone">{{cell.text}}</span><small v-if="cell.detail">{{cell.detail}}</small><small v-if="cell.kind==='collection'&&row.snapshot?.stale">数据超过24小时</small></td></template>
       <template v-else><td>{{display(row.snapshot?.active)}}</td><td>{{display(row.snapshot?.with_views)}}</td><td>{{display(row.snapshot?.zero_views)}}</td><td>{{display(row.snapshot?.impressions)}}</td><td>{{display(row.snapshot?.clicks)}}</td><td>{{percent(row.snapshot?.ctr)}}</td><td :title="row.snapshot?.gmv_scope==='all_products'?'最近30天全部商品GMV':'在售商品已知GMV小计'">{{display(row.snapshot?.gmv)}} {{row.snapshot?.gmv!=null?row.snapshot.currency:''}}</td><td :title="row.snapshot?.sell_through_rate==null?'尚无商品销量数据':'有销量商品数 ÷ 已采集销量的商品数'">{{percent(row.snapshot?.sell_through_rate)}}</td><td>{{display(row.snapshot?.violations_score)}}</td><td>{{row.snapshot?.observed_at?new Date(row.snapshot.observed_at).toLocaleString():'未采集'}}<small v-if="row.snapshot?.stale">已过期</small></td></template>
-      <td class="mx-row-actions"><button v-if="tab==='environments'" @click="openHistory(row)">运行记录</button><button v-else :disabled="!row.shop" @click="showShop(row)">商品明细</button><button v-if="tab!=='environments'" :aria-label="`查看 ${row.name} 的秒杀活动`" @click="flashItemId=null;flashEnvironment=row">秒杀活动</button></td></tr>
+      <td class="mx-row-actions">
+        <button v-if="tab==='environments'" @click="openHistory(row)">运行记录</button>
+        <template v-else>
+          <button :disabled="!row.shop" @click="showShop(row)">商品</button>
+          <button v-if="row.site==='MY'&&row.shop_type==='cross_border'" :aria-label="`查看 ${row.name} 的订单`" @click="orderEnvironment={id:row.id,name:row.name}">订单</button>
+          <button :aria-label="`查看 ${row.name} 的秒杀活动`" @click="flashItemId=null;flashEnvironment=row">秒杀活动</button>
+        </template>
+      </td></tr>
       <tr v-if="!rows.length"><td :colspan="tab==='environments'?13:15" class="mx-empty">{{loading?'正在加载…':localDeviceError||'当前电脑暂无环境，请在设备管理中配置团队并同步环境'}}</td></tr></tbody></table></div>
     <footer class="mx-pagination"><span>共 {{total}} 个环境</span><label>每页 <select v-model.number="size" @change="page=1;loadRows()"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label><button :disabled="page<=1||loading" @click="page--;loadRows()">上一页</button><span>{{page}} / {{pages}}</span><button :disabled="page>=pages||loading" @click="page++;loadRows()">下一页</button></footer>
   </section>

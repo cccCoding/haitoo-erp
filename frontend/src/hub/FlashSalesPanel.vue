@@ -6,6 +6,7 @@ import {display,label} from './matrix'
 import DateTimePicker from '../DateTimePicker.vue'
 import { dateTimeInstant, expiredActivityRange } from '../date-time'
 import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
+import './matrix-drawer.css'
 const props=defineProps<{token:string;installUuid?:string;itemId:number|null;canManage:boolean;readOnly?:boolean;environment?:any|null}>()
 const emit=defineEmits<{'close-item':[];'close-store':[];changed:[];unauthorized:[]}>()
 const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8000'})
@@ -79,9 +80,18 @@ onUnmounted(()=>{disposed=true;++request;++detailRequest;++reminderRequest;if(ti
 
 <template>
 <div v-if="unread>0" class="fs-entry" role="status"><span>{{unreadStores?`${unreadStores} 家店有`:'发现'}} {{unread}} 个已结束秒杀活动待处理</span><button type="button" @click="showReminder">处理已结束活动 →</button></div>
-<Teleport to="body"><div v-if="open" class="modal-backdrop fs-backdrop" @click.self="close"><section v-dialog-focus="{close,busy}" class="modal-card fs-dialog" role="dialog" aria-modal="true" aria-labelledby="flash-title">
-<header><div><span class="fs-eyebrow">{{isDetail?'活动执行记录':isStore?'店铺活动':'跨店铺待处理事项'}}</span><h2 id="flash-title">{{title}}</h2><p v-if="isStore" class="fs-meta">环境编号 {{environment.container_code}} · {{snapshot?`最近完整同步 ${time(snapshot.observed_at)}`:'尚未完整同步'}} · GMT+8</p></div><button type="button" :disabled="busy" aria-label="关闭秒杀活动" @click="close">关闭 ×</button></header>
-<div class="fs-content">
+<Teleport to="body"><div v-if="open" class="modal-backdrop matrix-drawer-backdrop" @click.self="close"><section v-dialog-focus="{close,busy}" class="modal-card fs-dialog" :class="{'matrix-drawer':isStore}" role="dialog" aria-modal="true" aria-labelledby="flash-title">
+<header :class="isStore?'matrix-drawer-header':'fs-header'">
+  <div>
+    <span class="fs-eyebrow">{{isDetail?'活动执行记录':isStore?'店铺活动':'跨店铺待处理事项'}}</span>
+    <h2 id="flash-title">{{title}}</h2>
+    <p v-if="isStore" class="matrix-drawer-meta">
+      环境编号 {{environment.container_code}} · {{snapshot?`最近完整同步 ${time(snapshot.observed_at)}`:'尚未完整同步'}} · GMT+8
+    </p>
+  </div>
+  <button type="button" :class="{'matrix-drawer-close':isStore}" :disabled="busy" aria-label="关闭秒杀活动" @click="close">关闭 ×</button>
+</header>
+<div :class="isStore?'matrix-drawer-content':'fs-content'">
 <p v-if="error" class="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
 <template v-if="isDetail">
 <p>旧活动已结束时，取消处理不会恢复旧活动。未知操作结果须先核对平台，禁止直接重复发布。</p>
@@ -91,24 +101,72 @@ onUnmounted(()=>{disposed=true;++request;++detailRequest;++reminderRequest;if(ti
 </template>
 <template v-else-if="preview"><p>将创建独立续期运行，仅复制本次选择的 {{selected.length}} 个已到期活动，新活动持续 72 小时。</p><p v-for="(message,i) in preview.errors" :key="i" class="error">{{message}}</p><section v-for="b in preview.batches" :key="b.agent_id"><b>设备 #{{b.agent_id}}</b><p>{{b.environments.map((e:any)=>e.name).join('、')}}</p></section><div class="fs-actions"><button :disabled="busy" @click="preview=null">返回选择</button><button class="primary" :disabled="busy||!!preview.errors.length" @click="execute">确认创建续期运行</button></div></template>
 <template v-else>
-<div class="fs-toolbar"><div><p>{{isStore?'仅展示此店铺的商家秒杀活动，平台状态以最近完整同步为准。':'默认查询最近 72 小时内已结束、尚未续期的商家秒杀活动，可调整下方时间范围。默认不勾选活动。'}}</p><small v-if="isStore">同步只读取活动数据；已结束活动须选择并确认后才会续期。</small></div><button v-if="isStore&&!readOnly" class="primary" :disabled="busy||!!syncRunId||!!activeSync" @click="sync">{{syncRunId||activeSync?'正在同步…':'同步秒杀活动'}}</button></div>
+<div :class="isStore?'matrix-drawer-toolbar':'fs-toolbar'"><div class="fs-toolbar-copy"><p>{{isStore?'仅展示此店铺的商家秒杀活动，平台状态以最近完整同步为准。':'默认查询最近 72 小时内已结束、尚未续期的商家秒杀活动，可调整下方时间范围。默认不勾选活动。'}}</p><small v-if="isStore">同步只读取活动数据；已结束活动须选择并确认后才会续期。</small></div><button v-if="isStore&&!readOnly" class="primary matrix-drawer-button" :disabled="busy||!!syncRunId||!!activeSync" @click="sync">{{syncRunId||activeSync?'正在同步…':'同步秒杀活动'}}</button></div>
 <p v-if="activeSync" class="fs-sync" role="status">只读同步 #{{activeSync.run_id}} · {{label(activeSync.stage||activeSync.status)}}，关闭抽屉后继续执行。</p>
 <div v-if="isStore" class="fs-tabs" role="tablist" aria-label="活动状态"><button v-for="[value,name] in statusOptions" :key="value" role="tab" :aria-selected="status===value" :class="{active:status===value}" :disabled="busy" @click="changeStatus(value)">{{name}} <span>{{statusCount(value)}}</span></button></div>
-<form v-if="!isStore||status==='expired'" class="fs-range" @submit.prevent="applyRange"><label>结束时间从<DateTimePicker v-model="start" label="活动结束时间从" :disabled="busy||loading"/></label><label>至<DateTimePicker v-model="end" label="活动结束时间至" :disabled="busy||loading"/></label><button :disabled="busy||loading">查询</button></form>
+<form v-if="!isStore||status==='expired'" class="fs-range" @submit.prevent="applyRange"><label>结束时间从<DateTimePicker v-model="start" label="活动结束时间从" :disabled="busy||loading"/></label><label>至<DateTimePicker v-model="end" label="活动结束时间至" :disabled="busy||loading"/></label><button type="submit" :class="{'matrix-drawer-button':isStore}" :disabled="busy||loading">查询</button></form>
 <div v-if="isStore&&!snapshot&&!loading" class="fs-empty"><b>尚未完整同步秒杀活动</b><p>点击“同步秒杀活动”后，可查看这家店铺的四种状态。未同步的数据不会显示为0。</p></div>
 <div v-else-if="loading&&!activities.length" class="fs-empty" role="status">正在读取秒杀活动…</div>
 <div v-else-if="!activities.length" class="fs-empty">{{snapshot&&snapshot.count===0?'已完成同步，此店铺没有商家秒杀活动。':'当前筛选范围没有活动。'}}</div>
-<div v-if="activities.length" class="fs-table" :aria-busy="loading"><table><thead><tr><th><input type="checkbox" :checked="allCurrent" :disabled="readOnly||!eligibleCurrent.length||busy" aria-label="选择当前页可续期的已结束活动" @change="toggleAll"/></th><th v-if="!isStore">店铺 / 环境</th><th>活动名称 / ID</th><th>平台状态</th><th>开始时间</th><th>结束时间</th><th>剩余 / 过期</th><th>商品数</th><th>续期结果</th></tr></thead><tbody><tr v-for="a in activities" :key="a.id"><td><input v-model="selected" type="checkbox" :value="a.id" :disabled="readOnly||!a.can_renew||busy" :aria-label="`选择 ${a.name}`" :title="a.can_renew?'选择后确认续期':'仅尚未处理的已结束活动可选择续期'"/></td><td v-if="!isStore">{{a.environment_name}}<small>{{a.container_code}}</small></td><td class="fs-name">{{a.name}}<small>{{a.external_id}}</small></td><td><span class="fs-status" :class="a.status">{{platformLabels[a.status]||'待核对'}}</span></td><td>{{time(a.starts_at)}}</td><td>{{time(a.ends_at)}}</td><td>{{duration(a)}}</td><td>{{display(a.product_count)}}</td><td><details v-if="a.renewal"><summary>{{label('flash_'+a.renewal.stage)}}</summary><p v-if="a.renewal.new_activity_id">新活动 {{a.renewal.new_activity_id}}</p><p>{{a.renewal.error||a.renewal.evidence||'暂无附加记录'}}</p><p v-if="a.renewal.terminated" class="error">旧活动已结束</p></details><span v-else>{{a.can_renew?'待选择续期':'—'}}</span></td></tr></tbody></table></div>
+<div v-if="activities.length" class="fs-table" :class="{'matrix-drawer-table':isStore}" :aria-busy="loading"><table><thead><tr><th><input type="checkbox" :checked="allCurrent" :disabled="readOnly||!eligibleCurrent.length||busy" aria-label="选择当前页可续期的已结束活动" @change="toggleAll"/></th><th v-if="!isStore">店铺 / 环境</th><th>活动名称 / ID</th><th>平台状态</th><th>开始时间</th><th>结束时间</th><th>剩余 / 过期</th><th>商品数</th><th>续期结果</th></tr></thead><tbody><tr v-for="a in activities" :key="a.id"><td><input v-model="selected" type="checkbox" :value="a.id" :disabled="readOnly||!a.can_renew||busy" :aria-label="`选择 ${a.name}`" :title="a.can_renew?'选择后确认续期':'仅尚未处理的已结束活动可选择续期'"/></td><td v-if="!isStore">{{a.environment_name}}<small>{{a.container_code}}</small></td><td class="fs-name">{{a.name}}<small>{{a.external_id}}</small></td><td><span class="fs-status" :class="a.status">{{platformLabels[a.status]||'待核对'}}</span></td><td>{{time(a.starts_at)}}</td><td>{{time(a.ends_at)}}</td><td>{{duration(a)}}</td><td>{{display(a.product_count)}}</td><td><details v-if="a.renewal"><summary>{{label('flash_'+a.renewal.stage)}}</summary><p v-if="a.renewal.new_activity_id">新活动 {{a.renewal.new_activity_id}}</p><p>{{a.renewal.error||a.renewal.evidence||'暂无附加记录'}}</p><p v-if="a.renewal.terminated" class="error">旧活动已结束</p></details><span v-else>{{a.can_renew?'待选择续期':'—'}}</span></td></tr></tbody></table></div>
 <p v-if="isStore&&snapshot" class="fs-footnote">未开始、已终止活动仅查看；进行中活动按临期规则通过批量执行或运营计划续期。商品数未取得时显示“—”。</p>
-<div v-if="!isStore||snapshot||activities.length" class="fs-pagination"><button :disabled="loading||page<=1||busy" @click="page--;load()">上一页</button><span>第 {{page}} 页 · 共 {{total}} 项</span><button :disabled="loading||page*50>=total||busy" @click="page++;load()">下一页</button></div>
-<div v-if="!readOnly&&(eligibleCurrent.length||selected.length)" class="fs-selection"><span>已选 <b>{{selected.length}}</b> 个已结束活动</span><button :disabled="busy||!selected.length" @click="dismiss">忽略所选提醒</button><button class="primary" :disabled="busy||!selected.length" @click="prepare">续期所选活动</button></div>
+<div v-if="!isStore||snapshot||activities.length" class="fs-pagination"><button type="button" :class="{'matrix-drawer-page-button':isStore}" :disabled="loading||page<=1||busy" @click="page--;load()">上一页</button><span>第 {{page}} 页 · 共 {{total}} 项</span><button type="button" :class="{'matrix-drawer-page-button':isStore}" :disabled="loading||page*50>=total||busy" @click="page++;load()">下一页</button></div>
+<div v-if="!readOnly&&(eligibleCurrent.length||selected.length)" class="fs-selection"><span>已选 <b>{{selected.length}}</b> 个已结束活动</span><button type="button" :class="{'matrix-drawer-button':isStore}" :disabled="busy||!selected.length" @click="dismiss">忽略所选提醒</button><button type="button" class="primary" :class="{'matrix-drawer-button':isStore}" :disabled="busy||!selected.length" @click="prepare">续期所选活动</button></div>
 
 </template>
 </div></section></div></Teleport>
 </template>
 
 <style scoped>
-.fs-entry{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 16px;margin:12px 0;border:1px solid #eadbb6;border-radius:8px;background:#fffaf0;color:#856429;font-size:13px}.fs-entry button{margin-left:auto!important}
-.fs-backdrop{z-index:90;display:flex;justify-content:flex-end;align-items:stretch;padding:0;background:#18213a55}.fs-dialog{display:flex;flex-direction:column;width:min(1180px,calc(100vw - 40px));height:100dvh;max-height:100dvh;margin:0;padding:0;overflow:hidden;border-radius:14px 0 0 14px;background:#fff;color:#495368;box-shadow:-12px 0 60px #18213a25}.fs-dialog header{display:flex;justify-content:space-between;gap:20px;align-items:flex-start;padding:24px 28px;border-bottom:1px solid #e8eaf1;flex-shrink:0}.fs-eyebrow{display:block;margin-bottom:6px;color:#8a93a4;font-size:11px}.fs-dialog header>div{min-width:0;overflow-wrap:anywhere}.fs-dialog h2{font-size:19px;margin:0;color:#30384e}.fs-dialog .fs-meta{margin:8px 0 0;color:#8991a2;font-size:12px}.fs-content{padding:20px 28px;overflow:auto;flex:1;min-height:0}.fs-dialog p{font-size:12px;line-height:1.7}.fs-dialog button{width:auto;min-height:34px;margin:0;padding:6px 12px;border:1px solid #dfe2eb;border-radius:6px;background:#fff;color:#5e6175;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}.fs-dialog button:disabled{opacity:.45;cursor:not-allowed}.fs-dialog button.primary{background:var(--erp-primary);color:white;border-color:var(--erp-primary)}.fs-toolbar{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}.fs-toolbar p{margin:0 0 4px}.fs-toolbar small,.fs-footnote{color:#8c95a6;font-size:11px}.fs-tabs{display:flex;gap:20px;border-bottom:1px solid #e7e9f0;margin-bottom:18px;overflow:auto}.fs-dialog .fs-tabs button{padding:10px 0;border:0;border-bottom:2px solid transparent;border-radius:0;color:#8891a2}.fs-dialog .fs-tabs button.active{border-bottom-color:var(--erp-primary);color:var(--erp-primary);font-weight:600}.fs-tabs span{padding:2px 6px;margin-left:4px;border-radius:4px;background:var(--erp-surface-subtle);font-size:11px}.fs-range,.fs-actions{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:16px 0}.fs-range .datetime-trigger{width:220px;height:40px;min-height:40px;padding:8px 10px;font-size:13px}.fs-range small{font-size:11px;color:#9099aa}.fs-table{overflow:auto;border:1px solid #e7e9f0;border-radius:8px}.fs-table table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:12px}.fs-table th,.fs-table td{padding:12px;border-bottom:1px solid #edf0f5;text-align:left;vertical-align:top}.fs-table th{background:#f8f9fc;color:#929aab;font-weight:500}.fs-table tbody tr:last-child td{border-bottom:0}.fs-table small{display:block;margin-top:5px;color:#969eae;font-size:10px}.fs-table .fs-name{min-width:165px;max-width:230px;white-space:normal;overflow-wrap:anywhere;color:#46516a}.fs-table details{max-width:220px;white-space:normal;overflow-wrap:anywhere}.fs-table summary{cursor:pointer;color:var(--erp-primary)}.fs-status{display:inline-block;padding:2px 7px;border-radius:4px;background:#f0f1f5;color:#89909e;white-space:nowrap}.fs-status.ongoing{background:#e9f7ef;color:#2d9664}.fs-status.scheduled{background:#eef3ff;color:#4c75bd}.fs-status.terminated{background:#fff0f0;color:#b86269}.fs-pagination,.fs-selection{display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:16px 0;color:#929aaa;font-size:12px}.fs-selection{position:sticky;bottom:-20px;padding:16px;background:#fff;border-top:1px solid #e7e9f0;margin:0 -28px -20px}.fs-selection>span{margin-right:auto;color:#626e86}.fs-selection b{color:var(--erp-primary)}.fs-empty{text-align:center;padding:55px 20px;border:1px dashed #e0e4ee;border-radius:8px;color:#9aa2b2;font-size:13px}.fs-empty b{color:#778299;font-weight:500}.fs-sync{padding:10px 14px;background:var(--erp-fill);border-radius:6px;color:var(--erp-primary)}.fs-form{display:grid;gap:12px;margin-top:20px;padding:16px;background:var(--erp-surface-subtle)}.fs-form label,.fs-range label{display:flex;flex-direction:column;gap:6px;font-size:12px}.fs-dialog input:not([type=checkbox]),.fs-dialog select,.fs-dialog textarea{padding:8px;border:1px solid #dfe2eb;border-radius:5px;font:inherit;max-width:100%;margin:0}.fs-dialog input[type=checkbox]{width:15px;height:15px}.fs-dialog .error{color:#b84a51}.fs-dialog button:focus-visible,.fs-dialog input:focus-visible,.fs-dialog select:focus-visible,.fs-dialog summary:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
-@media(max-width:700px){.fs-dialog{width:100vw;border-radius:0}.fs-dialog header{padding:18px 16px;gap:10px}.fs-dialog header>div{min-width:0;overflow-wrap:anywhere}.fs-dialog h2{font-size:17px}.fs-content{padding:16px}.fs-meta{max-width:250px;line-height:1.7}.fs-toolbar{align-items:flex-start;flex-wrap:wrap;gap:12px}.fs-tabs{gap:8px}.fs-tabs span{padding:2px 4px;margin-left:3px}.fs-range label{min-width:0;flex:0 1 220px}.fs-selection{margin:0 -16px -16px;bottom:-16px;padding:12px 16px;flex-wrap:wrap}.fs-selection>span{flex:1 1 100%;margin:0}.fs-table{max-width:100%}.fs-dialog .fs-meta{font-size:11px}}
+.fs-entry{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 16px;margin:12px 0;border:1px solid #eadbb6;border-radius:8px;background:#fffaf0;color:#856429;font-size:13px}
+.fs-entry button{margin-left:auto!important}
+.fs-dialog:not(.matrix-drawer){display:flex;flex-direction:column;width:min(1180px,calc(100vw - 40px));height:100dvh;max-height:100dvh;margin:0;padding:0;overflow:hidden;border-radius:14px 0 0 14px;background:#fff;color:#495368;box-shadow:-12px 0 60px #18213a25}
+.fs-header{display:flex;justify-content:space-between;gap:20px;align-items:flex-start;padding:24px 28px;border-bottom:1px solid #e8eaf1;flex-shrink:0}
+.fs-eyebrow{display:block;margin-bottom:6px;color:#8a93a4;font-size:11px}
+.fs-header>div{min-width:0;overflow-wrap:anywhere}
+.fs-header h2{font-size:19px;margin:0;color:#30384e}
+.fs-content{padding:20px 28px;overflow:auto;flex:1;min-height:0}
+.fs-dialog:not(.matrix-drawer) p{font-size:12px;line-height:1.7}
+.fs-dialog button:not(.matrix-drawer-close,.matrix-drawer-button,.matrix-drawer-page-button){width:auto;min-height:34px;margin:0;padding:6px 12px;border:1px solid #dfe2eb;border-radius:6px;background:#fff;color:#5e6175;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.fs-dialog button:disabled:not(.matrix-drawer-close,.matrix-drawer-button,.matrix-drawer-page-button){opacity:.45;cursor:not-allowed}
+.fs-dialog button.primary:not(.matrix-drawer-button){background:var(--erp-primary);color:white;border-color:var(--erp-primary)}
+.fs-toolbar{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}
+.fs-toolbar-copy p{margin:0 0 4px}
+.fs-toolbar-copy small,.fs-footnote{color:#8c95a6;font-size:11px}
+.fs-tabs{display:flex;gap:20px;border-bottom:1px solid #e7e9f0;margin-bottom:18px;overflow:auto}
+.fs-dialog .fs-tabs button{padding:10px 0;border:0;border-bottom:2px solid transparent;border-radius:0;color:#8891a2}
+.fs-dialog .fs-tabs button.active{border-bottom-color:var(--erp-primary);color:var(--erp-primary);font-weight:600}
+.fs-tabs span{padding:2px 6px;margin-left:4px;border-radius:4px;background:var(--erp-surface-subtle);font-size:11px}
+.fs-range,.fs-actions{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:16px 0}
+.fs-range .datetime-trigger{width:220px;height:40px;min-height:40px;padding:8px 10px;font-size:13px}
+.fs-range small{font-size:11px;color:#9099aa}
+.fs-table:not(.matrix-drawer-table){overflow:auto;border:1px solid #e7e9f0;border-radius:8px}
+.fs-table:not(.matrix-drawer-table) table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:12px}
+.fs-table:not(.matrix-drawer-table) th,.fs-table:not(.matrix-drawer-table) td{padding:12px;border-bottom:1px solid #edf0f5;text-align:left;vertical-align:top}
+.fs-table:not(.matrix-drawer-table) th{background:#f8f9fc;color:#929aab;font-weight:500}
+.fs-table:not(.matrix-drawer-table) tbody tr:last-child td{border-bottom:0}
+.fs-table small{display:block;margin-top:5px;color:#969eae;font-size:10px}
+.fs-table .fs-name{min-width:165px;max-width:230px;white-space:normal;overflow-wrap:anywhere;color:#46516a}
+.fs-table details{max-width:220px;white-space:normal;overflow-wrap:anywhere}
+.fs-table summary{cursor:pointer;color:var(--erp-primary)}
+.fs-status{display:inline-block;padding:2px 7px;border-radius:4px;background:#f0f1f5;color:#89909e;white-space:nowrap}
+.fs-status.ongoing{background:#e9f7ef;color:#2d9664}
+.fs-status.scheduled{background:#eef3ff;color:#4c75bd}
+.fs-status.terminated{background:#fff0f0;color:#b86269}
+.fs-pagination,.fs-selection{display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:16px 0;color:#929aaa;font-size:12px}
+.fs-selection{position:sticky;bottom:-20px;padding:16px;background:#fff;border-top:1px solid #e7e9f0;margin:0 -28px -20px}
+.fs-selection>span{margin-right:auto;color:#626e86}
+.fs-selection b{color:var(--erp-primary)}
+.fs-empty{text-align:center;padding:55px 20px;border:1px dashed #e0e4ee;border-radius:8px;color:#9aa2b2;font-size:13px}
+.fs-empty b{color:#778299;font-weight:500}
+.fs-sync{padding:10px 14px;background:var(--erp-fill);border-radius:6px;color:var(--erp-primary)}
+.fs-form{display:grid;gap:12px;margin-top:20px;padding:16px;background:var(--erp-surface-subtle)}
+.fs-form label,.fs-range label{display:flex;flex-direction:column;gap:6px;font-size:12px}
+.fs-dialog input:not([type=checkbox]),.fs-dialog select,.fs-dialog textarea{padding:8px;border:1px solid #dfe2eb;border-radius:5px;font:inherit;max-width:100%;margin:0}
+.fs-dialog input[type=checkbox]{width:15px;height:15px}
+.fs-dialog .error{color:#b84a51}
+.fs-dialog button:focus-visible,.fs-dialog input:focus-visible,.fs-dialog select:focus-visible,.fs-dialog summary:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
+
+.matrix-drawer .fs-selection{bottom:calc(-1 * var(--matrix-drawer-content-padding));margin:0 calc(-1 * var(--matrix-drawer-gutter)) calc(-1 * var(--matrix-drawer-content-padding));padding:16px;background:var(--erp-surface);border-color:var(--erp-border)}
+@media(max-width:700px){.fs-dialog:not(.matrix-drawer){width:100vw;border-radius:0}.fs-header{padding:18px 16px;gap:10px}.fs-dialog header>div{min-width:0;overflow-wrap:anywhere}.fs-header h2{font-size:17px}.fs-content{padding:16px}.fs-toolbar{align-items:flex-start;flex-wrap:wrap;gap:12px}.fs-tabs{gap:8px}.fs-tabs span{padding:2px 4px;margin-left:3px}.fs-range label{min-width:0;flex:0 1 220px}.fs-selection{margin:0 -16px -16px;bottom:-16px;padding:12px 16px;flex-wrap:wrap}.fs-selection>span{flex:1 1 100%;margin:0}.fs-table{max-width:100%}}
 </style>

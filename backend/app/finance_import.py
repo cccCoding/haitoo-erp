@@ -26,7 +26,8 @@ def normalize_header(value):
     return re.sub(r'[\s\ufeff\u200b]+', '', str(value or '')).casefold()
 
 
-def find_headers(workbook, required, sheet_name, optional=()):
+def find_headers(workbook, required, sheet_name, optional=(), *, aliases=None):
+    aliases = HEADER_ALIASES if aliases is None else {**HEADER_ALIASES, **aliases}
     matches, best = [], None
     if sheet_name and sheet_name not in workbook.sheetnames:
         raise ValueError('所选工作表不存在')
@@ -37,7 +38,7 @@ def find_headers(workbook, required, sheet_name, optional=()):
         for number, header in enumerate(sheet.iter_rows(max_row=MAX_HEADER_ROWS, values_only=True), 1):
             normalized = [normalize_header(v) for v in header]
             found = {name: [i for i, value in enumerate(normalized)
-                if value in {normalize_header(alias) for alias in HEADER_ALIASES.get(name, (name,))}]
+                if value in {normalize_header(alias) for alias in aliases.get(name, (name,))}]
                 for name in required}
             missing = [name for name, indexes in found.items() if not indexes]
             if best is None or len(missing) < len(best[2]):
@@ -151,22 +152,26 @@ def parse_ad_rows(sheet, columns, header_row, epoch):
     return {'ad_costs': costs, 'source_rows': source_rows, 'ignored': ignored, 'sheet': sheet.title}
 
 
-def parse_workbook(data: bytes, kind: str, sheet_name: str | None = None, shop_type: str = 'cross_border'):
-    if kind not in {'platform', 'erp', 'advertising'}:
-        raise ValueError('导入类型无效')
-    if shop_type not in {'cross_border', 'local'}:
-        raise ValueError('店铺类型无效')
+def open_finance_workbook(data: bytes):
     if len(data) > MAX_BYTES:
         raise ValueError("Excel 文件不能超过 20MB")
     try:
         with ZipFile(BytesIO(data)) as archive:
             if sum(entry.file_size for entry in archive.infolist()) > 150 * 1024 * 1024:
                 raise ValueError("表格解压后不能超过 150MB")
-        workbook = load_workbook(BytesIO(data), read_only=True, data_only=False)
+        return load_workbook(BytesIO(data), read_only=True, data_only=False)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError("无法读取 XLSX 文件，请检查文件格式") from exc
+
+
+def parse_workbook(data: bytes, kind: str, sheet_name: str | None = None, shop_type: str = 'cross_border'):
+    if kind not in {'platform', 'erp', 'advertising'}:
+        raise ValueError('导入类型无效')
+    if shop_type not in {'cross_border', 'local'}:
+        raise ValueError('店铺类型无效')
+    workbook = open_finance_workbook(data)
     try:
         required = AD_HEADERS if kind == 'advertising' else (
             (CROSS_BORDER_BILL_HEADERS if shop_type == 'cross_border' else BILL_HEADERS) if kind == 'platform' else ERP_HEADERS)

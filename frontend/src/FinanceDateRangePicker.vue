@@ -4,7 +4,8 @@ import { beijingInput, validateFinanceDateRange } from './finance'
 import { financeDatePresets, financeMonth, financeMonthGrid, financeRangePreset, financeRangeSpan, financeWindowDays, shiftFinanceDate } from './finance'
 import type { FinanceDatePreset } from './finance'
 
-const props=defineProps<{start:string;end:string;disabled?:boolean}>()
+const props=withDefaults(defineProps<{start:string;end:string;disabled?:boolean;required?:boolean;clearable?:boolean;teleportTo?:string}>(),
+  {required:true,clearable:true,teleportTo:'body'})
 const emit=defineEmits<{'update:start':[string];'update:end':[string]}>()
 const root=ref<HTMLElement|null>(null),trigger=ref<HTMLButtonElement|null>(null),panel=ref<HTMLElement|null>(null)
 const open=ref(false),draftStart=ref(''),draftEnd=ref(''),hoverDate=ref(''),pickingEnd=ref(false)
@@ -98,10 +99,10 @@ onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);window.
 
 <template>
   <div ref="root" class="finance-range-field">
-    <span class="finance-range-label" id="finance-range-label">下单日期 <b>*</b></span>
+    <span class="finance-range-label">下单日期 <b v-if="required">*</b></span>
     <button ref="trigger" class="finance-range-trigger" type="button" aria-label="下单日期范围" aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="show" @keydown.esc.prevent="close()"><span aria-hidden="true">▦</span><span :class="{'is-placeholder':!start || !end}">{{display}}</span><span aria-hidden="true">⌄</span></button>
   </div>
-  <Teleport to="body">
+  <Teleport :to="teleportTo" defer>
     <div v-if="open" ref="panel" class="finance-range-panel" :style="panelStyle" role="dialog" aria-label="选择下单日期范围" @keydown.esc.stop.prevent="close()">
       <aside class="finance-range-presets" aria-label="快捷日期范围"><button v-for="item in financeDatePresets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
       <div class="finance-range-main">
@@ -119,7 +120,7 @@ onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);window.
             </div>
           </section>
         </div>
-        <footer><div class="finance-range-help" aria-live="polite"><span v-if="draftError && draftStart && draftEnd" class="finance-range-error">{{draftError}}</span><span v-else-if="pickingEnd">请选择结束日期</span><span v-else>北京时间 · 含首尾当天 · 最多一年（{{financeWindowDays}}天）</span></div><div class="finance-range-footer-actions"><button type="button" @click="clear">清空</button><button type="button" @click="close()">取消</button><button type="button" class="finance-range-confirm" :disabled="!!draftError" @click="confirm">确定</button></div></footer>
+        <footer><div class="finance-range-help" aria-live="polite"><span v-if="draftError && draftStart && draftEnd" class="finance-range-error">{{draftError}}</span><span v-else-if="pickingEnd">请选择结束日期</span><span v-else>北京时间 · 含首尾当天 · 最多一年（{{financeWindowDays}}天）</span></div><div class="finance-range-footer-actions"><button v-if="clearable" type="button" @click="clear">清空</button><button type="button" @click="close()">取消</button><button type="button" class="finance-range-confirm" :disabled="!!draftError" @click="confirm">确定</button></div></footer>
       </div>
     </div>
   </Teleport>

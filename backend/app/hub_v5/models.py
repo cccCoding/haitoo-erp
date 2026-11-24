@@ -1,6 +1,7 @@
 """矩阵持久化模型：身份、执行权、提交与数据发布分别建模。"""
-from datetime import datetime
-from sqlalchemy import Boolean, DateTime, Integer, BigInteger, JSON, String, Text, UniqueConstraint, Index
+from datetime import date, datetime
+from decimal import Decimal
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, BigInteger, JSON, Numeric, String, Text, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column
 from ..database import Base
 
@@ -69,6 +70,44 @@ class MatrixAccess(Base):
     environment_id: Mapped[int] = mapped_column(index=True)
     available: Mapped[bool] = mapped_column(Boolean, default=True)
     seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class MatrixSettlementOrder(TenantRow, Base):
+    __tablename__ = "matrix_settlement_orders"
+    __table_args__ = (
+        UniqueConstraint("company_id", "owner_id", "environment_id", "order_number", name="uq_matrix_settlement_order"),
+        Index("ix_matrix_order_created", "company_id", "owner_id", "environment_id", "order_created_at", "id"),
+    )
+    owner_id: Mapped[int] = mapped_column(Integer)
+    environment_id: Mapped[int] = mapped_column(Integer)
+    order_number: Mapped[str] = mapped_column(String(120))
+    order_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    order_status: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    order_items: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class MatrixSettlementLine(Base):
+    __tablename__ = "matrix_settlement_lines"
+    __table_args__ = (UniqueConstraint("order_id", "statement_number", "sku_number", name="uq_matrix_settlement_line"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("matrix_settlement_orders.id", ondelete="CASCADE"))
+    statement_number: Mapped[str] = mapped_column(String(120))
+    sku_number: Mapped[str] = mapped_column(String(120).with_variant(String(120, collation="utf8mb4_bin"), "mysql", "mariadb"))
+    settled_on: Mapped[date] = mapped_column(Date)
+    currency: Mapped[str] = mapped_column(String(3))
+    revenue: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    settlement: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    source_details: Mapped[list] = mapped_column(JSON)
+
+
+class MatrixSettlementSync(TenantRow, Base):
+    __tablename__ = "matrix_settlement_syncs"
+    __table_args__ = (UniqueConstraint("company_id", "owner_id", "environment_id", name="uq_matrix_settlement_sync"),)
+    owner_id: Mapped[int] = mapped_column(Integer)
+    environment_id: Mapped[int] = mapped_column(Integer)
+    covered_from: Mapped[date] = mapped_column(Date)
+    covered_through: Mapped[date] = mapped_column(Date)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class MatrixSync(TenantRow, Base):
