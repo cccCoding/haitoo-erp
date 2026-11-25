@@ -119,6 +119,11 @@ jobs:
           lipo "$app" -verify_arch "$BUILD_ARCH"
           "$app" check-timezones
 
+      - name: 检查内部包的控制台启动程序
+        if: inputs.mode == 'internal_release'
+        working-directory: hub_agent/dist
+        run: ./HaitooHubAgentConsole/HaitooHubAgentConsole check-timezones
+
       - name: 清理签名凭据
         if: always()
         run: |
