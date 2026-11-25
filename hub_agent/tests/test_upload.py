@@ -1157,6 +1157,86 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         browser.assert_not_called()
 
 
+    async def test_rebind_changes_installation_only_after_target_erp_authorizes(self):
+        agent = self.agent
+        config = {'install_uuid': 'existing-id', 'hubstudio_url': 'http://127.0.0.1:6874', 'autostart': False, 'matrix_hub_identity': 'old-team'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            original = json.dumps(config).encode('utf-8')
+            path.write_bytes(original)
+            with patch.object(agent, 'CONFIG_PATH', path), patch.object(agent, 'require_connector_stopped') as stopped, \
+                 patch.object(agent, 'request_pairing_token', AsyncMock(return_value=('new-token', 'new-device'))) as pair, \
+                 patch.object(agent.keyring, 'get_password', return_value='old-token'), \
+                 patch.object(agent.keyring, 'set_password') as store, patch.object(agent, 'ERPClient') as client:
+                async def get_profile(*args):
+                    self.assertEqual(path.read_bytes(), original)
+                    store.assert_not_called()
+                    return {'user': {'id': 2, 'name': '王好好'}}
+                client.return_value.request = AsyncMock(side_effect=get_profile)
+                self.assertEqual(await agent.rebind_account(), '王好好')
+                pair.assert_awaited_once_with(require_browser=True)
+                client.assert_called_once_with(agent.API_URL, 'new-token')
+                client.return_value.request.assert_awaited_once_with('GET', '/hub-v5/agent/config')
+                store.assert_called_once_with(agent.SERVICE_NAME, agent.TOKEN_KEY, 'new-token')
+                self.assertEqual(stopped.call_count, 2)
+            rebound = json.loads(path.read_text(encoding='utf-8'))
+            self.assertNotEqual(rebound.pop('install_uuid'), config['install_uuid'])
+            self.assertEqual(rebound, {'erp_url': agent.API_URL, 'hubstudio_url': config['hubstudio_url'], 'autostart': False})
+            backups = list(path.parent.glob('config.json.before-rebind-*.bak'))
+            self.assertEqual([backup.read_bytes() for backup in backups], [original])
+            self.assertEqual(list(path.parent.glob('config.json.rebind-*.json')), [])
+
+    async def test_rebind_leaves_running_connector_config_untouched(self):
+        agent = self.agent
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            original = b'{"install_uuid": "existing-id"}'
+            path.write_bytes(original)
+            with patch.object(agent, 'CONFIG_PATH', path), patch.object(agent.socket, 'socket') as socket, \
+                 patch.object(agent, 'request_pairing_token') as pair:
+                connection = socket.return_value.__enter__.return_value
+                connection.connect_ex.return_value = 0
+                with self.assertRaisesRegex(RuntimeError, '请先退出正在运行的连接器'):
+                    await agent.rebind_account()
+                connection.connect_ex.assert_called_once_with(('127.0.0.1', agent.STATUS_PORT))
+                pair.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.glob('config.json.*')), [])
+
+    async def test_rebind_timeout_and_credential_failure_keep_previous_binding(self):
+        agent = self.agent
+        for pairing_error in (TimeoutError('配对已超时'), None):
+            with self.subTest(pairing_error=pairing_error), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'config.json'
+                original = b'{"install_uuid": "existing-id"}'
+                path.write_bytes(original)
+                with patch.object(agent, 'CONFIG_PATH', path), patch.object(agent, 'require_connector_stopped'), \
+                     patch.object(agent, 'request_pairing_token', AsyncMock(return_value=('new-token', 'new-device'), side_effect=pairing_error)), \
+                     patch.object(agent.keyring, 'get_password', return_value='old-token'), \
+                     patch.object(agent.keyring, 'set_password', side_effect=RuntimeError('凭据写入失败')) as store, \
+                     patch.object(agent, 'ERPClient') as client:
+                    client.return_value.request = AsyncMock(return_value={'user': {'id': 2, 'name': '王好好'}})
+                    with self.assertRaises(TimeoutError if pairing_error else RuntimeError):
+                        await agent.rebind_account()
+                    if pairing_error:
+                        store.assert_not_called()
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(list(path.parent.glob('config.json.rebind-*.json')), [])
+
+    def test_config_recovers_interrupted_rebind_only_for_saved_token(self):
+        agent = self.agent
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text('{"install_uuid": "old-id"}', encoding='utf-8')
+            with patch.object(agent, 'CONFIG_PATH', path), patch.object(agent.keyring, 'get_password', return_value='old-token') as read:
+                pending = agent.rebind_config_path('new-token')
+                agent.save_config({'install_uuid': 'new-id'}, path=pending)
+                self.assertEqual(agent.load_config()['install_uuid'], 'old-id')
+                self.assertTrue(pending.exists())
+                read.return_value = 'new-token'
+                self.assertEqual(agent.load_config()['install_uuid'], 'new-id')
+                self.assertFalse(pending.exists())
+
     async def test_pairing_uses_erp_page_and_preserves_installation_and_validation_config(self):
         agent = self.agent
         config = {'install_uuid': 'stable-installation', 'matrix_collection_validation_sites': ['MY']}

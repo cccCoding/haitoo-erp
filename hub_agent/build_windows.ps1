@@ -47,12 +47,19 @@ Invoke-BuildPython -PythonArguments @("-m", "PyInstaller", "--noconfirm", "--col
 & .\dist\HaitooHubAgentConsole\HaitooHubAgentConsole.exe check-timezones
 if ($LASTEXITCODE -ne 0) { throw "Windows 安装包缺少站点时区数据，停止发布" }
 # 显式输出 UTF-8 无 BOM 和 CRLF，避免 Git 换行设置或系统代码页破坏 CMD。
-$launcherText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'start_and_pair_windows.cmd'), [Text.Encoding]::UTF8)
-$launcherText = $launcherText -replace '\r?\n', "`r`n"
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'dist\启动并配对.cmd'), $launcherText, (New-Object Text.UTF8Encoding($false)))
+$launchers = @{
+    'start_and_pair_windows.cmd' = '启动并配对.cmd'
+    'rebind_account_windows.cmd' = '换绑 ERP 账号.cmd'
+}
+$distDirectory = Join-Path $PSScriptRoot 'dist'
+foreach ($launcher in $launchers.GetEnumerator()) {
+    $launcherText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $launcher.Key), [Text.Encoding]::UTF8)
+    $launcherText = $launcherText -replace '\r?\n', "`r`n"
+    [IO.File]::WriteAllText((Join-Path $distDirectory $launcher.Value), $launcherText, (New-Object Text.UTF8Encoding($false)))
+}
 
-foreach ($required in @("HaitooHubAgent\HaitooHubAgent.exe", "HaitooHubAgentConsole\HaitooHubAgentConsole.exe", "启动并配对.cmd")) {
-    if (-not (Test-Path (Join-Path "$PSScriptRoot\dist" $required))) {
+foreach ($required in (@('HaitooHubAgent\HaitooHubAgent.exe', 'HaitooHubAgentConsole\HaitooHubAgentConsole.exe') + @($launchers.Values))) {
+    if (-not (Test-Path (Join-Path $distDirectory $required))) {
         throw "安装包缺少必要文件：$required"
     }
 }
@@ -65,7 +72,8 @@ $agentVersion = (Get-Content .\agent-version.json -Raw | ConvertFrom-Json).versi
 $agentArch = & .\.build-venv\Scripts\python.exe -c "import platform; print('arm64' if platform.machine().lower() in ('arm64','aarch64') else 'x64')"
 if ($LASTEXITCODE -ne 0) { throw "无法确认构建架构" }
 $downloadZip = Join-Path "$PSScriptRoot\dist" "HaitooHubAgent-windows-$agentArch-$agentVersion.zip"
-Compress-Archive -Path @(".\dist\HaitooHubAgent", ".\dist\HaitooHubAgentConsole", ".\dist\启动并配对.cmd") -DestinationPath $downloadZip -Force
+$zipItems = (@('HaitooHubAgent', 'HaitooHubAgentConsole') + @($launchers.Values)) | ForEach-Object { Join-Path $distDirectory $_ }
+Compress-Archive -LiteralPath $zipItems -DestinationPath $downloadZip -Force
 Write-Host "网页下载包：$downloadZip"
 
 if ($Release) {

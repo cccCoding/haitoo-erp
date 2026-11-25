@@ -23,8 +23,11 @@ Name: desktopicon; Description: "创建桌面快捷方式"
 [Files]
 Source: "..\..\dist\HaitooHubAgent\*"; DestDir: "{app}\HaitooHubAgent"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\dist\HaitooHubAgentConsole\*"; DestDir: "{app}\HaitooHubAgentConsole"; Flags: ignoreversion recursesubdirs createallsubdirs
+[InstallDelete]
+Type: files; Name: "{group}\重置连接器安装 ID.lnk"
 [Icons]
 Name: "{group}\Haitoo Hub 连接器"; Filename: "{app}\HaitooHubAgent\HaitooHubAgent.exe"; Parameters: "tray"
+Name: "{group}\换绑 ERP 账号"; Filename: "{app}\HaitooHubAgent\HaitooHubAgent.exe"; Parameters: "rebind-account"
 Name: "{autodesktop}\Haitoo Hub 连接器"; Filename: "{app}\HaitooHubAgent\HaitooHubAgent.exe"; Parameters: "tray"; Tasks: desktopicon
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "HaitooHubAgent"; Flags: uninsdeletevalue

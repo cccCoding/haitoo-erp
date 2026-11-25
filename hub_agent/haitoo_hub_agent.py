@@ -6,19 +6,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
 import time
-from contextlib import suppress, AsyncExitStack
+from contextlib import contextmanager, suppress, AsyncExitStack
 import platform
 import socket
 import sys
 import subprocess
 import tempfile
 import threading
+import uuid
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -82,6 +84,9 @@ def enable_console_logging() -> None:
 
 
 def load_config() -> dict:
+    if any(CONFIG_PATH.parent.glob(f"{CONFIG_PATH.name}.rebind-*.json")):
+        with account_rebind_lock():
+            finish_account_rebind()
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
     # 部署环境显式指定 API 时覆盖旧配置，便于同一执行器包连接腾讯云域名。
     if os.environ.get("HAITOO_API_URL"):
@@ -95,10 +100,47 @@ def load_config() -> dict:
     return config
 
 
-def save_config(config: dict) -> None:
-    temporary = CONFIG_PATH.with_suffix(".tmp")
+def save_config(config: dict, *, path: Path | None = None) -> None:
+    path = path if path is not None else CONFIG_PATH
+    temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(CONFIG_PATH)
+    temporary.replace(path)
+
+
+@contextmanager
+def account_rebind_lock():
+    with CONFIG_PATH.with_suffix(".rebind.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("已有换绑正在进行，请完成当前授权窗口。") from exc
+        yield
+
+
+def rebind_config_path(token: str) -> Path:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.rebind-{digest}.json")
+
+
+def finish_account_rebind() -> None:
+    # 凭据已切换时才启用对应的安装配置。进程中断后，下一次启动可补完文件切换。
+    token = keyring.get_password(SERVICE_NAME, TOKEN_KEY)
+    if token:
+        with suppress(FileNotFoundError):
+            rebind_config_path(token).replace(CONFIG_PATH)
+
+
+def require_connector_stopped() -> None:
+    with socket.socket() as connection:
+        connection.settimeout(1)
+        if connection.connect_ex(("127.0.0.1", STATUS_PORT)) == 0:
+            raise RuntimeError("请先退出正在运行的连接器，再换绑 ERP 账号。")
 
 
 class ERPClient:
@@ -987,8 +1029,7 @@ async def run_forever(config):
     await AgentRuntime(config).run()
 
 
-async def pair_with_erp(config=None):
-    """通过 ERP 网页的现有账号完成终端授权，无需人工复制 Token。"""
+async def request_pairing_token(*, require_browser: bool = False) -> tuple[str, str]:
     platform_name = "macos" if platform.system() == "Darwin" else "windows"
     name = f"{socket.gethostname()[:100]} · {secrets.token_hex(6)}"
     async with httpx.AsyncClient(timeout=30) as client:
@@ -999,7 +1040,9 @@ async def pair_with_erp(config=None):
                 "请先更新与连接器匹配的 ERP 后端及数据库。"
             )
         response.raise_for_status(); code = response.json()["code"]
-    webbrowser.open(f"{PORTAL_URL}/settings/shops?tab=environments&hub_agent_pair={code}")
+    opened = webbrowser.open(f"{PORTAL_URL}/settings/shops?tab=environments&hub_agent_pair={code}")
+    if require_browser and not opened:
+        raise RuntimeError("无法打开默认浏览器，请检查浏览器设置后重试。")
     for _ in range(120):
         await asyncio.sleep(5)
         async with httpx.AsyncClient(timeout=30) as client:
@@ -1008,15 +1051,86 @@ async def pair_with_erp(config=None):
             raise RuntimeError("配对已过期，请重新打开本地执行器")
         response.raise_for_status(); result = response.json()
         if result["status"] == "completed":
-            keyring.set_password(SERVICE_NAME, TOKEN_KEY, result["agent_token"])
-            config = config if config is not None else load_config()
-            config["erp_url"] = API_URL
-            config.setdefault("hubstudio_url", "http://127.0.0.1:6873")
-            save_config(config)
-            logger.info("连接器已通过 ERP 网页授权 | name=%s", name)
-            return result["agent_token"]
+            return result["agent_token"], name
 
     raise RuntimeError("配对超时，请重新启动执行器")
+
+
+async def pair_with_erp(config=None):
+    """通过 ERP 网页的现有账号完成终端授权。"""
+    token, name = await request_pairing_token()
+    keyring.set_password(SERVICE_NAME, TOKEN_KEY, token)
+    config = config if config is not None else load_config()
+    config["erp_url"] = API_URL
+    config.setdefault("hubstudio_url", "http://127.0.0.1:6873")
+    save_config(config)
+    logger.info("连接器已通过 ERP 网页授权 | name=%s", name)
+    return token
+
+
+async def rebind_account(confirm=None) -> str | None:
+    with account_rebind_lock():
+        require_connector_stopped()
+        if confirm is not None and not confirm():
+            return None
+        finish_account_rebind()
+        original = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else None
+        config = json.loads(original.decode("utf-8")) if original is not None else {}
+        if not isinstance(config, dict):
+            raise ValueError("连接器配置格式无效。")
+        previous_token = keyring.get_password(SERVICE_NAME, TOKEN_KEY)
+
+        token, name = await request_pairing_token(require_browser=True)
+        profile = await ERPClient(API_URL, token).request("GET", "/hub-v5/agent/config")
+        account = profile["user"]["name"]
+
+        require_connector_stopped()
+        current = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else None
+        if current != original or keyring.get_password(SERVICE_NAME, TOKEN_KEY) != previous_token:
+            raise RuntimeError("本机连接器配置已变化，请重新打开换绑工具。")
+        if original is not None:
+            backup = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.before-rebind-{secrets.token_hex(6)}.bak")
+            backup.write_bytes(original)
+        config.update(install_uuid=str(uuid.uuid4()), erp_url=API_URL)
+        config.setdefault("hubstudio_url", "http://127.0.0.1:6873")
+        config.pop("matrix_hub_identity", None)
+        pending = rebind_config_path(token)
+        save_config(config, path=pending)
+        try:
+            keyring.set_password(SERVICE_NAME, TOKEN_KEY, token)
+        except Exception:
+            with suppress(Exception):
+                if keyring.get_password(SERVICE_NAME, TOKEN_KEY) == previous_token:
+                    pending.unlink(missing_ok=True)
+            raise
+        pending.replace(CONFIG_PATH)
+        logger.info("连接器已换绑 ERP 账号 | name=%s", name)
+        return account
+
+
+def run_account_rebind() -> int:
+    windowed = platform.system() == "Windows" and sys.stdout is None
+
+    def show(message, flags=0x40):
+        if windowed:
+            from ctypes import windll
+            return windll.user32.MessageBoxW(None, message, "Haitoo Hub · 换绑 ERP 账号", flags)
+        print(message)
+
+    def confirm():
+        return show("点击确定，打开 ERP 授权页。请先在网页右上角确认是目标账号，再点击授权。授权期间请保持连接器关闭。", 0x41) == 1
+
+    try:
+        account = asyncio.run(rebind_account(confirm if windowed else None))
+    except Exception as exc:
+        detail = execution_error(exc)
+        logger.warning("换绑 ERP 账号未完成：%s", detail)
+        show(f"换绑未完成：{detail}", 0x10)
+        return 1
+    if account is None:
+        return 0
+    show(f"已换绑为「{account}」。请通过「启动并配对.cmd」或开始菜单手动启动连接器。")
+    return 0
 
 
 def run_tray(config):
@@ -1115,12 +1229,15 @@ def main() -> None:
     register_parser.add_argument("--erp-url", required=True); register_parser.add_argument("--user-token", required=True)
     register_parser.add_argument("--name", required=True); register_parser.add_argument("--hubstudio-url", default="http://127.0.0.1:6873")
     commands.add_parser("run"); commands.add_parser("tray"); commands.add_parser("pair"); commands.add_parser("console")
+    commands.add_parser("rebind-account", aliases=["reset-installation"], help="退出连接器后换绑 ERP 账号")
     commands.add_parser("check-timezones", help="检查内置站点时区数据，不连接服务器")
     update_parser = commands.add_parser("apply-update")
     update_parser.add_argument("--transaction", required=True)
     rollback_parser = commands.add_parser("rollback")
     rollback_parser.add_argument("--kind", choices=("agent", "plugin"), required=True)
     args = parser.parse_args()
+    if args.command in {"rebind-account", "reset-installation"}:
+        sys.exit(run_account_rebind())
     if args.command == "check-timezones":
         from zoneinfo import ZoneInfo, reset_tzpath
         from plugins.tiktok import PROFILES, site_timezone
