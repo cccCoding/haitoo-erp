@@ -121,9 +121,11 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
     def direct_manual_run(self, pv, key='direct-manual-test'):
         return self.client.post('/hub-v5/manual/runs',json={'previews':[{'preview_token':p['preview_token'],'expected_revision':p['revision']} for p in pv['batches']]},headers={'Authorization':f'Bearer {self.tokens[1]}','Idempotency-Key':key})
 
-    def settlement_report(self, rows, window=None, second_sheet=False):
+    def settlement_report(self, rows, window=None, second_sheet=False, *, shop_type='cross_border'):
         from openpyxl import Workbook
         headers = ['结算日期', '结算单 ID', '货币', '交易类型', '订单ID/调整单ID', 'SKU ID', '结算总金额', '总成交额']
+        if shop_type == 'local':
+            headers = ['订单ID/调整单ID', '交易类型', '订单创建时间', '订单结算时间', '货币', '结算总金额', '总成交额']
         workbook = Workbook()
         detail = workbook.active
         detail.title = '订单详情'
@@ -138,6 +140,148 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         workbook.save(data)
         workbook.close()
         return {'file': ('settlements.xlsx', data.getvalue(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+
+    def test_orders_open_before_collection_and_require_site_and_type_to_write(self):
+        from app.hub_v5.schemas import REPORTS_TASK
+
+        with self.sessions() as db:
+            env = db.get(MatrixEnvironment, self.env)
+            env.observed_site = env.shop_type = None
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, REPORTS_TASK: ['MY']}
+            db.commit()
+
+        path = f'/hub-v5/environments/{self.env}'
+        sync_headers = {'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': 'reports-before-collection'}
+        orders = self.request('GET', path + '/orders').json()
+        self.assertEqual((orders['orders'], orders['total'], orders['site'], orders['shop_type']), ([], 0, None, None))
+        self.assertFalse(orders['report_sync_supported'])
+        self.assertEqual(self.request('GET', path + '/settlements').json()['total'], 0)
+        order_file = {'file': ('orders.csv', b'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+                               b'123,24/11/2026 09:30:00,A-M,1,Completed\n')}
+        self.assertEqual(self.request('POST', path + '/orders/import', files=order_file).status_code, 422)
+
+        response = self.request('PATCH', '/hub-v5/environments/overrides', json={
+            'environments': [{'id': self.env, 'expected_revision': orders['environment_revision']}],
+            'shop_type': 'cross_border',
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        orders = self.request('GET', path + '/orders').json()
+        self.assertEqual(orders['total'], 0)
+        self.assertFalse(orders['report_sync_supported'])
+        self.assertEqual(self.request('POST', path + '/orders/import', files=order_file).status_code, 422)
+        self.assertEqual(self.client.post(path + '/orders/sync-all', json={}, headers=sync_headers).status_code, 422)
+        response = self.request('PATCH', '/hub-v5/environments/overrides', json={
+            'environments': [{'id': self.env, 'expected_revision': orders['environment_revision']}], 'site': 'MY',
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        ready = self.request('GET', path + '/orders').json()
+        self.assertEqual((ready['total'], ready['site'], ready['shop_type']), (0, 'MY', 'cross_border'))
+        self.assertTrue(ready['report_sync_supported'])
+        self.assertEqual(self.request('POST', path + '/orders/import', files=order_file).json()['created'], 1)
+        xlsx = self.settlement_report([['2026/11/24', 'statement', 'MYR', '订单', '123', 'sku', '10', '12']])
+        self.assertEqual(self.request('POST', path + '/settlements/import', files=xlsx).json()['created'], 1)
+
+        run = self.client.post(path + '/orders/sync-all', json={}, headers=sync_headers)
+        self.assertEqual(run.status_code, 200, run.text)
+        view = self.request('GET', f"/hub-v5/runs/{run.json()['run_id']}").json()
+        self.assertEqual(view['items'][0]['site'], 'MY')
+        item, credentials = self.claim(view)
+        self.assertEqual(self.ar('POST', f'/agent/items/{item}/orders/report', data=credentials, files=order_file).json()['unchanged'], 1)
+        with self.sessions() as db:
+            env = db.get(MatrixEnvironment, self.env)
+            self.assertIsNone(env.observed_site)
+            self.assertIsNone(env.shop_id)
+
+    def test_local_reports_bind_seller_group_by_day_and_isolate_shop_types(self):
+        from app.hub_v5.schemas import REPORTS_TASK
+        from app.hub_v5.settlements import bounds
+
+        def shop_type(value):
+            rows = self.request('GET', '/hub-v5/environments').json()['items']
+            revision = next(row['revision'] for row in rows if row['id'] == self.env)
+            response = self.request('PATCH', '/hub-v5/environments/overrides', json={
+                'environments': [{'id': self.env, 'expected_revision': revision}], 'shop_type': value,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+
+        path = f'/hub-v5/environments/{self.env}'
+        order = '586833254278268411'
+        order_file = {'file': ('orders.csv', (
+            'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+            f'{order},28/10/2026 19:52:56,A-M,2,Completed\n'
+        ).encode())}
+        self.assertEqual(self.request('POST', path + '/orders/import', files=order_file).status_code, 200)
+        shop_type('local')
+        self.assertEqual(self.request('GET', path + '/orders').json()['total'], 0)
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, REPORTS_TASK: ['MY', 'MY:local']}
+            db.commit()
+        response = self.client.post(path + '/orders/sync-all', json={}, headers={
+            'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': 'local-reports-first-sync',
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        item, credentials = self.claim(self.request('GET', f"/hub-v5/runs/{response.json()['run_id']}").json())
+        agent = f'/agent/items/{item}'
+        self.assertEqual(self.ar('POST', agent + '/orders/report', data=credentials, files=order_file).status_code, 403)
+        self.assertEqual(self.ar('POST', agent + '/environment-target', json={**credentials, 'seller_id': '1001'}).status_code, 200)
+        self.assertEqual(self.ar('POST', agent + '/settlements/prepare', json=credentials).status_code, 409)
+        self.assertEqual(self.ar('POST', agent + '/orders/report', data=credentials, files=order_file).json()['created'], 1)
+        today = date(2026, 11, 24)
+        window = ('2026-08-27', '2026-11-24')
+        with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(today, state)):
+            plan = self.ar('POST', agent + '/settlements/prepare', json=credentials)
+        self.assertEqual(plan.json(), {'windows': [{'start': window[0], 'end': window[1]}], 'next_batch': 0})
+        rows = [
+            [order, '订单', '2026/10/28', '2026/11/23', 'MYR', '10.20', '12'],
+            [order, '订单', '2026/10/28', '2026/11/23', 'MYR', '0.80', '1'],
+            [order, '订单', '2026/10/28', '2026/11/24', 'MYR', '-2.40', '-3'],
+            ['adjustment', '平台赔付', '2026/10/28', '2026/11/24', 'MYR', '9.50', '0'],
+        ]
+        report = self.settlement_report(rows, window=window, shop_type='local')
+        batch = self.ar('POST', agent + '/settlements/batches/0', data=credentials, files=report)
+        self.assertEqual(batch.status_code, 200, batch.text)
+        self.assertEqual((batch.json()['created'], batch.json()['ignored'], batch.json()['adjustment_totals']), (2, 1, {'MYR': '9.50'}))
+        self.assertEqual(self.ar('POST', agent + '/settlements/batches/0', data=credentials, files=report).json(), batch.json())
+        self.assertEqual(self.ar('POST', agent + '/report', json={**credentials, 'status': 'succeeded'}).status_code, 200)
+        recent = self.request('POST', path + '/settlements/import', files=report)
+        self.assertEqual((recent.json()['created'], recent.json()['unchanged']), (0, 2))
+        data = self.request('GET', path + '/orders').json()
+        self.assertEqual(data['report_sync']['status'], 'succeeded')
+        self.assertEqual(data['settlement']['covered_through'], window[1])
+        self.assertEqual(data['total'], 1)
+        row = data['orders'][0]
+        self.assertEqual(row['totals'], [{'currency': 'MYR', 'revenue': '10.000000', 'settlement': '8.600000'}])
+        self.assertEqual([(line['settled_on'], line['statement_number'], line['skus']) for line in row['statements']],
+                         [('2026-11-24', None, []), ('2026-11-23', None, [])])
+        self.assertEqual(self.request('GET', path + '/settlements').json()['total'], 1)
+        shop_type('cross_border')
+        data = self.request('GET', path + '/orders').json()
+        self.assertEqual(data['total'], 1)
+        self.assertEqual(data['orders'][0]['totals'], [])
+        self.assertIsNone(data['settlement']['covered_through'])
+        self.assertIsNone(data['report_sync'])
+        self.assertEqual(self.request('POST', path + '/settlements/import', files=report).status_code, 422)
+
+    def test_local_store_collection_claim_includes_report_follow_up(self):
+        from app.hub_v5.schemas import COLLECTION_REPORTS_CAPABILITY
+
+        with self.sessions() as db:
+            db.get(MatrixEnvironment, self.env).shop_type = 'local'
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {'shop.collect': ['MY:local'], COLLECTION_REPORTS_CAPABILITY: ['MY:local']}
+            db.commit()
+        run, _ = self.make_run()
+        item, credentials = self.claim(run)
+        with self.sessions() as db:
+            self.assertTrue(db.get(MatrixItem, item).result['collect_reports'])
+        agent = f'/agent/items/{item}'
+        bound = self.ar('POST', agent + '/environment-target', json={**credentials, 'seller_id': '1001'})
+        self.assertEqual(bound.status_code, 200, bound.text)
+        response = self.ar('POST', agent + '/settlements/prepare', json=credentials)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn('请先保存店铺采集数据', response.text)
 
     def test_settlement_import_scopes_and_groups_orders(self):
         path = f'/hub-v5/environments/{self.env}/settlements'
@@ -2392,6 +2536,31 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
 
 class MatrixMigrationSQLTests(unittest.TestCase):
+    def test_local_report_migration_preserves_existing_cross_border_data(self):
+        from alembic import command
+        from sqlalchemy import create_engine, text
+        from app.schema_version import alembic_config
+
+        with create_engine('sqlite://').begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, '20261124_86')
+            connection.execute(text("INSERT INTO matrix_settlement_orders "
+                                    "(id, company_id, owner_id, environment_id, order_number) VALUES (1, 1, 1, 1, '123')"))
+            connection.execute(text("INSERT INTO matrix_settlement_lines (order_id, statement_number, sku_number, "
+                                    "settled_on, currency, revenue, settlement, source_details) "
+                                    "VALUES (1, 'statement', 'sku', '2026-11-24', 'MYR', 12, 10, '[]')"))
+            connection.execute(text("INSERT INTO matrix_settlement_syncs (company_id, owner_id, environment_id, "
+                                    "covered_from, covered_through) VALUES (1, 1, 1, '2026-11-01', '2026-11-24')"))
+            command.upgrade(config, 'head')
+            self.assertEqual(connection.execute(text('SELECT shop_type FROM matrix_settlement_orders')).scalar(), 'cross_border')
+            self.assertEqual(connection.execute(text('SELECT shop_type FROM matrix_settlement_syncs')).scalar(), 'cross_border')
+            connection.execute(text("INSERT INTO matrix_settlement_orders "
+                                    "(company_id, owner_id, environment_id, shop_type, order_number) VALUES (1, 1, 1, 'local', '123')"))
+            command.downgrade(config, '20261124_86')
+            self.assertEqual(connection.execute(text('SELECT id FROM matrix_settlement_orders')).scalars().all(), [1])
+            self.assertEqual(connection.execute(text('SELECT statement_number FROM matrix_settlement_lines')).scalar(), 'statement')
+            self.assertEqual(connection.execute(text('SELECT covered_through FROM matrix_settlement_syncs')).scalar(), '2026-11-24')
+
     def test_shop_type_migration_backfills_existing_environments_only(self):
         from alembic import command
         from sqlalchemy import create_engine, text
@@ -2421,7 +2590,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
         try:
             with engine.begin() as connection:
                 config = alembic_config(connection)
-                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261124_86'])
+                self.assertEqual(ScriptDirectory.from_config(config).get_heads(), ['20261125_87'])
                 command.upgrade(config, '20261105_69')
                 connection.execute(text("INSERT INTO hub_runtime_locks "
                     "(id, company_id, container_code, task_id) VALUES (1, 1, 'legacy-env', 42)"))
@@ -2437,7 +2606,8 @@ class MatrixMigrationSQLTests(unittest.TestCase):
                 self.assertIn('matrix_flash_renewals', tables)
                 self.assertIn('matrix_flash_snapshots', tables)
                 self.assertIn('matrix_attention_checks', tables)
-                self.assertTrue({'matrix_settlement_orders', 'matrix_settlement_lines', 'matrix_settlement_syncs'} <= set(tables))
+                self.assertTrue({'matrix_settlement_orders', 'matrix_settlement_lines', 'matrix_settlement_syncs',
+                                 'matrix_local_settlement_lines'} <= set(tables))
                 command.downgrade(config, '20261105_69')
                 self.assertNotIn('matrix_allocations', inspect(connection).get_table_names())
                 self.assertEqual(tuple(connection.execute(text("SELECT container_code, task_id "

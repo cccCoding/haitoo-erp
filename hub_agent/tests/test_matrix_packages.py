@@ -207,7 +207,8 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             supported={'enabled':True,'paused':False,'hub_identity':'team','typed_shop_profiles':True,
                        'settlement_exports':True,'combined_order_exports':True,'collection_reports':True}
             legacy={key:value for key,value in supported.items() if key not in {'typed_shop_profiles','settlement_exports','combined_order_exports','collection_reports'}}
-            client=SimpleNamespace(post=AsyncMock(side_effect=[supported,supported,ERPRequestError(422,'旧协议'),legacy]))
+            local_support={**supported, 'local_report_exports':True, 'order_exports':True}
+            client=SimpleNamespace(post=AsyncMock(side_effect=[supported,local_support,local_support,ERPRequestError(422,'旧协议'),legacy]))
             host=SimpleNamespace(config={'matrix_hub_identity':'team'},state={'hub_connected':True},client=client)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock())
             with patch('matrix_runtime.load_plugin',return_value=None):
@@ -223,6 +224,10 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(capabilities[REPORTS_TASK],['MY'])
                 self.assertEqual(capabilities[COLLECTION_REPORTS_CAPABILITY],['MY'])
                 await runtime.heartbeat(process_commands=False)
+                capabilities=client.post.await_args.kwargs['json']['capabilities']
+                for task in (settlements.TASK, 'shop.orders.collect', REPORTS_TASK, COLLECTION_REPORTS_CAPABILITY):
+                    self.assertEqual(capabilities[task],['MY','MY:local'])
+                await runtime.heartbeat(process_commands=False)
                 self.assertEqual(client.post.await_args.kwargs['json']['capabilities']['listing.catalog'],['MY'])
                 self.assertNotIn(settlements.TASK,client.post.await_args.kwargs['json']['capabilities'])
                 self.assertNotIn(REPORTS_TASK,client.post.await_args.kwargs['json']['capabilities'])
@@ -233,28 +238,38 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import MagicMock
         from matrix_runtime import MatrixRuntime, REPORTS_TASK
 
-        for collect, failure in ((False, None), (False, 'orders'), (True, None), (True, 'orders'), (True, 'settlements')):
-            with self.subTest(collect=collect, failure=failure), tempfile.TemporaryDirectory() as temp:
+        for local, collect, failure in ((False, False, None), (False, False, 'orders'), (False, True, None),
+                                        (False, True, 'orders'), (False, True, 'settlements'),
+                                        (True, False, None), (True, True, None)):
+            with self.subTest(local=local, collect=collect, failure=failure), tempfile.TemporaryDirectory() as temp:
                 steps = []
 
                 async def save_products(*args):
                     steps.append('products')
 
-                async def sync_orders(*args):
+                async def sync_orders(*args, **kwargs):
+                    self.assertEqual(kwargs.get('shop_type'), 'local' if local else None)
+                    if local and not collect:
+                        await kwargs['bind_seller']('1001')
                     steps.append('orders')
                     if failure == 'orders':
                         raise RuntimeError('订单导出失败')
 
-                async def sync_settlements(*args):
+                async def sync_settlements(*args, **kwargs):
+                    self.assertEqual(kwargs.get('shop_type'), 'local' if local else None)
+                    if local and not collect:
+                        await kwargs['bind_seller']('1001')
                     steps.append('settlements')
                     if failure == 'settlements':
                         raise RuntimeError('结算报表导出失败')
 
                 client = SimpleNamespace(post=AsyncMock(return_value={'identity':{}}))
                 runtime = MatrixRuntime(SimpleNamespace(config={}, state={}, client=client), temp, lambda c:None, AsyncMock())
+                runtime.local_report_exports = runtime.combined_order_exports = True
                 runtime.claim = {'item':{'id':7,'result':{'collect_reports':True} if collect else {}},
                                  'tasks':['shop.collect'] if collect else [REPORTS_TASK],'claim_token':'a'*32,'fencing':1,
-                                 'environment':{'site':'MY','container_code':'env-7','name':'测试店铺'}}
+                                 'environment':{'site':'MY','container_code':'env-7','name':'测试店铺',
+                                                'shop_type':'local' if local else 'cross_border'}}
                 runtime.progress = runtime.check_stop = AsyncMock()
                 runtime.upload_collection = AsyncMock(side_effect=save_products)
                 page = SimpleNamespace(close=AsyncMock())
@@ -268,6 +283,7 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 with patch('matrix_runtime.HubstudioClient',return_value=hub), \
                      patch('matrix_runtime.async_playwright',return_value=manager), \
                      patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock), \
+                     patch('matrix_runtime.tiktok.confirm_local_seller',new_callable=AsyncMock,return_value='1001'), \
                      patch('matrix_runtime.tiktok.collect',new_callable=AsyncMock,return_value={}), \
                      patch.object(runtime,'sync_orders_report',side_effect=sync_orders), \
                      patch.object(runtime,'sync_settlement_reports',side_effect=sync_settlements):
@@ -277,6 +293,10 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(steps, expected_steps)
                 expected_status = 'succeeded' if not failure else 'partial_success' if collect else 'failed'
                 self.assertEqual(client.post.await_args.kwargs['json']['status'], expected_status)
+                if local:
+                    bindings = [call.kwargs['json']['seller_id'] for call in client.post.await_args_list
+                                if call.args[0].endswith('/environment-target')]
+                    self.assertEqual(bindings, ['1001'])
                 page.close.assert_awaited_once()
 
     async def test_settlement_reports_upload_pending_batches_in_order_and_remove_temporary_files(self):

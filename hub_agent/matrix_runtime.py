@@ -47,6 +47,7 @@ class MatrixRuntime:
         self.order_exports=False
         self.combined_order_exports=False
         self.collection_reports=False
+        self.local_report_exports=False
 
     @property
     def client(self):return self.host.client
@@ -74,14 +75,8 @@ class MatrixRuntime:
         capabilities={task:list(sites) for task,sites in tiktok.CAPABILITIES.items()}
         capabilities[flash_sales.TASK]=['MY']
         capabilities[flash_sales.COLLECT_TASK]=['MY']
-        if self.settlement_exports:
-            capabilities[settlements.TASK]=['MY']
-        if self.order_exports:
-            capabilities[orders.TASK]=['MY']
-        if self.combined_order_exports:
-            capabilities[REPORTS_TASK]=['MY']
-        if self.collection_reports:
-            capabilities[COLLECTION_REPORTS_CAPABILITY]=['MY']
+        for task in self.report_tasks():
+            capabilities[task]=['MY']
         if self.plugin:
             for task,sites in self.plugin.CAPABILITIES.items():
                 if task in {'shop.collect', settlements.TASK, orders.TASK, REPORTS_TASK, COLLECTION_REPORTS_CAPABILITY}:continue
@@ -92,8 +87,19 @@ class MatrixRuntime:
                 capabilities[task].append('MY:local')
         return capabilities
 
+    def report_tasks(self):
+        return {task for task, enabled in (
+            (settlements.TASK, self.settlement_exports), (orders.TASK, self.order_exports),
+            (REPORTS_TASK, self.combined_order_exports), (COLLECTION_REPORTS_CAPABILITY, self.collection_reports),
+        ) if enabled}
+
     def local_tasks(self):
-        return MY_LOCAL_VERIFIED_TASKS | {flash_sales.TASK} if self.local_pilot_environment else MY_LOCAL_VERIFIED_TASKS
+        tasks = set(MY_LOCAL_VERIFIED_TASKS)
+        if self.local_pilot_environment:
+            tasks.add(flash_sales.TASK)
+        if self.local_report_exports:
+            tasks.update(self.report_tasks())
+        return tasks
 
     def local_execution(self, environment, tasks):
         if environment.get('shop_type', 'cross_border') != 'local':
@@ -114,12 +120,13 @@ class MatrixRuntime:
         try:
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
         except ERPRequestError as error:
-            if error.status != 422 or not (self.typed_shop_profiles or self.settlement_exports or self.order_exports or self.combined_order_exports or self.collection_reports): raise
+            if error.status != 422 or not (self.typed_shop_profiles or self.report_tasks() or self.local_report_exports): raise
             self.typed_shop_profiles=False
             self.settlement_exports=False
             self.order_exports=False
             self.combined_order_exports=False
             self.collection_reports=False
+            self.local_report_exports=False
             payload.pop('my_local_pilot_environment', None)
             payload['capabilities']=self.capabilities()
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
@@ -128,6 +135,7 @@ class MatrixRuntime:
         self.order_exports=result.get('order_exports') is True
         self.combined_order_exports=result.get('combined_order_exports') is True
         self.collection_reports=result.get('collection_reports') is True
+        self.local_report_exports=result.get('local_report_exports') is True
         identity=result.get('hub_identity', self.host.config.get('matrix_hub_identity'))
         if identity != self.host.config.get('matrix_hub_identity'):
             self.host.config['matrix_hub_identity']=identity
@@ -211,12 +219,17 @@ class MatrixRuntime:
         await self.progress('validating_collection','分片上传完成，正在校验商品分页、SKU数量、流量窗口和执行环境' if header.get('collection_kind') in {'product_management','product_analysis'} else '分片上传完成，正在校验完整性、执行环境和数据窗口')
         await self.client.post(self.path(f"collections/{row['id']}/commit"),json=self.credentials())
 
-    async def sync_settlement_reports(self, page, site, login):
+    async def sync_settlement_reports(self, page, site, login, *, bind_seller=None, **profile_args):
+        if bind_seller:
+            await settlements.open_statements(page, site, login, self.check_stop, self.progress,
+                                              bind_seller=bind_seller, **profile_args)
         plan = await self.client.post(self.path('settlements/prepare'), json=self.credentials())
         with tempfile.TemporaryDirectory(prefix='haitoo-settlements-') as directory:
             destination = Path(directory) / 'settlements.xlsx'
-            for index, window in enumerate(plan['windows'][plan['next_batch']:], plan['next_batch']):
-                await settlements.open_statements(page, site, login, self.check_stop, self.progress)
+            start = plan['next_batch']
+            for index, window in enumerate(plan['windows'][start:], start):
+                if not bind_seller or index != start:
+                    await settlements.open_statements(page, site, login, self.check_stop, self.progress, **profile_args)
                 await settlements.download_report(page, window, destination, self.check_stop, self.progress)
                 await self.progress('saving_settlement_export', f"正在导入结算报表 {index+1}/{len(plan['windows'])}")
                 with destination.open('rb') as stream:
@@ -227,24 +240,24 @@ class MatrixRuntime:
                     )
                 destination.unlink()
 
-    async def sync_orders_report(self, page, site, login):
+    async def sync_orders_report(self, page, site, login, **profile_args):
         with tempfile.TemporaryDirectory(prefix='haitoo-orders-') as directory:
             source = Path(directory) / 'original.csv'
             retained = Path(directory) / 'orders.csv'
-            await orders.download_orders(page, site, login, source, self.check_stop, self.progress)
+            await orders.download_orders(page, site, login, source, self.check_stop, self.progress, **profile_args)
             await asyncio.to_thread(orders.retain_order_fields, source, retained)
             await self.progress('saving_orders', '正在保存订单、SKU 和状态')
             with retained.open('rb') as stream:
                 await self.client.post(self.path('orders/report'), data=self.credentials(),
                                        files={'file': (retained.name, stream, 'text/csv')})
 
-    async def sync_order_and_settlement_reports(self, page, site, login, result):
+    async def sync_order_and_settlement_reports(self, page, site, login, result, **profile_args):
         if not result.get('order_sync'):
             await self.check_stop()
-            await self.sync_orders_report(page, site, login)
+            await self.sync_orders_report(page, site, login, **profile_args)
         if not result.get('settlement_sync', {}).get('complete'):
             await self.check_stop()
-            await self.sync_settlement_reports(page, site, login)
+            await self.sync_settlement_reports(page, site, login, **profile_args)
 
     async def run_next(self):
         if not self.enabled or self.host.state.get('matrix_paused'):return False
@@ -310,16 +323,33 @@ class MatrixRuntime:
                 page=await browser.contexts[0].new_page();keep=False
                 try:
                     site=claim['environment']['site']
+                    attempt_login=self.attempt_login
+                    if is_local and attempt_login:
+                        async def local_login(page, account):
+                            return (tiktok.allowed(page.url, site, 'local') and tiktok.allowed(account.login_url, site, 'local')
+                                    and await self.attempt_login(page, account))
+                        attempt_login=local_login
+                    login_session=SellerLogin(hub,environment['container_code'],attempt_login)
                     if report_only:
                         download_session = await browser.new_browser_cdp_session()
-                        login = SellerLogin(hub, environment['container_code'], self.attempt_login)
+                        report_args = dict(profile_args)
+                        if is_local:
+                            seller_bound = False
+
+                            async def bind_seller(seller_id):
+                                nonlocal seller_bound
+                                if not seller_bound:
+                                    await self.client.post(self.path('environment-target'), json={**self.credentials(), 'seller_id': seller_id})
+                                    seller_bound = True
+
+                            report_args['bind_seller'] = bind_seller
                         if both_reports:
-                            await self.sync_order_and_settlement_reports(page, site, login, item['result'])
+                            await self.sync_order_and_settlement_reports(page, site, login_session, item['result'], **report_args)
                         elif orders_only:
-                            await self.sync_orders_report(page, site, login)
+                            await self.sync_orders_report(page, site, login_session, **report_args)
                         else:
                             await self.check_stop()
-                            await self.sync_settlement_reports(page, site, login)
+                            await self.sync_settlement_reports(page, site, login_session, **report_args)
                         await self.client.post(self.path('report'), json={
                             **self.credentials(), 'status': 'succeeded', 'message': '报表同步完成',
                         })
@@ -327,13 +357,6 @@ class MatrixRuntime:
                     # 按任务、站点固定适配器；插件未覆盖的采集站点使用内置实现。
                     adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site,**profile_args)
                     collector=self.adapter('shop.collect',site,**profile_args) if 'shop.collect' in tasks else None
-                    attempt_login=self.attempt_login
-                    if is_local and attempt_login:
-                        async def local_login(page, account):
-                            return (tiktok.allowed(page.url, site, 'local') and tiktok.allowed(account.login_url, site, 'local')
-                                    and await self.attempt_login(page, account))
-                        attempt_login=local_login
-                    login_session=SellerLogin(hub,claim['environment']['container_code'],attempt_login)
                     # 内置上品在上传页检查登录；插件及其他任务由宿主预先完成登录。
                     credentials=self.credentials()
                     if is_local or 'listing.catalog' not in tasks or hasattr(adapter,'upload'):
@@ -424,7 +447,7 @@ class MatrixRuntime:
                         await self.check_stop()
                         collection_report_phase = True
                         download_session = await browser.new_browser_cdp_session()
-                        await self.sync_order_and_settlement_reports(page, site, login_session, item['result'])
+                        await self.sync_order_and_settlement_reports(page, site, login_session, item['result'], **profile_args)
                     await self.client.post(self.path('report'),json={**self.credentials(),'status':'succeeded','message':'全部必需步骤及数据确认完成'})
                 except BaseException:
                     keep = not (report_only or collection_report_phase)

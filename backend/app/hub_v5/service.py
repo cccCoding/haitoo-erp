@@ -740,7 +740,7 @@ def claim(db, agent, item_id):
     if not retransmit and (not access or access.seen_at < utcnow() - timedelta(minutes=5)): fail("目录已过期，请先完整同步")
     for task in tasks:
         if not retransmit and not device_supports(device, task, key, target['container_code']): fail("设备能力已变化，请更新连接器或重新预览")
-    collect_reports = (not retransmit and key == "MY" and "shop.collect" in tasks
+    collect_reports = (not retransmit and "shop.collect" in tasks
                        and device_supports(device, COLLECTION_REPORTS_CAPABILITY, key, target["container_code"]))
     if not retransmit and item.result.get("collect_reports") and not collect_reports:
         fail("继续同步订单和结算单需要更新连接器")
@@ -829,6 +829,7 @@ def bind_environment_target(db, agent, item_id, payload):
     env = db.get(MatrixEnvironment, item.environment_id)
     target = frozen_target(run, item)
     if not profile_key(target): fail('站点或店铺类型不受支持', 422)
+    if env.revision != target["revision"]: fail('执行环境已变化，请重新创建运行')
     shop_type = target.get('shop_type', 'cross_border')
     shop = db.scalar(select(MatrixShop).where(MatrixShop.company_id==agent.company_id, MatrixShop.environment_id==env.id, MatrixShop.shop_type==shop_type))
     if shop_type == 'local' and (not payload.seller_id or shop and shop.verified_seller_id not in (None, payload.seller_id)):

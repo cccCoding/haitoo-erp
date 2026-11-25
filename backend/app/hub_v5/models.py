@@ -75,11 +75,12 @@ class MatrixAccess(Base):
 class MatrixSettlementOrder(TenantRow, Base):
     __tablename__ = "matrix_settlement_orders"
     __table_args__ = (
-        UniqueConstraint("company_id", "owner_id", "environment_id", "order_number", name="uq_matrix_settlement_order"),
-        Index("ix_matrix_order_created", "company_id", "owner_id", "environment_id", "order_created_at", "id"),
+        UniqueConstraint("company_id", "owner_id", "environment_id", "shop_type", "order_number", name="uq_matrix_settlement_order"),
+        Index("ix_matrix_order_created", "company_id", "owner_id", "environment_id", "shop_type", "order_created_at", "id"),
     )
     owner_id: Mapped[int] = mapped_column(Integer)
     environment_id: Mapped[int] = mapped_column(Integer)
+    shop_type: Mapped[str] = mapped_column(String(16), server_default="cross_border")
     order_number: Mapped[str] = mapped_column(String(120))
     order_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     order_status: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -100,11 +101,24 @@ class MatrixSettlementLine(Base):
     source_details: Mapped[list] = mapped_column(JSON)
 
 
+class MatrixLocalSettlementLine(Base):
+    __tablename__ = "matrix_local_settlement_lines"
+    __table_args__ = (UniqueConstraint("order_id", "settled_on", "currency", name="uq_matrix_local_settlement_line"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("matrix_settlement_orders.id", ondelete="CASCADE"))
+    settled_on: Mapped[date] = mapped_column(Date)
+    currency: Mapped[str] = mapped_column(String(3))
+    revenue: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    settlement: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    source_details: Mapped[list] = mapped_column(JSON)
+
+
 class MatrixSettlementSync(TenantRow, Base):
     __tablename__ = "matrix_settlement_syncs"
-    __table_args__ = (UniqueConstraint("company_id", "owner_id", "environment_id", name="uq_matrix_settlement_sync"),)
+    __table_args__ = (UniqueConstraint("company_id", "owner_id", "environment_id", "shop_type", name="uq_matrix_settlement_sync"),)
     owner_id: Mapped[int] = mapped_column(Integer)
     environment_id: Mapped[int] = mapped_column(Integer)
+    shop_type: Mapped[str] = mapped_column(String(16), server_default="cross_border")
     covered_from: Mapped[date] = mapped_column(Date)
     covered_through: Mapped[date] = mapped_column(Date)
     synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

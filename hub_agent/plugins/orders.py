@@ -1,4 +1,4 @@
-"""Export all orders from the authenticated MY cross-border seller page."""
+"""Export all orders from the authenticated MY seller page."""
 import asyncio
 import csv
 import re
@@ -11,6 +11,7 @@ from . import tiktok
 
 TASK = "shop.orders.collect"
 URL = "https://seller.tiktokshopglobalselling.com/order?shop_region=MY&selected_sort=6&tab=all"
+LOCAL_URL = "https://seller-my.tiktok.com/order?selected_sort=6&tab=all"
 FILE_NAME = re.compile(r"^全部\s*订单[-_].*\.csv$", re.I)
 HEADERS = ("Order ID", "Created Time", "Seller SKU", "Quantity", "Order Status")
 
@@ -28,18 +29,26 @@ def retain_order_fields(source, destination):
             writer.writerow({key: row[key].strip() for key in HEADERS})
 
 
-async def download_orders(page, site, login, destination, check_stop, progress):
+async def download_orders(page, site, login, destination, check_stop, progress, *, shop_type="cross_border", bind_seller=None):
     if site != "MY":
-        raise RuntimeError("订单导出目前仅支持马来西亚跨境店")
+        raise RuntimeError("订单导出目前仅支持马来西亚店铺")
+    local = shop_type == "local"
+    entry = LOCAL_URL if local else URL
+    if local:
+        tiktok.capture_context(page, site, shop_type)
     await progress("opening_order_export", "正在打开管理订单的全部标签页")
-    await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+    await page.goto(entry, wait_until="domcontentloaded", timeout=60000)
     await login.wait(page, check_stop, progress)
     if urlsplit(page.url).path != "/order":
-        await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+        await page.goto(entry, wait_until="domcontentloaded", timeout=60000)
         await login.wait(page, check_stop, progress)
     url = urlsplit(page.url)
-    if not tiktok.allowed(page.url, site) or url.path != "/order" or parse_qs(url.query).get("tab") != ["all"]:
+    if not tiktok.allowed(page.url, site, shop_type) or url.path != "/order" or parse_qs(url.query).get("tab") != ["all"]:
         raise RuntimeError("未进入当前店铺管理订单的全部标签页")
+    if local:
+        seller = await tiktok.confirm_local_seller(page, check_stop)
+        if bind_seller:
+            await bind_seller(seller)
     tab = page.get_by_role("tab", name=re.compile(r"^全部(?:\s*[\d,]+)?$"))
     if not await tab.count():
         tab = page.get_by_text("全部", exact=True)

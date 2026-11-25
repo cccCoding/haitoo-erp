@@ -8,15 +8,17 @@ import {label, matrixRequestError, matrixTime} from './matrix'
 import './matrix-drawer.css'
 
 type Amounts = {currency:string; revenue:string; settlement:string}
-type Statement = {statement_number:string; settled_on:string; totals:Amounts[]; skus:(Amounts & {sku_number:string})[]}
+type Statement = {statement_number:string|null; settled_on:string; totals:Amounts[]; skus:(Amounts & {sku_number:string})[]}
 type OrderRow = {
   id:number; order_number:string; created_at:string|null; order_status:string|null;
   items:{seller_sku:string;quantity:number}[]|null; totals:Amounts[]; statements:Statement[];
 }
 type SyncRun = {id:number; status:string; stage:string; error:string|null; saved_batches?:number; total_batches?:number}
 type ReportRun = SyncRun & {orders_saved:boolean; collection_pending?:boolean}
+type ShopType = 'cross_border' | 'local'
 type OrderList = {
   orders:OrderRow[]; total:number; synced_at:string|null; sync:SyncRun|null;
+  site:'MY'|null; shop_type:ShopType|null; environment_revision:number;
   settlement:{synced_at:string|null; covered_through:string|null; sync:SyncRun|null};
   report_sync:ReportRun|null; report_sync_supported:boolean;
 }
@@ -33,6 +35,7 @@ const pageSize = ref(50), page = ref(1), expanded = ref<number|null>(null)
 const data = ref<OrderList|null>(null), scroll = ref<HTMLElement|null>(null)
 const loading = ref(false), submitting = ref(false), loadingError = ref(''), submitError = ref(''), notice = ref('')
 const importing = ref(false), uploading = ref(false), importError = ref(''), importKind = ref<ImportKind>('')
+const selectedSite = ref<'MY'|''>(''), selectedShopType = ref<ShopType|''>(''), savingProfile = ref(false)
 const file = ref<File|null>(null), sheets = ref<string[]>([]), sheet = ref('')
 const defaultRange = financeRangePreset('last30')
 const start = ref(defaultRange.start), end = ref(defaultRange.end), orderNumber = ref('')
@@ -46,9 +49,11 @@ const statusRun = computed(() => data.value?.report_sync)
 const anyActive = computed(() => isActive(statusRun.value) || isActive(legacyOrders.value) || isActive(legacySettlements.value))
 const showLegacy = computed(() => !statusRun.value || isActive(legacyOrders.value) || isActive(legacySettlements.value))
 const reportFailed = computed(() => ['failed','partial_success','awaiting_attention'].includes(statusRun.value?.status || ''))
+const profileReady = computed(() => !!(data.value?.site && data.value.shop_type))
+const canSaveProfile = computed(() => !!(data.value && (data.value.site || selectedSite.value) && (data.value.shop_type || selectedShopType.value)))
 const importConfig = computed(() => importKind.value === 'orders'
   ? {ext:'.csv', format:'CSV', max:64, source:'管理订单'}
-  : {ext:'.xlsx', format:'XLSX', max:20, source:'财务 → 结算单'})
+  : {ext:'.xlsx', format:'XLSX', max:20, source:data.value?.shop_type === 'local' ? '财务 → 交易 → 已结算' : '财务 → 结算单'})
 let disposed = false, request = 0, syncKey = ''
 let timer:ReturnType<typeof setInterval> | undefined
 
@@ -110,11 +115,31 @@ function applyFilters() {
 }
 
 function close() {
-  if (!submitting.value && !importing.value) emit('close')
+  if (!submitting.value && !importing.value && !savingProfile.value) emit('close')
+}
+
+async function saveProfile() {
+  const current = data.value
+  if (props.readOnly || !current || profileReady.value || !canSaveProfile.value || savingProfile.value) return
+  savingProfile.value = true
+  submitError.value = ''
+  try {
+    await api.patch('/hub-v5/environments/overrides', {
+      environments:[{id:props.environment.id, expected_revision:current.environment_revision}],
+      ...(!current.site ? {site:selectedSite.value} : {}),
+      ...(!current.shop_type ? {shop_type:selectedShopType.value} : {}),
+    }, {headers:auth()})
+    await load()
+  } catch (cause) {
+    submitError.value = failure(cause)
+    if (axios.isAxiosError(cause) && cause.response?.status === 409) await load()
+  } finally {
+    savingProfile.value = false
+  }
 }
 
 async function synchronize() {
-  if (props.readOnly || submitting.value || anyActive.value || !data.value?.report_sync_supported) return
+  if (props.readOnly || !profileReady.value || submitting.value || anyActive.value || !data.value?.report_sync_supported) return
   submitting.value = true
   submitError.value = notice.value = ''
   syncKey ||= crypto.randomUUID()
@@ -143,6 +168,7 @@ function resetFile() {
 }
 
 function openImport() {
+  if (props.readOnly || !profileReady.value) return
   importKind.value = ''
   resetFile()
   notice.value = ''
@@ -176,7 +202,11 @@ async function upload() {
     if (disposed) return
     importing.value = false
     const unit = kind === 'orders' ? '笔订单' : '条结算明细'
-    const ignored = kind === 'settlements' && counts.ignored ? `，忽略 ${counts.ignored} 条非订单记录` : ''
+    let ignored = ''
+    if (kind === 'settlements' && counts.ignored) {
+      const adjustments = Object.entries<string>(counts.adjustment_totals || {}).map(([currency, value]) => `${currency} ${amount(value)}`)
+      ignored = adjustments.length ? `，另有 ${counts.ignored} 条非订单记录，合计 ${adjustments.join('、')}` : `，忽略 ${counts.ignored} 条非订单记录`
+    }
     notice.value = `导入完成，新增 ${counts.created}、更新 ${counts.updated}、未变化 ${counts.unchanged} ${unit}${ignored}。`
     changePage(1)
   } catch (cause) {
@@ -197,7 +227,7 @@ async function upload() {
 onMounted(() => {
   void load()
   timer = setInterval(() => {
-    if (!loading.value && !submitting.value && !uploading.value && (anyActive.value || !data.value?.report_sync_supported || syncKey)) void load(true)
+    if (!loading.value && !submitting.value && !uploading.value && !savingProfile.value && (anyActive.value || !data.value?.report_sync_supported || syncKey)) void load(true)
   }, 5000)
 })
 onUnmounted(() => {
@@ -209,7 +239,7 @@ onUnmounted(() => {
 <template>
   <Teleport to="body">
     <div class="modal-backdrop matrix-drawer-backdrop" @click.self="close">
-      <section v-dialog-focus="{close,busy:submitting}" :inert="importing" class="modal-card matrix-drawer" role="dialog" aria-modal="true" aria-labelledby="matrix-orders-title">
+      <section v-dialog-focus="{close,busy:submitting||savingProfile}" :inert="importing" class="modal-card matrix-drawer" role="dialog" aria-modal="true" aria-labelledby="matrix-orders-title">
         <header class="matrix-drawer-header">
           <div>
             <h2 id="matrix-orders-title">{{environment.name}} · 订单</h2>
@@ -240,7 +270,7 @@ onUnmounted(() => {
               <p v-if="showLegacy && (legacyOrders?.error || legacySettlements?.error)" class="order-sync-error">{{[legacyOrders?.error,legacySettlements?.error].filter(Boolean).join('。')}}</p>
             </div>
           </div>
-          <button type="button" class="matrix-drawer-close" :disabled="submitting" aria-label="关闭订单" @click="close">关闭 ×</button>
+          <button type="button" class="matrix-drawer-close" :disabled="submitting||savingProfile" aria-label="关闭订单" @click="close">关闭 ×</button>
         </header>
 
         <div ref="scroll" class="matrix-drawer-content">
@@ -257,14 +287,31 @@ onUnmounted(() => {
               <button type="submit" class="matrix-drawer-button" :disabled="loading || !!dateError">查询</button>
             </form>
             <div v-if="!readOnly" class="order-actions">
-              <button type="button" class="matrix-drawer-button" aria-haspopup="dialog" @click="openImport">导入</button>
-              <button type="button" class="primary matrix-drawer-button" :disabled="submitting || anyActive || !data?.report_sync_supported" @click="synchronize">
+              <button type="button" class="matrix-drawer-button" :disabled="!profileReady" aria-haspopup="dialog" @click="openImport">导入</button>
+              <button type="button" class="primary matrix-drawer-button" :disabled="!profileReady || submitting || anyActive || !data?.report_sync_supported" @click="synchronize">
                 {{submitting || anyActive ? '同步中…' : '同步'}}
               </button>
             </div>
           </div>
 
-          <p v-if="data && !readOnly && !data.report_sync_supported" class="order-hint">请更新或重启连接器以使用订单和结算单同步。</p>
+          <form v-if="data && !readOnly && !profileReady" class="order-profile" @submit.prevent="saveProfile">
+            <p>设置站点和店铺类型后即可导入或同步。</p>
+            <label v-if="!data.site">站点
+              <select v-model="selectedSite" :disabled="savingProfile">
+                <option value="">请选择</option>
+                <option value="MY">马来西亚（MY）</option>
+              </select>
+            </label>
+            <label v-if="!data.shop_type">店铺类型
+              <select v-model="selectedShopType" :disabled="savingProfile">
+                <option value="">请选择</option>
+                <option value="cross_border">跨境店</option>
+                <option value="local">本土店</option>
+              </select>
+            </label>
+            <button type="submit" class="matrix-drawer-button" :disabled="!canSaveProfile || savingProfile">保存设置</button>
+          </form>
+          <p v-else-if="data && !readOnly && !data.report_sync_supported" class="order-hint">请更新或重启连接器以使用订单和结算单同步。</p>
           <p v-else-if="data && !readOnly && !data.settlement.covered_through && !anyActive" class="order-hint">首次同步结算单时覆盖最近 90 天（含当天），更早的数据可通过「导入」补录。</p>
 
           <p v-if="loadingError" class="order-message order-error" role="alert">{{loadingError}} <button type="button" class="order-link" :disabled="loading" @click="load()">重试</button></p>
@@ -292,10 +339,11 @@ onUnmounted(() => {
                     <td colspan="7" class="order-details">
                       <section v-for="statement in order.statements" :key="`${statement.statement_number}-${statement.settled_on}`">
                         <div class="order-statement-header">
-                          <h3>结算单 {{statement.statement_number}} <span>{{statement.settled_on}}</span></h3>
+                          <h3 v-if="statement.statement_number !== null">结算单 {{statement.statement_number}} <span>{{statement.settled_on}}</span></h3>
+                          <h3 v-else>结算日期 {{statement.settled_on}}</h3>
                           <span v-for="total in statement.totals" :key="total.currency">{{total.currency}} 收入 {{amount(total.revenue)}} · 结算 {{amount(total.settlement)}}</span>
                         </div>
-                        <table>
+                        <table v-if="statement.skus.length">
                           <thead><tr><th scope="col">SKU ID</th><th scope="col">币种</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th></tr></thead>
                           <tbody><tr v-for="sku in statement.skus" :key="sku.sku_number"><td>{{sku.sku_number}}</td><td>{{sku.currency}}</td><td class="number-cell">{{amount(sku.revenue)}}</td><td class="number-cell">{{amount(sku.settlement)}}</td></tr></tbody>
                         </table>
@@ -370,6 +418,10 @@ onUnmounted(() => {
 .order-sync-progress{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:4px;color:var(--erp-muted)}
 .order-hint{color:var(--erp-muted)}
 .order-hint,.order-message{margin:0 0 12px;font-size:12px}
+.order-profile,.order-profile label{display:flex;align-items:center;flex-wrap:wrap;gap:8px;color:var(--erp-text-secondary);font-size:12px}
+.order-profile{margin:0 0 12px}
+.order-profile p,.order-profile label,.order-profile select{margin:0}
+.order-profile select{width:auto;min-height:34px}
 .order-message{padding:8px 12px;border-radius:8px;background:var(--erp-primary-soft);color:var(--erp-primary)}
 .matrix-drawer-header .order-sync-error{margin:4px 0 0;color:#9a550e}
 .order-error{background:#fff0f2;color:#a8263a}

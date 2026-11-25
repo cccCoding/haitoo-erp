@@ -145,7 +145,7 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     return {"paused": device.paused, "hub_identity": device.hub_identity, "permissions": grant,
         "enabled": conf["enabled"] and grant["enabled"], "listing_enabled": conf["listing_enabled"] and grant["listing_enabled"],
         "typed_shop_profiles": True, "settlement_exports": True, "order_exports": True, "combined_order_exports": True,
-        "collection_reports": True}
+        "collection_reports": True, "local_report_exports": True}
 
 
 @router.put("/agents/{identity}/connection")

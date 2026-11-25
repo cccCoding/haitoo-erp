@@ -451,7 +451,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
         <button v-if="tab==='environments'" @click="openHistory(row)">运行记录</button>
         <template v-else>
           <button :disabled="!row.shop" @click="showShop(row)">商品</button>
-          <button v-if="row.site==='MY'&&row.shop_type==='cross_border'" :aria-label="`查看 ${row.name} 的订单`" @click="orderEnvironment={id:row.id,name:row.name}">订单</button>
+          <button v-if="!row.site||row.site==='MY'" :aria-label="`查看 ${row.name} 的订单`" @click="orderEnvironment={id:row.id,name:row.name}">订单</button>
           <button :aria-label="`查看 ${row.name} 的秒杀活动`" @click="flashItemId=null;flashEnvironment=row">秒杀活动</button>
         </template>
       </td></tr>

@@ -2,7 +2,7 @@
 import asyncio
 import re
 from datetime import date
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import expect
 
@@ -10,23 +10,35 @@ from . import tiktok
 
 TASK = "shop.settlements.collect"
 URL = "https://seller.tiktokshopglobalselling.com/finance/bills?shop_region=MY&subTab=bills&tab=statements"
+LOCAL_URL = "https://seller-my.tiktok.com/finance/transactions?shop_region=MY&tab=settled_tab"
 FILE_NAME = re.compile(r"^income_[^\s]+\.xlsx$", re.I)
 MAX_BYTES = 20 * 1024 * 1024
 
 
-async def open_statements(page, site, login, check_stop, progress):
+async def open_statements(page, site, login, check_stop, progress, *, shop_type="cross_border", bind_seller=None):
     if site != "MY":
-        raise RuntimeError("结算单同步仅支持马来西亚跨境店")
+        raise RuntimeError("结算单同步仅支持马来西亚店铺")
+    local = shop_type == "local"
+    entry = LOCAL_URL if local else URL
+    path = urlsplit(entry).path
+    if local:
+        tiktok.capture_context(page, site, shop_type)
     await progress("opening_statements", "正在打开商家中心结算单")
-    await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+    await page.goto(entry, wait_until="domcontentloaded", timeout=60000)
     await login.wait(page, check_stop, progress)
-    if urlsplit(page.url).path != "/finance/bills":
-        await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+    if urlsplit(page.url).path != path:
+        await page.goto(entry, wait_until="domcontentloaded", timeout=60000)
         await login.wait(page, check_stop, progress)
-    if not tiktok.allowed(page.url, site) or urlsplit(page.url).path != "/finance/bills":
+    current = urlsplit(page.url)
+    if (not tiktok.allowed(page.url, site, shop_type) or current.path != path
+            or local and parse_qs(current.query).get("tab") != ["settled_tab"]):
         raise RuntimeError("登录后未进入目标店铺的结算单页面")
-    tab = page.get_by_role("tab", name="按结算单查看", exact=True)
+    tab = page.get_by_role("tab", name="已结算" if local else "按结算单查看", exact=True)
     await expect(tab).to_have_attribute("aria-selected", "true", timeout=30000)
+    if local:
+        seller = await tiktok.confirm_local_seller(page, check_stop)
+        if bind_seller:
+            await bind_seller(seller)
 
 
 async def choose_day(page, target, check_stop):
