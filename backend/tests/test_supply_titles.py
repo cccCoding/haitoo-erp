@@ -242,10 +242,13 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
                     db.commit()
                 # 相同幂等键在配置变动后仍返回原任务。
                 self.assertEqual(self.submit(strategy, key=f'localized-fallback-{site}'), identity)
+                with self.sessions() as db:
+                    self.assertEqual(db.get(SupplyJob, identity).snapshot, original)
                 links = self.finish(identity)
                 self.assertTrue(all(link['title'].startswith(title) for link in links))
                 self.assertTrue(all('英文兜底' not in link['title_warnings'][0] for link in links))
                 self.assert_exported_titles(links)
+                original.pop('candidates')
                 with self.sessions() as db:
                     self.assertEqual(db.get(SupplyJob, identity).snapshot, original)
                     records = db.scalars(select(TitleRecord).where(TitleRecord.snapshot['supply_job_id'].as_integer() == identity)).all()

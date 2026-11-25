@@ -234,6 +234,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
             self.assertEqual(job.state, "completed", job.error)
+            self.assertNotIn("candidates", job.snapshot)
             self.assertIsNone(job.export_blob)
             self.assertEqual(job.output_size, len(self.contents[-1]))
             self.assertIsNone(job.lease_owner)
@@ -485,6 +486,8 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
             self.assertEqual(job.state, "retry_wait", job.error)
+            snapshot = copy.deepcopy(job.snapshot)
+            self.assertTrue(snapshot.pop("candidates"))
             self.assertIsNotNone(job.export_blob)
             self.assertEqual(job.upload_attempts, 1)
             first_bytes = bytes(job.export_blob)
@@ -500,7 +503,9 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(self.title.call_count, first_titles)
         self.assertEqual(self.image.call_count, first_images)
         with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, identity).upload_attempts, 2)
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.snapshot, snapshot)
+            self.assertEqual(job.upload_attempts, 2)
             counts = sku_use_counts(db, 1, 4, [item['sku'] for link in state['links'] for item in link['materials']])
             self.assertEqual(sum(counts.values()), 50)
             self.assertLessEqual(max(counts.values()), 3)

@@ -406,6 +406,7 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                         material_id=item["id"], sku=item["sku"], version_hash=item["version_hash"],
                         source="replacement" if item["version_hash"] not in {candidate["version_hash"] for candidate in snap["candidates"]} else "snapshot",
                         link_index=link["index"], successful=True))
+            job.snapshot = {key: value for key, value in job.snapshot.items() if key != "candidates"}
             job.output_key, job.output_sha256, job.output_size = uploaded["key"], uploaded["sha256"], uploaded["size"]
             job.output_expires_at = now() + timedelta(days=settings.supply_file_retention_days)
             job.state, job.stage, job.completed_at, job.error = "completed", "completed", now(), None
