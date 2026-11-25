@@ -50,16 +50,9 @@ if $RELEASE; then
   echo "正式发布产物：dist/$BASENAME.dmg、-update.zip、-manifest.json"
 else
   "$PROJECT_PYTHON" -m PyInstaller --noconfirm --collect-all tzdata --windowed --osx-bundle-identifier com.haitoo.hub-agent --add-data "trusted_keys.json:." --add-data "$PACKAGE_DIRECTORY/agent-version.json:." --name HaitooHubAgent haitoo_hub_agent.py
-  "$PROJECT_PYTHON" -m PyInstaller --noconfirm --collect-all tzdata --console --add-data "trusted_keys.json:." --add-data "$PACKAGE_DIRECTORY/agent-version.json:." --name HaitooHubAgentConsole haitoo_hub_agent.py
-  # 控制台构建中的 Python 动态库可能位于框架内，必须为整个框架生成签名资源。
-  PYTHON_FRAMEWORK=dist/HaitooHubAgentConsole/_internal/Python.framework
-  if [[ -d "$PYTHON_FRAMEWORK" ]]; then
-    codesign --force --sign - "$PYTHON_FRAMEWORK"
-    codesign --verify --deep --strict "$PYTHON_FRAMEWORK"
-  fi
-  cp start_and_pair_macos.command dist/启动并配对.command
-  chmod +x dist/启动并配对.command
-  (cd dist && zip -qry "$PACKAGE_DIRECTORY/$BASENAME.zip" HaitooHubAgent.app HaitooHubAgentConsole 启动并配对.command)
+  (cd dist && zip -qry "$PACKAGE_DIRECTORY/$BASENAME.zip" HaitooHubAgent.app)
+  ditto -x -k "$PACKAGE_DIRECTORY/$BASENAME.zip" "$PACKAGE_DIRECTORY/installer"
+  codesign --verify --deep --strict "$PACKAGE_DIRECTORY/installer/HaitooHubAgent.app"
   mv "$PACKAGE_DIRECTORY/$BASENAME.zip" "dist/$BASENAME.zip"
   if $INTERNAL_RELEASE; then
     "$PROJECT_PYTHON" package_release.py --source dist/HaitooHubAgent.app --output "dist/$BASENAME-update.zip" --preserve-links
