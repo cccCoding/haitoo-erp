@@ -63,8 +63,6 @@ HAITOO_PORTAL_URL=http://localhost:5173 \
 
 macOS 在 `hub_agent` 目录运行 `./build_macos.sh`；Windows 运行 `.\build_windows.ps1 -RunTests`。默认生成内部测试 ZIP；若内置公钥为空则无法在线更新。要在平台发布内部 ZIP，使用下述内部发布模式，额外生成更新 ZIP 和公司的签名清单。
 
-在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」。默认 `test` 模式无需签名配置。每次运行分别构建 Apple 芯片（arm64）和 Intel（x64）包，可从运行详情的 Artifacts 下载。
-
 ### 内部 ZIP 发布（无商业代码签名证书）
 
 两种系统都必须配置公司的 Ed25519 发布私钥、公钥和密钥 ID，配置方式与正式构建共用。无需 Windows PFX、Apple Developer ID 或公证凭据：
@@ -79,7 +77,7 @@ cd hub_agent
 .\build_windows.ps1 -RunTests -InternalRelease
 ```
 
-GitHub Actions 中，macOS 选择 `internal_release` 模式，Windows 只勾选 `internal_release`。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
+在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」，默认模式为 `internal_release`。每次运行分别构建 Apple 芯片（arm64）和 Intel（x64）包，可从运行详情的 Artifacts 下载。Windows 工作流只勾选 `internal_release`。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
 
 内部发布生成首次安装 ZIP、`-update.zip` 与 `-manifest.json`。安装程序与更新包共享公司签名清单，仍检查 Ed25519、包和文件摘要、协议、系统与架构。渠道写入构建元数据及签名清单，不能用服务器参数或环境开关让正式安装跳过系统签名检查。内部模式仅不强制商业代码签名与 Apple 公证；系统仍可拒绝运行，不能承诺静默更新。
 

@@ -4,11 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'test 测试 ZIP / internal_release 内部发布 / release 正式签名及公证'
+        description: 'internal_release 内部发布 / release 正式签名及公证'
         type: choice
-        default: test
+        default: internal_release
         options:
-          - test
           - internal_release
           - release
 
@@ -56,7 +55,6 @@ jobs:
         run: ../.venv/bin/python -m unittest discover -s tests
 
       - name: 准备 Ed25519 发布密钥
-        if: inputs.mode == 'internal_release' || inputs.mode == 'release'
         env:
           RELEASE_PRIVATE_KEY_BASE64: ${{ secrets.HAITOO_RELEASE_PRIVATE_KEY_BASE64 }}
           RELEASE_KEY_ID: ${{ vars.HAITOO_RELEASE_KEY_ID }}
@@ -106,7 +104,6 @@ jobs:
           BUILD_MODE: ${{ inputs.mode }}
         run: |
           case "$BUILD_MODE" in
-            test) ./hub_agent/build_macos.sh ;;
             internal_release) ./hub_agent/build_macos.sh --internal-release ;;
             release) ./hub_agent/build_macos.sh --release ;;
             *) printf '未知构建模式：%s\n' "$BUILD_MODE" >&2; exit 1 ;;
@@ -123,7 +120,7 @@ jobs:
           "$app" check-timezones
 
       - name: 清理签名凭据
-        if: always() && (inputs.mode == 'internal_release' || inputs.mode == 'release')
+        if: always()
         run: |
           rm -f "$RUNNER_TEMP/haitoo-release.pem" "$RUNNER_TEMP/haitoo-signing.p12"
           keychain="$RUNNER_TEMP/haitoo-signing.keychain-db"
