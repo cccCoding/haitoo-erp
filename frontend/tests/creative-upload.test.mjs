@@ -7,6 +7,19 @@ const invalidImage = () => ({ response: { status: 400, data: { code: 'invalid_im
 const asset = content => ({ file: new Blob([content]) })
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+test('Includes selected library images alongside local uploads without uploading the library images again', async () => {
+  const first = 'https://images.example/library-first'
+  const second = 'https://images.example/library-second'
+  const local = asset('local')
+  const uploads = []
+  const urls = await uploadCreativeImages([{ uploadedUrl: first }, local, { uploadedUrl: second }], async file => {
+    uploads.push(file)
+    return 'https://images.example/local'
+  })
+  assert.deepEqual(uploads, [local.file])
+  assert.deepEqual(urls, [first, 'https://images.example/local', second])
+})
+
 test('Skips corrupt rows, processes later rows, preserves order and deduplicates URLs with four workers', async () => {
   const assets = ['slow', 'broken', 'fast', 'same', 'same', 'last'].map(asset)
   let active = 0, peak = 0

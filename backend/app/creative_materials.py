@@ -1,0 +1,337 @@
+"""Three-level company folders and image placements in creative resources."""
+
+from typing import Annotated, Self
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, PositiveInt, StringConstraints, Field, model_validator
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session
+
+from .database import get_db
+from .image_download import MAX_IMAGE_BYTES
+from .image_files import finish_upload
+from .models import Company, CreativeMaterialFolder, CreativeMaterialImage, ImageFile, Role, User
+from .security import require_roles
+from .supply_common import lock_company, timestamp
+
+router = APIRouter(prefix="/creative-materials")
+FolderName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+ImageName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+ImageDigest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+MaterialRoles = require_roles(Role.COMPANY_ADMIN, Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER)
+MAX_IMAGE_PAGE_SIZE = 1000
+
+
+class FolderCreate(BaseModel):
+    name: FolderName
+    parent_id: PositiveInt | None = None
+
+
+class FolderUpdate(BaseModel):
+    name: FolderName | None = None
+    parent_id: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def validate_updates(self) -> Self:
+        if not self.model_fields_set or ("name" in self.model_fields_set and self.name is None):
+            raise ValueError("请提供目录名称或目标上级目录")
+        return self
+
+
+class ImageUpload(BaseModel):
+    name: ImageName
+    upload_token: str | None = None
+    file_token: str | None = None
+
+
+class ImageImport(ImageUpload):
+    folder_id: PositiveInt
+
+
+class MultiImageImport(ImageUpload):
+    folder_ids: list[PositiveInt] = Field(min_length=1)
+
+
+class ImageDuplicateCheck(BaseModel):
+    folder_id: PositiveInt
+    sha256s: list[ImageDigest] = Field(min_length=1, max_length=200)
+
+
+class ImageSelection(BaseModel):
+    image_ids: list[PositiveInt] = Field(min_length=1, max_length=MAX_IMAGE_PAGE_SIZE)
+
+
+class ImageMove(ImageSelection):
+    folder_id: PositiveInt
+
+
+class ImageCopy(ImageMove):
+    source_folder_id: PositiveInt
+
+
+def company_employee(user: User = Depends(MaterialRoles), db: Session = Depends(get_db)) -> User:
+    company = db.get(Company, user.company_id) if user.company_id is not None else None
+    if company is None or not company.is_active:
+        raise HTTPException(403, "公司已停用或不存在")
+    return user
+
+
+def company_admin(user: User = Depends(company_employee)) -> User:
+    if user.role != Role.COMPANY_ADMIN:
+        raise HTTPException(403, "仅公司管理员可管理目录")
+    return user
+
+
+def get_folder(db: Session, company_id: int, folder_id: int, *, leaf: bool = False) -> CreativeMaterialFolder:
+    folder = db.scalar(select(CreativeMaterialFolder).where(
+        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.id == folder_id))
+    if folder is None:
+        raise HTTPException(404, "目录不存在")
+    if leaf and folder.depth != 3:
+        raise HTTPException(422, "请选择三级目录")
+    return folder
+
+
+def check_folder_name(db: Session, folder: CreativeMaterialFolder):
+    siblings = select(CreativeMaterialFolder.id, CreativeMaterialFolder.name).where(
+        CreativeMaterialFolder.company_id == folder.company_id,
+        CreativeMaterialFolder.parent_id == folder.parent_id)
+    if any(identity != folder.id and name.casefold() == folder.name.casefold()
+           for identity, name in db.execute(siblings)):
+        raise HTTPException(409, "该位置已有同名目录")
+
+
+def folder_data(folder: CreativeMaterialFolder) -> dict:
+    return {"id": folder.id, "parent_id": folder.parent_id, "depth": folder.depth, "name": folder.name}
+
+
+@router.get("/folders")
+def list_folders(user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    folders = db.scalars(select(CreativeMaterialFolder).where(
+        CreativeMaterialFolder.company_id == user.company_id).order_by(CreativeMaterialFolder.id))
+    return {"items": [folder_data(folder) for folder in folders]}
+
+
+@router.post("/folders", status_code=201)
+def create_folder(payload: FolderCreate, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+    company_id = user.company_id
+    lock_company(db, company_id)
+    parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
+    depth = parent.depth + 1 if parent else 1
+    if depth > 3:
+        raise HTTPException(422, "目录最多支持三级")
+    folder = CreativeMaterialFolder(company_id=company_id, parent_id=payload.parent_id, depth=depth, name=payload.name)
+    check_folder_name(db, folder)
+    db.add(folder)
+    db.flush()
+    result = folder_data(folder)
+    db.commit()
+    return result
+
+
+@router.patch("/folders/{folder_id}")
+def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+    company_id = user.company_id
+    lock_company(db, company_id)
+    folder = get_folder(db, company_id, folder_id)
+    if "parent_id" in payload.model_fields_set:
+        parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
+        if (parent.depth + 1 if parent else 1) != folder.depth:
+            raise HTTPException(422, "移动后必须保持目录原有层级")
+        folder.parent_id = payload.parent_id
+    if payload.name is not None:
+        folder.name = payload.name
+    check_folder_name(db, folder)
+    result = folder_data(folder)
+    db.commit()
+    return result
+
+
+@router.delete("/folders/{folder_id}")
+def delete_folder(folder_id: int, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+    company_id = user.company_id
+    lock_company(db, company_id)
+    folder = get_folder(db, company_id, folder_id)
+    has_children = db.scalar(select(CreativeMaterialFolder.id).where(
+        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.parent_id == folder_id).limit(1))
+    has_images = db.scalar(select(CreativeMaterialImage.id).where(
+        CreativeMaterialImage.company_id == company_id, CreativeMaterialImage.folder_id == folder_id).limit(1))
+    if has_children or has_images:
+        raise HTTPException(409, "只能删除空目录，请先整理子目录或图片")
+    db.delete(folder)
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/images")
+def list_images(folder_id: PositiveInt, page: int = Query(1, ge=1, le=100_000),
+                page_size: int = Query(48, ge=1, le=MAX_IMAGE_PAGE_SIZE), user: User = Depends(company_employee),
+                db: Session = Depends(get_db)):
+    get_folder(db, user.company_id, folder_id, leaf=True)
+    filters = (CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.folder_id == folder_id)
+    total = db.scalar(select(func.count()).select_from(CreativeMaterialImage).where(*filters))
+    query = (select(CreativeMaterialImage, ImageFile.url, User.name)
+             .join(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id,
+                                   ImageFile.company_id == CreativeMaterialImage.company_id))
+             .outerjoin(User, and_(User.id == CreativeMaterialImage.created_by,
+                                  User.company_id == CreativeMaterialImage.company_id))
+             .where(*filters).order_by(CreativeMaterialImage.id.desc()).offset((page - 1) * page_size).limit(page_size))
+    return {"total": total, "items": [
+        {"id": image.id, "name": image.name, "image_url": url, "created_by": image.created_by,
+         "created_by_name": creator_name, "created_at": timestamp(image.created_at), "can_manage": can_manage_image(user, image)}
+        for image, url, creator_name in db.execute(query)
+    ]}
+
+
+@router.post("/images/check-duplicates")
+def check_image_duplicates(payload: ImageDuplicateCheck, user: User = Depends(company_employee),
+                           db: Session = Depends(get_db)):
+    company_id = user.company_id
+    get_folder(db, company_id, payload.folder_id, leaf=True)
+    matches = db.scalars(select(ImageFile.sha256).join(
+        CreativeMaterialImage, ImageFile.id == CreativeMaterialImage.image_file_id,
+    ).where(ImageFile.company_id == company_id, CreativeMaterialImage.company_id == company_id,
+            CreativeMaterialImage.folder_id == payload.folder_id, ImageFile.sha256.in_(set(payload.sha256s))))
+    return {"duplicate_sha256s": list(matches)}
+
+
+@router.post("/images")
+def import_image(payload: ImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    company_id, user_id = user.company_id, user.id
+    get_folder(db, company_id, payload.folder_id, leaf=True)
+    # 上传登记可能访问 R2 并提交事务。目录校验与归档在之后重新获取公司锁。
+    image_file_id = finish_creative_upload(db, user, payload)
+    lock_company(db, company_id)
+    get_folder(db, company_id, payload.folder_id, leaf=True)
+    result = place_imported_image(db, company_id, payload.folder_id, image_file_id, payload.name, user_id)
+    db.commit()
+    return result
+
+
+def finish_creative_upload(db: Session, user: User, payload: ImageUpload) -> int:
+    image_file = finish_upload(db, user, upload_token=payload.upload_token, file_token=payload.file_token, category="creative")
+    if image_file.size_bytes <= 0 or image_file.size_bytes > MAX_IMAGE_BYTES or image_file.mime_type not in {
+        "image/jpeg", "image/png", "image/webp",
+    }:
+        raise HTTPException(422, "仅支持 JPG、PNG、WebP，且单张不能超过 3MB")
+    return image_file.id
+
+
+def place_imported_image(db: Session, company_id: int, folder_id: int, image_file_id: int, name: str, user_id: int):
+    existing = db.scalar(select(CreativeMaterialImage.id).where(
+        CreativeMaterialImage.company_id == company_id, CreativeMaterialImage.folder_id == folder_id,
+        CreativeMaterialImage.image_file_id == image_file_id))
+    if existing is not None:
+        return {"id": existing, "outcome": "duplicate"}
+    image = CreativeMaterialImage(company_id=company_id, folder_id=folder_id,
+                                  image_file_id=image_file_id, name=name, created_by=user_id)
+    db.add(image)
+    db.flush()
+    return {"id": image.id, "outcome": "created"}
+
+
+def available_import_folders(db: Session, company_id: int, folder_ids: list[int]) -> set[int]:
+    return set(db.scalars(select(CreativeMaterialFolder.id).where(
+        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.depth == 3,
+        CreativeMaterialFolder.id.in_(folder_ids))))
+
+
+@router.post("/images/import-to-folders")
+def import_to_folders(payload: MultiImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    company_id, user_id = user.company_id, user.id
+    folder_ids = list(dict.fromkeys(payload.folder_ids))
+    unavailable = {"outcome": "error", "error": "目标目录已不可用"}
+    if not available_import_folders(db, company_id, folder_ids):
+        return {"results": dict.fromkeys(folder_ids, unavailable)}
+    image_file_id = finish_creative_upload(db, user, payload)
+    lock_company(db, company_id)
+    available = available_import_folders(db, company_id, folder_ids)
+    results = {}
+    for folder_id in folder_ids:
+        results[folder_id] = (place_imported_image(db, company_id, folder_id, image_file_id, payload.name, user_id)
+                              if folder_id in available else unavailable)
+    db.commit()
+    return {"results": results}
+
+
+def can_manage_image(user: User, image: CreativeMaterialImage) -> bool:
+    return user.role == Role.COMPANY_ADMIN or image.created_by == user.id
+
+
+def selected_images(db: Session, user: User, image_ids: list[int]) -> list[CreativeMaterialImage]:
+    ids = list(dict.fromkeys(image_ids))
+    images = {image.id: image for image in db.scalars(select(CreativeMaterialImage).where(
+        CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.id.in_(ids)))}
+    if len(images) != len(ids):
+        raise HTTPException(404, "部分图片已不存在")
+    if any(not can_manage_image(user, image) for image in images.values()):
+        raise HTTPException(403, "只能整理自己导入的图片")
+    return [images[identity] for identity in ids]
+
+
+def image_move_statuses(db: Session, company_id: int, folder_id: int, images: list[CreativeMaterialImage]):
+    file_ids = {image.image_file_id for image in images if image.folder_id != folder_id}
+    seen = set(db.scalars(select(CreativeMaterialImage.image_file_id).where(
+        CreativeMaterialImage.company_id == company_id, CreativeMaterialImage.folder_id == folder_id,
+        CreativeMaterialImage.image_file_id.in_(file_ids)))) if file_ids else set()
+    statuses = {}
+    for image in images:
+        if image.folder_id == folder_id:
+            statuses[image.id] = "already-there"
+        elif image.image_file_id in seen:
+            statuses[image.id] = "duplicate"
+        else:
+            statuses[image.id] = "movable"
+            seen.add(image.image_file_id)
+    return statuses
+
+
+@router.post("/images/check-move")
+def check_image_move(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    images = selected_images(db, user, payload.image_ids)
+    get_folder(db, user.company_id, payload.folder_id, leaf=True)
+    return {"statuses": image_move_statuses(db, user.company_id, payload.folder_id, images)}
+
+
+@router.patch("/images")
+def move_images(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    lock_company(db, user.company_id)
+    images = selected_images(db, user, payload.image_ids)
+    get_folder(db, user.company_id, payload.folder_id, leaf=True)
+    statuses = image_move_statuses(db, user.company_id, payload.folder_id, images)
+    if "duplicate" in statuses.values():
+        raise HTTPException(409, "移动的图片存在重复内容，请调整选择或目标目录")
+    moving = [image for image in images if statuses[image.id] == "movable"]
+    for image in moving:
+        image.folder_id = payload.folder_id
+    db.commit()
+    return {"count": len(moving)}
+
+
+@router.post("/images/copy")
+def copy_images(payload: ImageCopy, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    if payload.source_folder_id == payload.folder_id:
+        raise HTTPException(422, "请选择其他目录")
+    company_id = user.company_id
+    lock_company(db, company_id)
+    images = selected_images(db, user, payload.image_ids)
+    if any(image.folder_id != payload.source_folder_id for image in images):
+        raise HTTPException(409, "部分图片已移出原目录，请重新选择图片")
+    get_folder(db, company_id, payload.folder_id, leaf=True)
+    statuses = image_move_statuses(db, company_id, payload.folder_id, images)
+    copies = [CreativeMaterialImage(company_id=company_id, folder_id=payload.folder_id,
+                                     image_file_id=image.image_file_id, name=image.name, created_by=user.id)
+              for image in images if statuses[image.id] == "movable"]
+    db.add_all(copies)
+    db.commit()
+    return {"created": len(copies), "duplicate": len(images) - len(copies)}
+
+
+@router.post("/images/batch-delete")
+def delete_images(payload: ImageSelection, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    lock_company(db, user.company_id)
+    images = selected_images(db, user, payload.image_ids)
+    for image in images:
+        db.delete(image)
+    db.commit()
+    return {"count": len(images)}

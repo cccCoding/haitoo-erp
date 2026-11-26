@@ -364,6 +364,8 @@ app.include_router(agent_installers_router)
 from .hub_v5.limits import MatrixRequestLimit
 app.add_middleware(MatrixRequestLimit)
 app.include_router(material_styles_router)
+from .creative_materials import router as creative_materials_router
+app.include_router(creative_materials_router)
 from .finance import router as finance_router
 app.include_router(finance_router)
 from .title_api import router as title_router, generate_single

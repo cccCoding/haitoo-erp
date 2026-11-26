@@ -1,8 +1,6 @@
-export interface CreativeUploadAsset {
-  file: Blob
-  uploadedUrl?: string
-  skippedReason?: string
-}
+export type CreativeUploadAsset = { skippedReason?: string } & (
+  { file: Blob; uploadedUrl?: string } | { file?: never; uploadedUrl: string }
+)
 
 export interface CreativeSubmissionNotice {
   message: string
@@ -22,7 +20,7 @@ export async function uploadCreativeImages(
       if (index >= snapshot.length) return
       const asset = snapshot[index]
       if (asset.skippedReason) continue
-      if (asset.uploadedUrl) { urls[index] = asset.uploadedUrl; continue }
+      if (!asset.file || asset.uploadedUrl) { urls[index] = asset.uploadedUrl; continue }
       try {
         asset.uploadedUrl = await upload(asset.file)
         urls[index] = asset.uploadedUrl

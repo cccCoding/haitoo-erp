@@ -2,7 +2,7 @@ import enum
 from decimal import Decimal
 from datetime import date, datetime
 from uuid import uuid4
-from sqlalchemy import Boolean, Date, DateTime, Enum, Float, Index, Integer, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME, MEDIUMBLOB
 from sqlalchemy.orm import Mapped, mapped_column
 from .supply_title_rules import MAXIMUM as SUPPLY_TITLE_MAXIMUM
@@ -586,6 +586,33 @@ class ImageFile(Base):
     url: Mapped[str] = mapped_column(String(500))
     mime_type: Mapped[str] = mapped_column(String(40))
     size_bytes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class CreativeMaterialFolder(Base):
+    __tablename__ = "creative_material_folders"
+    __table_args__ = (Index("ix_creative_folder_parent", "company_id", "parent_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column()
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("creative_material_folders.id"))
+    depth: Mapped[int] = mapped_column()
+    name: Mapped[str] = mapped_column(String(100))
+
+
+class CreativeMaterialImage(Base):
+    __tablename__ = "creative_material_images"
+    __table_args__ = (
+        UniqueConstraint("company_id", "folder_id", "image_file_id", name="uq_creative_image_folder_file"),
+        Index("ix_creative_image_gallery", "company_id", "folder_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column()
+    folder_id: Mapped[int] = mapped_column(ForeignKey("creative_material_folders.id"))
+    image_file_id: Mapped[int] = mapped_column(ForeignKey("image_files.id"))
+    name: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[int] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
