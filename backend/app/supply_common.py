@@ -124,7 +124,7 @@ def validate_template(template, *, validate_title=True):
 def validate_title_fallback(profile):
     """新货盘快照明确兜底语言；历史词库快照沿用其站点语言。"""
     from .title_service import validate_localized_title
-    value = profile['fallback_title'].strip()
+    value = (profile['fallback_title'] or '').strip()
     if not MINIMUM <= len(value) <= MAXIMUM:
         raise ProviderError(f'货盘兜底标题长度须为 {MINIMUM}–{MAXIMUM} 个字符，实际 {len(value)} 字符')
     if profile.get('fallback_language') == 'en':
@@ -142,7 +142,7 @@ def supply_title_snapshot(db, company_id, template, site):
     if not market:
         raise HTTPException(400, configuration_error)
     try:
-        profile = profile_snapshot(db, market, template.id)
+        profile = profile_snapshot(db, market, template['id'])
     except HTTPException as exc:
         if exc.status_code != 400:
             raise
@@ -150,12 +150,12 @@ def supply_title_snapshot(db, company_id, template, site):
     localized_fallback = bool((profile['fallback_title'] or '').strip())
     profile['fallback_language'] = market.language if localized_fallback else 'en'
     if not localized_fallback:
-        profile['fallback_title'] = template.supply_fallback_title
+        profile['fallback_title'] = template.get('supply_fallback_title')
     try:
         profile['fallback_title'] = validate_title_fallback(profile)
     except ProviderError as exc:
         raise HTTPException(400, f'货盘兜底标题无效，请检查标题配置：{exc}') from exc
-    return market.id, profile
+    return {'title_engine': 'v2', 'title_market_id': market.id, 'title_profile': profile}
 
 
 def material_snapshot(asset, version, url=None):
@@ -211,18 +211,6 @@ def validate_strategy(db, user, parameters):
     if rows > 4994:
         raise HTTPException(400, f"预计 {rows} 行，超过 4,994 行限制")
     return template, catalog, snapshot, rows
-
-
-def unique_title(value, fallback, link_index):
-    base = unicodedata.normalize("NFKC", " ".join(str(value or "").split())).strip('"\' ')
-    try:
-        validate_generated_title(base)
-        if len(base) > MAXIMUM:
-            raise ProviderError('货盘标题超过正文上限')
-    except ProviderError:
-        base = validate_fallback(fallback)
-    suffix = f" - L{link_index + 1:02d}"
-    return base + suffix
 
 
 def normalize_title(value):

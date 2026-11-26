@@ -15,14 +15,13 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import aliased
 
 from .config import get_settings
-from .credentials import decrypt_secret
 from .supply_title_rules import MINIMUM, MAXIMUM, TARGET_MINIMUM, TARGET_MAXIMUM
 from .ai_providers import DEEPSEEK_TITLE_MODEL, ProviderError, validate_generated_title
 from .database import SessionLocal
 from .models import Company, ProductTemplate, SupplyJob, SupplyJobMaterial, User
 from .supply_common import (ACTIVE_STATES, digest, eligible_materials,
-    lock_company, normalize_title, now, sizes, template_snapshot,
-    template_version, unique_title, user_can_run)
+    lock_company, normalize_title, now, sizes, supply_title_snapshot, template_snapshot,
+    template_version, user_can_run)
 from .supply_files import delete_supply_export, list_supply_exports, upload_supply_export
 from .supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts, validate_link_quota
 from .image_files import resolve_export_images
@@ -268,6 +267,11 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
     beat = asyncio.create_task(heartbeat())
     try:
         def prepare(db, job):
+            upgrade_titles = job.snapshot.get('title_engine') != 'v2'
+            if upgrade_titles:
+                snapshot = job.snapshot
+                title_site = snapshot["strategy"].get("title_site", "MY")
+                job.snapshot = {**snapshot, **supply_title_snapshot(db, job.company_id, snapshot["template"], title_site)}
             if (job.checkpoint or {}).get("quota_version") != QUOTA_VERSION:
                 # 旧检查点可能在单批次内已经超限；旧标题、Excel 均与旧选图绑定。
                 snapshot = job.snapshot
@@ -276,61 +280,39 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 links = allocate_links(snapshot["candidates"], snapshot["strategy"]["sku_count"],
                     snapshot["strategy"]["link_count"], snapshot["seed"], used, sample=style_sample)
                 job.checkpoint = {"links": links, "quota_version": QUOTA_VERSION}
+            elif upgrade_titles:
+                # 保留已经分配的素材（包括矩阵预占），重新生成词库标题与 Excel。
+                links = [{key: value for key, value in link.items()
+                          if key not in ('title', 'title_source', 'title_warnings', 'generation_id')}
+                         for link in job.checkpoint["links"]]
+                job.checkpoint = {"links": links, "quota_version": QUOTA_VERSION}
+            else:
+                links = None
+            if links is not None:
                 job.export_blob, job.upload_attempts = None, 0
-                job.progress = {"links_done": 0, "links_total": snapshot["strategy"]["link_count"]}
+                job.progress = {"links_done": 0, "links_total": len(links)}
                 job.stage = "titles"
             return {"snapshot": copy.deepcopy(job.snapshot), "company_id": job.company_id,
-                "export_blob": job.export_blob, "secret": db.get(Company, job.company_id).supply_ai_secret_encrypted}
+                "export_blob": job.export_blob}
         data = mutate(job_id, epoch, owner, prepare, session_factory)
         snap, company_id = data["snapshot"], data["company_id"]
         strategy, template = snap["strategy"], snap["template"]
 
         if not data["export_blob"]:
-            try:
-                api_key = decrypt_secret(data["secret"]) if data["secret"] else None
-            except Exception:
-                api_key = None
-
             async def generate(index):
                 async with title_semaphore:
-                    if snap.get('title_engine') == 'v2':
-                        state = save(lambda value, db, job: None)
-                        link = state['links'][index]
-                        if link.get('title'):
-                            return
-                        result = await request_market_title(job_id, epoch, index, link['materials'][0]['url'], session_factory)
-                        title = result['title'] + f" - L{index + 1:02d}"
-                        def complete_market(value, db, job):
-                            value['links'][index].update(title=title, title_source=result.get('source', 'ai'),
-                                generation_id=result['generation_id'], title_warnings=result.get('warnings', []))
-                            job.progress = {'links_total': strategy['link_count'],
-                                'links_done': sum(bool(row.get('title')) for row in value['links'])}
-                        save(complete_market)
+                    state = save(lambda value, db, job: None)
+                    link = state['links'][index]
+                    if link.get('title'):
                         return
-                    while True:
-                        state = save(lambda value, db, job: None)
-                        if state["links"][index].get("title"):
-                            return
-                        count = state.get("title_attempts", {}).get(str(index), 0)
-                        result = None
-                        if api_key and count < 4:
-                            def consume(value, db, job):
-                                value.setdefault("title_attempts", {})[str(index)] = count + 1
-                            save(consume, "titles")
-                            try:
-                                result = await request_title(api_key, template, "")
-                            except Exception:
-                                if count < 3:
-                                    await asyncio.sleep(RETRY_DELAYS[count])
-                                    continue
-                        title = unique_title(result, template["supply_fallback_title"], index)
-                        def complete(value, db, job):
-                            value["links"][index]["title"] = title
-                            value["links"][index]["title_source"] = "ai" if result else "fallback"
-                            job.progress = {"links_total": strategy["link_count"],
-                                "links_done": sum(bool(link.get("title")) for link in value["links"])}
-                        save(complete)
-                        return
+                    result = await request_market_title(job_id, epoch, index, link['materials'][0]['url'], session_factory)
+                    title = result['title'] + f" - L{index + 1:02d}"
+                    def complete_title(value, db, job):
+                        value['links'][index].update(title=title, title_source=result['source'],
+                            generation_id=result['generation_id'], title_warnings=result.get('warnings', []))
+                        job.progress = {'links_total': strategy['link_count'],
+                            'links_done': sum(bool(row.get('title')) for row in value['links'])}
+                    save(complete_title)
             await asyncio.gather(*(generate(index) for index in range(strategy["link_count"])))
 
             chart = (template.get("size_chart_url") or "").strip()

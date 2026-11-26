@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from .. import hub
 from ..security import validate_supply_user_access
 from ..models import Company, User, Role, HubAgent, HubUploadTask, HubRuntimeLock, SupplyStrategy, SupplyJob, TiktokCategoryCatalog
-from ..supply_common import digest, validate_strategy, eligible_materials, template_version
+from ..supply_common import digest, validate_strategy, eligible_materials, supply_title_snapshot, template_version
 from ..tiktok_export import catalog_listing_options
 from .models import *
 from . import permissions
@@ -407,12 +407,15 @@ def require_strategy_profile(key, catalog, parameters):
 def freeze_strategy(db, actor, strategy_id, key='MY'):
     strategy = owned(db, SupplyStrategy, strategy_id, actor, "user_id")
     parameters = copy.deepcopy(strategy.parameters)
+    parameters.setdefault("title_site", "MY")
     template, catalog, snapshot, rows = validate_strategy(db, actor, parameters)
     require_strategy_profile(key, catalog, parameters)
+    title_snapshot = supply_title_snapshot(db, actor.company_id, snapshot, parameters["title_site"])
     version = template_version(snapshot)
     candidates = eligible_materials(db, actor.company_id, template.id, version, parameters.get("infringement_filter", "include"))
     if len(candidates) > 20000: fail("单站点候选素材超过20000条，请缩小公开货盘模板范围", 422)
     return {"strategy_id": strategy.id, "name": strategy.name, "parameters": parameters, "template": snapshot, "template_version": version,
+        "title_snapshot": title_snapshot,
         "catalog_type": catalog.template_type, "catalog_site": catalog.site, "catalog_options": copy.deepcopy(catalog_listing_options(catalog)), "category_blob": base64.b64encode(catalog.template_blob).decode(), "candidates": candidates, "expected_rows": rows}
 
 

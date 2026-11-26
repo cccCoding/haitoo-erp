@@ -587,7 +587,7 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
     parameters.setdefault("infringement_filter", "include")
     parameters.setdefault("title_site", "MY")
     template, catalog, snapshot, rows = validate_strategy(db, user, parameters)
-    title_market_id, title_profile = supply_title_snapshot(db, user.company_id, template, parameters['title_site'])
+    title_snapshot = supply_title_snapshot(db, user.company_id, snapshot, parameters['title_site'])
     version = template_version(snapshot)
     candidates = eligible_materials(db, user.company_id, template.id, version, parameters["infringement_filter"])
     from .supply_worker import style_sample
@@ -606,7 +606,7 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
         template_id=template.id, category_catalog_id=catalog.id,
         idempotency_key=payload.idempotency_key, request_hash=request_hash,
         snapshot={"strategy": parameters, "template": snapshot, "template_version": version,
-            "title_engine": "v2", "title_profile": title_profile, "title_market_id": title_market_id,
+            **title_snapshot,
             "catalog_options": copy.deepcopy(catalog_listing_options(catalog)), "catalog_type": catalog.template_type,
             "candidates": candidates, "seed": seed, "user_name": actor.name,
             "internal_usage": actor.role != Role.SUPPLY_USER, "expected_rows": rows},

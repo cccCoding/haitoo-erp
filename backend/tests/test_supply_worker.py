@@ -13,12 +13,14 @@ from unittest.mock import AsyncMock, patch
 from openpyxl import load_workbook
 from sqlalchemy import select
 
+from app.ai_providers import ProviderError
 from app.credentials import encrypt_secret
 from app.models import (Company, MaterialAsset, MaterialStyle, ProductTemplate, SupplyJob,
                         SupplyJobMaterial, TiktokCategoryCatalog, User, UserTemplateWhiteImage)
 from app.supply_common import (digest, eligible_materials, normalize_title,
-                              template_snapshot, template_version, unique_title)
+                              supply_title_snapshot, template_snapshot, template_version)
 from app.supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
+from app.title_models import TitleRecord, TitleTemplateProfile
 if __package__:
     from .test_supply_catalog import SupplyFixture
 else:
@@ -169,15 +171,23 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.configure_supply_titles()
-        from app.ai_providers import ProviderError
-        self.enterContext(patch('app.title_service.ask_json', new=AsyncMock(side_effect=ProviderError('测试模型不可用'))))
+        self.title = AsyncMock(return_value=(
+            "Gaun Wanita Lengan Panjang dengan Corak Bunga dan Potongan Longgar untuk Pemakaian Harian, "
+            "Garis Leher Bulat, Labuh hingga Buku Lali, Kain Ringan dengan Lipatan Lembut dan Kemasan Jahitan Rapi"
+        ))
+
+        async def answer(api_key, instructions, data, **kwargs):
+            if 'manual' in data:
+                return {'attributes': [{'tag': '品类', 'value': '连衣裙', 'localized_value': 'Gaun Wanita',
+                                        'evidence': '模板已确认品类', 'source': 'manual'}]}
+            return {'title': await self.title()}
+
+        self.enterContext(patch('app.title_service.ask_json', side_effect=answer))
         from app import supply_worker
         self.worker = supply_worker
         settings = supply_worker.get_settings().model_copy(update={"supply_heartbeat_seconds": 3600})
         self.enterContext(patch("app.supply_worker.get_settings", return_value=settings))
         self.enterContext(patch("app.supply_worker.RETRY_DELAYS", (0, 0, 0)))
-        self.title = self.enterContext(patch("app.supply_worker.request_title", new_callable=AsyncMock,
-                                            return_value="Printed Long Sleeve Nursing Maxi Dress for Daily Wear"))
         self.image = self.image_mock
         self.contents = []
         def upload(company, job, epoch, filename, content):
@@ -210,10 +220,12 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             parameters.update(stock=999, cod="Y", title_requirements="")
             source = eligible_materials(db, 1, 1, version) if candidates is None else candidates
             catalog = db.get(TiktokCategoryCatalog, 1)
+            title_snapshot = supply_title_snapshot(db, 1, template, "MY")
             job = SupplyJob(company_id=1, user_id=uid, agent_id=1, agent_name="原代理", template_id=1,
                 category_catalog_id=1, idempotency_key=key or f"job-{random.random()}", request_hash="a" * 64,
                 category_blob=catalog.template_blob,
                 snapshot={"strategy": parameters, "template": template, "template_version": version,
+                    **title_snapshot,
                     "catalog_options": copy.deepcopy(catalog.parsed_options), "catalog_type": catalog.template_type,
                     "candidates": copy.deepcopy(source), "seed": "fixed-seed", "user_name": "用户", "internal_usage": False,
                     "expected_rows": 5 * link_count * 2})
@@ -309,7 +321,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
         rows = self.export_rows()
         self.assertEqual(len({normalize_title(row["product_name"]) for row in rows}), 10)
         self.assertEqual({row["product_name"] for row in rows}, {
-            f"Printed Long Sleeve Nursing Maxi Dress for Daily Wear - L{index:02d}" for index in range(1, 11)})
+            f"{self.title.return_value} - L{index:02d}" for index in range(1, 11)})
         self.assertTrue(all(row["seller_sku"].endswith(("-S", "-M")) for row in rows))
         self.assertTrue(all(25 <= len(link["title"]) <= 255 for link in state["links"]))
 
@@ -389,12 +401,61 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
         self.run_job(identity)
         state = self.assert_completed(identity)
         self.assertEqual(state['quota_version'], QUOTA_VERSION)
-        self.assertEqual(set(state['title_attempts'].values()), {1})
+        self.assertNotIn('title_attempts', state)
+        self.assertTrue(all(link['generation_id'] != 99999 for link in state['links']))
         self.assertEqual(self.title.call_count, 10)
         self.assertLessEqual(max(Counter(item['sku'] for link in state['links']
                                         for item in link['materials']).values()), 3)
         with self.sessions() as db:
             self.assertEqual(db.get(SupplyJob, identity).upload_attempts, 1)
+
+    def test_pending_v1_replaces_titles_and_workbook_but_preserves_reserved_links(self):
+        identity = self.make_job()
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            job.snapshot = {**job.snapshot, 'title_engine': 'v1', 'title_profile': None, 'title_market_id': None}
+            links = allocate_links(job.snapshot['candidates'], 5, 10, 'reserved-links', {},
+                                   sample=self.worker.style_sample)
+            for link in links:
+                link['combination_hash'] = f"reservation-{link['index']}"
+            job.checkpoint = {'quota_version': QUOTA_VERSION, 'title_attempts': {'0': 1},
+                'links': [{**link, 'title': '8T Old title', 'title_source': 'ai'} for link in links]}
+            job.export_blob, job.upload_attempts = b'old workbook', 2
+            db.commit()
+
+        with patch.object(self.worker, 'style_sample', side_effect=AssertionError('已预占的组合须保留')), \
+             patch.object(self.worker, 'request_title', new_callable=AsyncMock) as old_engine:
+            self.run_job(identity)
+            old_engine.assert_not_awaited()
+
+        state = self.assert_completed(identity)
+        self.assertNotIn('title_attempts', state)
+        self.assertEqual(self.title.await_count, 10)
+        for old_link, updated_link in zip(links, state['links'], strict=True):
+            self.assertEqual(updated_link['materials'], old_link['materials'])
+            self.assertEqual(updated_link['combination_hash'], old_link['combination_hash'])
+            self.assertTrue(updated_link['generation_id'])
+            self.assertTrue(updated_link['title'].startswith(self.title.return_value))
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.snapshot['title_engine'], 'v2')
+            self.assertEqual(job.upload_attempts, 1)
+
+    def test_pending_v1_missing_title_configuration_fails_before_generating_or_uploading(self):
+        identity = self.make_job()
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            job.snapshot = {**job.snapshot, 'title_engine': 'v1', 'title_profile': None, 'title_market_id': None}
+            db.delete(db.scalar(select(TitleTemplateProfile)))
+            db.commit()
+
+        self.run_job(identity)
+        self.title.assert_not_awaited()
+        self.upload.assert_not_called()
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.state, 'failed')
+            self.assertIn('完善马来西亚站点该模板的词库配置', job.error)
 
     def test_legacy_job_with_insufficient_quota_fails_without_upload_or_usage(self):
         with self.sessions() as db:
@@ -458,11 +519,13 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
 
     def test_title_failure_has_durable_four_call_budget_then_fallback(self):
         identity = self.make_job()
-        self.title.side_effect = ValueError("provider failed")
+        self.title.side_effect = ProviderError("provider failed")
         self.run_job(identity)
         state = self.assert_completed(identity)
         self.assertEqual(self.title.call_count, 40)
-        self.assertEqual(set(state["title_attempts"].values()), {4})
+        with self.sessions() as db:
+            records = [db.get(TitleRecord, link['generation_id']) for link in state['links']]
+            self.assertTrue(all(record.attempts == 4 and record.source == 'fallback' for record in records))
         self.assertEqual([link["title"] for link in state["links"]], [
             f"Printed Long Sleeve Nursing Maxi Dress - L{index:02d}" for index in range(1, 11)])
         self.assertEqual(len({normalize_title(link["title"]) for link in state["links"]}), 10)
@@ -565,16 +628,6 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             self.assertIsNotNone(job.output_deleted_at)
             self.assertTrue(job.snapshot)
             self.assertIsNone(db.get(SupplyJob, retained).output_deleted_at)
-
-    def test_stable_title_codes_survive_normalization_and_truncation(self):
-        titles = [unique_title("Ａ" * 255, "Printed Long Sleeve Nursing Maxi Dress", index) for index in range(100)]
-        self.assertEqual(len({normalize_title(title) for title in titles}), 100)
-        self.assertTrue(all(len(title) <= 255 for title in titles))
-        self.assertTrue(titles[0].endswith(" - L01"))
-        self.assertTrue(titles[9].endswith(" - L10"))
-        self.assertTrue(titles[98].endswith(" - L99"))
-        self.assertTrue(titles[99].endswith(" - L100"))
-
 
 if __name__ == "__main__":
     unittest.main()

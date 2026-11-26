@@ -6,7 +6,7 @@ import time
 from datetime import timedelta
 from sqlalchemy import select
 from ..models import SupplyJob, SupplyJobMaterial, SupplyAgent, User, Company, Role, HubUploadTask, HubUploadAttempt
-from ..supply_common import ACTIVE_STATES, digest, user_can_run
+from ..supply_common import ACTIVE_STATES, digest, supply_title_snapshot, user_can_run
 from ..supply_files import read_supply_export
 from ..supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
 from . import permissions
@@ -72,6 +72,11 @@ def enqueue(db, item, run):
         return None
     frozen = run.frozen["strategies"][profile_key(frozen_target(run, item))]
     params, candidates = copy.deepcopy(frozen["parameters"]), frozen["candidates"]
+    params.setdefault("title_site", "MY")
+    title_snapshot = frozen.get("title_snapshot")
+    if not title_snapshot:
+        # 升级前创建的矩阵运行仍可按原策略补齐词库快照。
+        title_snapshot = supply_title_snapshot(db, item.company_id, frozen["template"], params["title_site"])
     seed = secrets.token_hex(16)
     links = []
     occupied = {r.combination_hash: r for r in db.scalars(select(MatrixAllocation).where(MatrixAllocation.shop_id == item.shop_id)).all()}
@@ -103,7 +108,7 @@ def enqueue(db, item, run):
         else:
             db.add(MatrixAllocation(company_id=item.company_id, shop_id=item.shop_id, combination_hash=link["combination_hash"], item_id=item.id, payload=link))
     snap = {"strategy": params, "template": frozen["template"], "template_version": frozen["template_version"],
-        "title_engine": "v1", "title_profile": None, "title_market_id": None, "catalog_options": frozen["catalog_options"],
+        **title_snapshot, "catalog_options": frozen["catalog_options"],
         "catalog_type": frozen["catalog_type"], "candidates": candidates, "seed": seed, "internal_usage": owner.role != Role.SUPPLY_USER,
         "expected_rows": frozen["expected_rows"], "user_name": owner.name}
     job = SupplyJob(company_id=item.company_id, user_id=run.owner_id, strategy_id=frozen["strategy_id"],

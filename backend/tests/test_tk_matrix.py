@@ -23,6 +23,7 @@ from app.supply_common import digest
 class MatrixTests(SupplyFixture,unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.configure_supply_titles()
         self.app.include_router(router);self.app.include_router(release_router)
         from app.hub_v5.management import router as management_router
         self.app.include_router(management_router)
@@ -859,13 +860,52 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/environment-target',agent=8,json=creds).status_code,403)
 
     def test_listing_can_prepare_using_environment_target(self):
+        from app.title_models import TitleTemplateProfile
+
         run,_=self.make_run(self.plan(listing=True));item,creds=self.claim(run)
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/environment-target',json=creds).status_code,200)
+        with self.sessions() as db:
+            db.scalar(select(TitleTemplateProfile)).fallback_title = 'Gaun Wanita Bercorak Bunga dengan Lengan Panjang'
+            db.commit()
         response=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         self.assertEqual(response.status_code,200,response.text)
         with self.sessions() as db:
             self.assertIsNotNone(db.get(MatrixItem,item).shop_id)
-            self.assertIsNotNone(db.get(MatrixItem,item).supply_job_id)
+            job = db.get(SupplyJob, db.get(MatrixItem, item).supply_job_id)
+            frozen = db.get(MatrixRun, run['id']).frozen['strategies']['MY']['title_snapshot']
+            self.assertEqual(job.snapshot['title_engine'], 'v2')
+            self.assertEqual(job.snapshot['title_profile'], frozen['title_profile'])
+            self.assertEqual(job.snapshot['title_market_id'], frozen['title_market_id'])
+
+    def test_listing_preview_requires_title_library_profile(self):
+        from app.title_models import TitleTemplateProfile
+
+        plan = self.plan(listing=True)
+        with self.sessions() as db:
+            db.delete(db.scalar(select(TitleTemplateProfile)))
+            db.commit()
+        response = self.request('POST', f"/hub-v5/plans/{plan['id']}/preview", json={})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn('完善马来西亚站点该模板的词库配置', response.json()['detail'])
+
+    def test_listing_prepare_resolves_title_profile_for_pre_upgrade_run(self):
+        run, _ = self.make_run(self.plan(listing=True))
+        with self.sessions() as db:
+            row = db.get(MatrixRun, run['id'])
+            frozen = copy.deepcopy(row.frozen)
+            strategy = frozen['strategies']['MY']
+            del strategy['title_snapshot']
+            del strategy['parameters']['title_site']
+            row.frozen = frozen
+            db.commit()
+        item, credentials = self.claim(run)
+        self.bind(item, credentials)
+        response = self.ar('POST', f'/agent/items/{item}/listing-preparations', json=credentials)
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, db.get(MatrixItem, item).supply_job_id)
+            self.assertEqual(job.snapshot['title_engine'], 'v2')
+            self.assertEqual(job.snapshot['title_profile']['site'], 'MY')
 
     def test_only_my_strategy_is_accepted_in_matrix_operations(self):
         strategy=self.create_strategy(uid=1)
@@ -1861,6 +1901,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with patch('app.supply_worker.upload_supply_export',side_effect=upload):asyncio.run(run_job(*claimed,session_factory=self.sessions))
         with self.sessions() as db:
             job=db.get(SupplyJob,claimed[0]);self.assertEqual(job.state,'completed',job.error)
+            self.assertTrue(all(link['generation_id'] for link in job.checkpoint['links']))
             reserved={a.combination_hash for a in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item))}
             self.assertEqual(reserved,{combination_hash(job.template_id,l['materials']) for l in job.checkpoint['links']})
             self.assertEqual([link['materials'] for link in planned],
