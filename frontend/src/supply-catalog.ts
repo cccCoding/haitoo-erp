@@ -23,6 +23,9 @@ export function createSupplyRequestScope() {
 export const supplyJobLabels: Record<string, string> = {
   queued: '排队中', running: '运行中', retry_wait: '等待重试', completed: '已完成', failed: '失败', cancelled: '已取消',
 }
+export const supplyJobSourceLabels: Record<string, string> = {
+  manual: '手动生成', tk_matrix: 'TK 矩阵', unknown: '来源未记录',
+}
 export const supplyStageLabels: Record<string, string> = {
   queued: '等待处理', allocating: '组织商品草稿', drafts: '组织商品草稿', titles: '生成标题',
   excel: '生成 Excel', exporting: '生成 Excel',

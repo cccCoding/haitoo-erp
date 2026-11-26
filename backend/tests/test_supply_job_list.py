@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from sqlalchemy import event
 
+from app.hub_v5.models import MatrixItem
 from app.models import SupplyAudit, SupplyJob
 from app.supply_common import job_payload
 from tests.test_supply_catalog import SupplyFixture
@@ -16,6 +17,7 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
         self.clock = datetime(2026, 11, 5, 12)
         self.enterContext(patch("app.supply_common.now", return_value=self.clock))
         with self.sessions() as db:
+            matrix_keys = {10: 1, 20: 2, 30: 3}
             for identity, company, owner in ((10, 1, 4), (20, 1, 7), (30, 1, 4),
                                               (40, 1, 7), (50, 1, 4), (90, 2, 5)):
                 snapshot = {"candidates": [{"description": "x" * 524288}]}
@@ -24,7 +26,8 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
                 db.add(SupplyJob(id=identity, company_id=company, user_id=owner,
                     strategy_id=None, template_id=company, category_catalog_id=company,
                     agent_name="历史代理" if owner == 7 else None,
-                    idempotency_key=f"list-regression-{identity}", request_hash="a" * 64,
+                    idempotency_key=f"matrix-item-{matrix_keys[identity]}" if identity in matrix_keys
+                        else f"list-regression-{identity}", request_hash="a" * 64,
                     snapshot=snapshot, category_blob=b"c" * 262144,
                     checkpoint={"links": [{"description": "y" * 262144}]},
                     export_blob=b"e" * 262144, state="completed", stage="completed",
@@ -37,19 +40,27 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
                 (1, "download", "job", 40), (1, "download", "job", 40),
                 (1, "download", "job", 50), (2, "download", "job", 30),
                 (1, "download", "material", 30), (1, "submit_job", "job", 30),
+                (2, "submit_job", "job", 20),
             ):
                 db.add(SupplyAudit(company_id=company, user_id=3, action=action,
                     target_type=target, target_id=identity))
+            for item_id, company, linked_job in ((1, 1, 10), (2, 2, 20), (3, 1, 50)):
+                db.add(MatrixItem(id=item_id, company_id=company, run_id=1, environment_id=item_id,
+                    agent_id=1, supply_job_id=linked_job))
             db.commit()
+            sources = {10: "tk_matrix", 30: "manual"}
             self.expected = {identity: {**job_payload(db.get(SupplyJob, identity)),
-                "downloaded": identity in (40, 50)} for identity in (10, 20, 30, 40, 50, 90)}
+                "downloaded": identity in (40, 50), "source": sources.get(identity, "unknown")}
+                for identity in (10, 20, 30, 40, 50, 90)}
 
     def test_summaries_match_detail_rules_without_fetching_large_fields(self):
         result_columns = []
+        statements = []
 
         def capture(connection, cursor, statement, parameters, context, executemany):
             if cursor.description:
                 result_columns.append({column[0] for column in cursor.description})
+                statements.append(statement)
 
         def forbid_full_job_load(target, context):
             raise AssertionError("任务列表不应加载完整 SupplyJob 对象")
@@ -68,6 +79,10 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
         for columns in result_columns:
             self.assertFalse(columns & {"snapshot", "category_blob", "checkpoint", "export_blob"})
         self.assertEqual(self.expected[50]["filename"], "货盘_2026-11-04.xlsx")
+        self.assertEqual(sum("FROM supply_audits" in statement for statement in statements), 1)
+        matrix_queries = [statement for statement in statements if "FROM matrix_items" in statement]
+        self.assertEqual(len(matrix_queries), 1)
+        self.assertIn("matrix_items.id IN", matrix_queries[0])
 
     def test_pagination_own_scope_permissions_and_company_isolation(self):
         for uid, scope, page, size, ids, total in (
