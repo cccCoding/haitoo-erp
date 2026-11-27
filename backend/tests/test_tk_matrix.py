@@ -1152,7 +1152,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('DELETE',f"/hub-v5/operations/{plan['operation_id']}?expected_revision=1").status_code,200)
         self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}").status_code,200)
 
-    def test_run_pagination_and_queue_do_not_fetch_full_frozen_payloads(self):
+    def test_run_reads_do_not_fetch_full_frozen_payloads(self):
         from sqlalchemy import event
         older,_=self.make_run()
         newer,_=self.make_run()
@@ -1161,6 +1161,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 row=db.get(MatrixRun,identity)
                 row.status=status
                 row.frozen={**row.frozen,'strategies':{'MY':{'catalog':'x'*1000000}}}
+            db.get(MatrixEnvironment, self.env).name = '已修改的环境名'
             db.commit()
         statements=[]
         matrix_run_columns=[]
@@ -1174,6 +1175,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             second=self.request('GET','/hub-v5/runs?page=2&page_size=1')
             empty=self.request('GET','/hub-v5/runs?page=3&page_size=1')
             queue=self.ar('GET','/agent/queue')
+            detail=self.request('GET',f"/hub-v5/runs/{newer['id']}")
+            log_start = len(statements)
+            logs=self.request('GET',f"/hub-v5/runs/{newer['id']}/events")
         finally:
             event.remove(self.engine,'after_cursor_execute',capture)
         for response in (first,second,empty):
@@ -1191,8 +1195,14 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertNotIn('frozen', matrix_run_columns)
         self.assertEqual(queue.status_code,200,queue.text)
         self.assertIn(newer['id'],[item['run_id'] for item in queue.json()['items']])
-        detail=self.request('GET',f"/hub-v5/runs/{newer['id']}")
+        self.assertEqual(detail.status_code,200,detail.text)
         self.assertEqual(first.json()['active'],detail.json())
+        self.assertEqual(detail.json()['items'][0]['environment_name'], newer['items'][0]['environment_name'])
+        self.assertEqual(logs.status_code,200,logs.text)
+        log_sql = statements[log_start:]
+        self.assertTrue(any('matrix_runs' in sql for sql in log_sql))
+        self.assertTrue(all('matrix_runs.frozen' not in sql for sql in log_sql))
+        self.assertTrue(all('matrix_attempts.token_hash' not in sql for sql in log_sql))
         self.assertEqual(self.request('GET','/hub-v5/runs',uid=2).json()['total'],0)
         self.assertEqual(self.request('GET','/hub-v5/runs',uid=5).json()['total'],0)
 
@@ -1288,6 +1298,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         rest=self.request('GET',path+'&after_seq='+str(first[-1]['seq'])).json()
         self.assertEqual([e['seq'] for e in rest],[501,502,503,505])
         self.assertTrue(all(e['item_id']==item for e in first+rest))
+        self.assertIsNone(rest[-1]['attempt_number'])
         detail=self.request('GET',f"/hub-v5/runs/{run['id']}?item_id={item}").json()
         self.assertEqual(len(detail['items']),1)
         self.assertEqual([a['number'] for a in detail['items'][0]['attempts']],[1,2])

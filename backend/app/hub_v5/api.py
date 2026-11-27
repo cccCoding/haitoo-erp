@@ -9,7 +9,7 @@ from decimal import Decimal
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, File, Form, Request, Query, Response, HTTPException, UploadFile
-from sqlalchemy import select, func, or_
+from sqlalchemy import and_, select, func, or_
 from sqlalchemy.orm import defer
 from ..database import get_db
 from ..security import current_user
@@ -458,6 +458,24 @@ def history_items(db, actor, environment_id):
     return select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).where(MatrixItem.company_id == actor.company_id, MatrixRun.owner_id == actor.id, condition)
 
 
+def _run_view_query(query):
+    snapshot = MatrixRun.frozen
+    return query.options(defer(snapshot, raiseload=True)).add_columns(
+        snapshot["environments"], snapshot["operation_name"].as_string(),
+        snapshot["executor"], snapshot["config"]["tasks"],
+    )
+
+
+def _run_view_from_row(db, row, item_ids=None):
+    run, environments, operation_name, executor, tasks = row
+    return s.run_view(db, run, item_ids, frozen={
+        "environments": environments,
+        "operation_name": operation_name,
+        "executor": executor,
+        "config": {"tasks": tasks},
+    })
+
+
 @router.get("/runs")
 def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), environment_id: int | None = Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
     query = select(MatrixRun).where(MatrixRun.company_id == actor.company_id)
@@ -478,38 +496,44 @@ def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), envi
         run_ids.add(active_id)
     views = {}
     if run_ids:
-        snapshot = MatrixRun.frozen
-        rows = db.execute(query.where(MatrixRun.id.in_(run_ids)).options(defer(snapshot, raiseload=True)).add_columns(
-            snapshot["environments"], snapshot["operation_name"].as_string(),
-            snapshot["executor"], snapshot["config"]["tasks"],
-        ))
-        for run, environments, operation_name, executor, tasks in rows:
-            frozen = {"environments": environments, "operation_name": operation_name, "executor": executor,
-                      "config": {"tasks": tasks}}
-            views[run.id] = s.run_view(db, run, item_ids, frozen=frozen)
+        for row in db.execute(_run_view_query(query.where(MatrixRun.id.in_(run_ids)))):
+            views[row[0].id] = _run_view_from_row(db, row, item_ids)
     return {"items": [views[identity] for identity in page_ids if identity in views],
         "total": db.scalar(select(func.count()).select_from(subquery)), "summary": summary, "active": views.get(active_id)}
 
 
 @router.get("/runs/{identity}")
 def run_detail(identity:int, item_id:int | None=Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
-    run = s.run_access(db,actor,identity)
+    row = db.execute(_run_view_query(select(MatrixRun).where(
+        MatrixRun.id == identity, MatrixRun.company_id == actor.company_id,
+    ))).one_or_none()
+    s.require_run_access(db, actor, row[0] if row is not None else None)
     if item_id and not db.scalar(select(MatrixItem.id).where(MatrixItem.id==item_id,MatrixItem.run_id==identity)): s.fail("执行项不存在",404)
-    return s.run_view(db,run,{item_id} if item_id else None)
+    return _run_view_from_row(db, row, {item_id} if item_id else None)
 
 
 @router.get("/runs/{identity}/events")
 def events(identity:int, after_seq:int=Query(0,ge=0), item_id:int | None=Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
-    s.run_access(db,actor,identity)
-    attempts = {a.id:a for a in db.scalars(select(MatrixAttempt).join(MatrixItem,MatrixItem.id==MatrixAttempt.item_id).where(MatrixItem.run_id==identity))}
-    query = select(MatrixEvent).where(MatrixEvent.run_id==identity,MatrixEvent.seq>after_seq)
-    if item_id:
-        if not db.scalar(select(MatrixItem.id).where(MatrixItem.id==item_id,MatrixItem.run_id==identity)): s.fail("执行项不存在",404)
-        query = query.where(or_(MatrixEvent.attempt_id.in_([a.id for a in attempts.values() if a.item_id==item_id]), MatrixEvent.payload["item_id"].as_integer()==item_id))
-    return [{"seq":r.seq,"kind":r.kind,"payload":r.payload,"created_at":s.instant(r.created_at),
-        "item_id":attempts[r.attempt_id].item_id if r.attempt_id in attempts else r.payload.get("item_id"),
-        "attempt_number":attempts[r.attempt_id].number if r.attempt_id in attempts else None}
-        for r in db.scalars(query.order_by(MatrixEvent.seq).limit(500))]
+    run = db.execute(select(MatrixRun.company_id, MatrixRun.owner_id, MatrixRun.agent_id).where(
+        MatrixRun.id == identity,
+    )).one_or_none()
+    s.require_run_access(db, actor, run)
+    attempt_in_run = select(MatrixItem.id).where(
+        MatrixItem.id == MatrixAttempt.item_id, MatrixItem.run_id == identity,
+    ).correlate(MatrixAttempt).exists()
+    query = select(MatrixEvent, MatrixAttempt.item_id, MatrixAttempt.number).outerjoin(
+        MatrixAttempt, and_(MatrixAttempt.id == MatrixEvent.attempt_id, attempt_in_run),
+    ).where(MatrixEvent.run_id == identity, MatrixEvent.seq > after_seq)
+    if item_id is not None:
+        if not db.scalar(select(MatrixItem.id).where(MatrixItem.id == item_id, MatrixItem.run_id == identity)):
+            s.fail("执行项不存在", 404)
+        # 领取前的事件只有 payload.item_id，历史事件则可能只保存了 attempt_id。
+        query = query.where(or_(MatrixAttempt.item_id == item_id, MatrixEvent.payload["item_id"].as_integer() == item_id))
+    return [{
+        "seq": event.seq, "kind": event.kind, "payload": event.payload, "created_at": s.instant(event.created_at),
+        "item_id": attempt_item_id if attempt_item_id is not None else event.payload.get("item_id"),
+        "attempt_number": attempt_number,
+    } for event, attempt_item_id, attempt_number in db.execute(query.order_by(MatrixEvent.seq).limit(500))]
 
 
 @router.post("/runs/{identity}/stop")

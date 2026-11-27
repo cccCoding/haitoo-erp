@@ -567,10 +567,17 @@ def manual_runs(db, actor, payload, key):
     return {"items": runs}
 
 
-def run_access(db, actor, identity, manage=False):
-    run = owned(db, MatrixRun, identity, actor)
+def require_run_access(db, actor, run):
+    if run is None or run.company_id != actor.company_id:
+        fail("记录不存在", 404)
+    require_local_agent(db, run.agent_id)
     if run.owner_id != actor.id:
         fail("运行不存在", 404)
+
+
+def run_access(db, actor, identity, manage=False):
+    run = db.get(MatrixRun, identity)
+    require_run_access(db, actor, run)
     return run
 
 
