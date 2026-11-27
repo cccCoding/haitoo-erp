@@ -183,7 +183,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 connection.execute(ProductDraft.__table__.insert().values(id=identity, company_id=company, template_id=template, title="Draft", image_urls=[], sku_items=[], status="draft", created_by=1, updated_by=1))
             for identity, ids in ((1, "[1]"), (2, "[1,999]"), (3, "[1,2]"), (4, "[3]"), (5, "[]")):
                 connection.execute(text("INSERT INTO hub_upload_tasks (id, company_id, created_by, draft_ids, export_filename, parameters, status, stage, logs, created_at) VALUES (:id, 1, 1, :ids, 'test.xlsx', '{}', 'queued', 'queued', '[]', CURRENT_TIMESTAMP)"), {"id": identity, "ids": ids})
-            command.upgrade(config, "head")
+            command.upgrade(config, "20261008_31")
             rows = connection.execute(text("SELECT template_id, template_name FROM hub_upload_tasks ORDER BY id")).all()
             self.assertEqual(rows, [(1, "M05L"), (None, None), (None, None), (None, None), (None, None)])
 
@@ -223,7 +223,7 @@ class SchemaMigrationTests(unittest.TestCase):
             connection.execute(text("INSERT INTO shops (id, company_id, name, region, auth_status, shop_type, hubstudio_container_code, hub_agent_id) VALUES (1, 1, 'Legacy Local', 'MY', 'local', 'local', 'env-1', 1)"))
             for identity, status in ((1, 'queued'), (2, 'running'), (3, 'completed')):
                 connection.execute(text("INSERT INTO hub_upload_tasks (id, company_id, shop_id, agent_id, created_by, draft_ids, export_filename, export_blob, parameters, status, stage, logs, claim_token, created_at) VALUES (:id, 1, 1, 1, 1, '[1]', 'snapshot.xlsx', :blob, '{}', :status, :status, '[]', 'old-token', CURRENT_TIMESTAMP)"), {"id": identity, "status": status, "blob": b'PKsnapshot'})
-            command.upgrade(config, "head")
+            command.upgrade(config, "20261127_91")
             env = connection.execute(text("SELECT id, auto_upload_enabled, synced_at FROM hub_environments")).one()
             self.assertFalse(env.auto_upload_enabled)
             self.assertIsNone(env.synced_at)

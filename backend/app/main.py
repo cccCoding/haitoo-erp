@@ -35,16 +35,15 @@ from .material_import import MAX_IMPORT_BYTES, build_import_template, parse_impo
 from .schemas import MaterialImportConfirmInput, ImageUploadCompleteInput
 from .schemas import MaterialInfringementInput, MaterialInfringementBatchInput
 from .product_library_rankings import SnapshotAlreadyRunning, company_run_lock, create_daily_snapshot, enqueue_ranking_task, task_payload
-from .schemas import MAX_PRODUCT_LIBRARY_SELECTION, HubEnvironmentSync, HubEnvironmentToggle, HubTaskClaimInput, HubTaskAction, ProductLibraryShopAssignment, ProductLibraryTitleGenerate, ProductLibraryDraftSource, ProductLibraryDraftCreate, ProductLibraryDraftBatchCreate
+from .schemas import MAX_PRODUCT_LIBRARY_SELECTION, ProductLibraryShopAssignment, ProductLibraryTitleGenerate, ProductLibraryDraftSource, ProductLibraryDraftCreate, ProductLibraryDraftBatchCreate
 from .login_rate_limit import cleanup_expired_login_counters, clear_email_failures, client_ip, count_ip_attempt, lock_email_failures, record_email_failure
-from .schemas import AdminMatrixUpdate, AdminCompanyCreate, AdminPasswordUpdate, AIProviderCredentialUpdate, AIProviderSettingUpdate, BatchCarouselSkipInput, BatchCarouselTaskCreate, BatchImageReviewConfirm, BatchMainImageSkipInput, BatchMainImageTaskCreate, ClaimMaterials, DraftCarouselOrderUpdate, DraftDispatchInput, DraftImageApply, DraftImagesConfirm, DraftImageTaskCreate, DraftMiaoshouPublishInput, DraftTitleGenerate, DraftUpdate, HubAgentPairingCompleteInput, HubAgentRegisterInput, HubShopBindingUpdate, HubUploadTaskCreate, HubUploadTaskReport, HubstudioAccountUpdate, ImageUploadPresignInput, LocalShopCreate, LoginInput, MaterialDraftBatchCreate, MaterialDraftCreate, MaterialUploadCommitInput, MaterialUploadPresignInput, MemberCreate, MemberUpdate, MiaoshouAccountUpdate, MiaoshouShopQuery, MyUserCodeUpdate, OperatorGroupCreate, OperatorGroupUpdate, PodTaskCreate, ProductLibraryBatchTemplateInput, ShopeeDraftExportInput, ShopManagerUpdate, ShopOut, TaskBatchRetry, TaskQueueSettingUpdate, TemplateCreate, TemplateGroupCreate, TemplateUpdate, TiktokCategoryCatalogUpdate, TiktokDraftExportInput, UploadPresignInput, UserOut, UserTemplatePromptCreate, UserTemplatePromptUpdate, UserTemplateWhiteImageCreate, UserTemplateWhiteImageUpdate
+from .schemas import AdminMatrixUpdate, AdminCompanyCreate, AdminPasswordUpdate, AIProviderCredentialUpdate, AIProviderSettingUpdate, BatchCarouselSkipInput, BatchCarouselTaskCreate, BatchImageReviewConfirm, BatchMainImageSkipInput, BatchMainImageTaskCreate, ClaimMaterials, DraftCarouselOrderUpdate, DraftDispatchInput, DraftImageApply, DraftImagesConfirm, DraftImageTaskCreate, DraftMiaoshouPublishInput, DraftTitleGenerate, DraftUpdate, HubAgentPairingCompleteInput, HubAgentRegisterInput, ImageUploadPresignInput, LocalShopCreate, LoginInput, MaterialDraftBatchCreate, MaterialDraftCreate, MaterialUploadCommitInput, MaterialUploadPresignInput, MemberCreate, MemberUpdate, MiaoshouAccountUpdate, MiaoshouShopQuery, MyUserCodeUpdate, OperatorGroupCreate, OperatorGroupUpdate, PodTaskCreate, ProductLibraryBatchTemplateInput, ShopeeDraftExportInput, ShopManagerUpdate, ShopOut, TaskBatchRetry, TaskQueueSettingUpdate, TemplateCreate, TemplateGroupCreate, TemplateUpdate, TiktokCategoryCatalogUpdate, TiktokDraftExportInput, UploadPresignInput, UserOut, UserTemplatePromptCreate, UserTemplatePromptUpdate, UserTemplateWhiteImageCreate, UserTemplateWhiteImageUpdate
 from .security import (create_access_token, current_internal_user as current_user, current_creative_user as creative_user,
                        current_user as authenticated_user, hash_password, require_roles,
                        validate_supply_user_access, verify_password)
 from .ai_providers import ProviderError, generate_draft_title, provider_supports_user_credentials
 from .credentials import decrypt_secret, encrypt_secret
 from .creative_resource_sizes import read_white_image_sizes
-from .storage import ExportMissingError, upload_hub_export, read_hub_export, delete_hub_export, StorageError
 from .image_files import (InvalidImageUploadError, by_url, create_material, file_ticket, finish_upload, ingest_url, prepare_upload, resolve_export_images, ticket_file)
 from .ai_images import candidate_views, prefetch_candidate_views, source_result_url, require_prepared
 from .image_convert_worker import PUBLIC_FAILURE, failed_conversion_tasks, queue_overview as image_queue_overview
@@ -296,30 +295,6 @@ async def _cleanup_hub_leases_loop():
         await asyncio.sleep(15)
 
 
-def _delete_expired_hub_exports():
-    with SessionLocal() as db:
-        files = db.execute(select(HubUploadTask.id, HubUploadTask.export_url, HubUploadTask.company_id).where(
-            HubUploadTask.export_url.is_not(None), HubUploadTask.export_deleted_at.is_(None),
-            HubUploadTask.export_expires_at <= datetime.utcnow()).limit(100)).all()
-    for task_id, url, company_id in files:
-        try:
-            delete_hub_export(url, company_id)
-            with SessionLocal() as db:
-                db.execute(update(HubUploadTask).where(HubUploadTask.id == task_id).values(export_deleted_at=datetime.utcnow()))
-                db.commit()
-        except StorageError:
-            logger.error("清理过期 Hub Excel 失败，任务 #%s 将稍后重试", task_id)
-
-
-async def _cleanup_hub_exports_loop():
-    while True:
-        try:
-            await asyncio.to_thread(_delete_expired_hub_exports)
-        except Exception:
-            logger.exception("Hub Excel 过期清理失败")
-        await asyncio.sleep(60)
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("应用初始化开始")
@@ -329,19 +304,15 @@ async def lifespan(_: FastAPI):
     logger.info("应用初始化完成")
     cleanup_task = asyncio.create_task(_cleanup_login_counters_loop())
     hub_cleanup_task = asyncio.create_task(_cleanup_hub_leases_loop())
-    export_cleanup_task = asyncio.create_task(_cleanup_hub_exports_loop())
     try:
         yield
     finally:
-        export_cleanup_task.cancel()
         cleanup_task.cancel()
         hub_cleanup_task.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup_task
         with suppress(asyncio.CancelledError):
             await hub_cleanup_task
-        with suppress(asyncio.CancelledError):
-            await export_cleanup_task
         logger.info("应用关闭")
 
 
@@ -473,12 +444,6 @@ def can_access_draft(draft: ProductDraft | None, user: User) -> bool:
     ))
 
 
-def can_access_hub_upload_task(task: HubUploadTask | None, user: User) -> bool:
-    return bool(task and (user.role == Role.SUPER_ADMIN or (
-        task.company_id == user.company_id and (user.role == Role.COMPANY_ADMIN or task.created_by == user.id)
-    )))
-
-
 def hub_agent_from_request(request: Request, db: Session) -> HubAgent:
     """本地 Agent 只用自己的一次性终端令牌认证，绝不复用用户 JWT。"""
     token = request.headers.get("X-Hub-Agent-Token", "").strip()
@@ -497,28 +462,10 @@ def hub_agent_from_request(request: Request, db: Session) -> HubAgent:
     return agent
 
 
-def hub_task_view(task: HubUploadTask, *, include_logs: bool = True) -> dict:
-    result = serialize_record(task)
-    result.pop("export_blob", None)
-    result.pop("claim_token", None)
-    if not include_logs:
-        result.pop("logs", None)
-    return result
-
-
 def hub_agent_view(agent: HubAgent) -> dict:
     result = serialize_record(agent)
     result.pop("token_hash", None)
     return result
-
-
-def hub_protocol_agent(request: Request, db: Session) -> HubAgent:
-    if request.headers.get("X-Hub-Protocol") != hub.PROTOCOL:
-        raise HTTPException(426, "请升级本地执行器后继续")
-    agent = hub_agent_from_request(request, db)
-    if db.get(User, agent.user_id).role == Role.SUPPLY_USER:
-        raise HTTPException(403, "货盘用户请使用新版 TK 矩阵连接器")
-    return agent
 
 
 def user_code_in_use(db: Session, company_id: int | None, user_code: str, excluding_user_id: int | None = None) -> bool:
@@ -579,7 +526,6 @@ def me(user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
             "id": company.id,
             "name": company.name,
             "miaoshou_configured": bool(company.miaoshou_app_id and company.miaoshou_secret_encrypted),
-            "hubstudio_configured": bool(company.hubstudio_app_id and company.hubstudio_secret_encrypted and company.hubstudio_group_code),
         } if company else None,
     }
 
@@ -619,8 +565,7 @@ def list_managed_shops(user: User = Depends(require_roles(Role.COMPANY_ADMIN)), 
     return [{
         "id": shop.id, "name": shop.name, "region": shop.region, "auth_status": shop.auth_status,
         "external_shop_id": shop.external_shop_id, "nickname": shop.nickname, "platform": shop.platform,
-        "auth_expires_at": shop.auth_expires_at, "hubstudio_container_code": shop.hubstudio_container_code,
-        "hub_agent_id": shop.hub_agent_id, "shop_type": shop.shop_type,
+        "auth_expires_at": shop.auth_expires_at, "shop_type": shop.shop_type,
         "manager_users": members_by_shop[shop.id],
     } for shop in shops]
 
@@ -646,18 +591,6 @@ def update_shop_managers(shop_id: int, payload: ShopManagerUpdate, user: User = 
     db.add_all([UserShop(user_id=member.id, shop_id=shop.id) for member in members])
     db.commit()
     return {"shop_id": shop.id, "member_ids": sorted(member_ids)}
-
-
-@app.put("/hubstudio/account")
-def update_hubstudio_account(payload: HubstudioAccountUpdate, user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Session = Depends(get_db)):
-    company = db.get(Company, user.company_id)
-    if not company:
-        raise HTTPException(404, "公司不存在")
-    company.hubstudio_app_id = payload.app_id.strip()
-    company.hubstudio_secret_encrypted = encrypt_secret(payload.app_secret.strip())
-    company.hubstudio_group_code = payload.group_code.strip()
-    db.commit()
-    return {"company_id": company.id, "configured": True}
 
 
 @app.get("/hub-agents")
@@ -746,11 +679,6 @@ def revoke_hub_agent(agent_id: int, user: User = Depends(require_roles(Role.COMP
         raise HTTPException(400, "该执行器仍有活动任务，无法停用")
     agent.is_active = False; db.commit()
     return {"id": agent.id, "revoked": True}
-
-
-@app.put("/shops/{shop_id}/hubstudio-binding")
-def update_hubstudio_shop_binding(shop_id: int, payload: HubShopBindingUpdate, user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Session = Depends(get_db)):
-    raise HTTPException(410, "不再手工绑定店铺，请在本地执行器同步环境")
 
 
 def mask_api_key(api_key: str) -> str:
@@ -4299,10 +4227,6 @@ def get_tiktok_export_options(
 
 @app.post("/drafts/export-tiktok")
 def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return build_tiktok_export_response(payload, user, db, publish=True)
-
-
-def build_tiktok_export_response(payload: TiktokDraftExportInput, user: User, db: Session, *, publish: bool):
     """将同一产品模板下的商品草稿导出为 TikTok Seller Center 批量上传表格。"""
     if len(set(payload.draft_ids)) != len(payload.draft_ids):
         raise HTTPException(400, "商品草稿不能重复选择")
@@ -4420,12 +4344,11 @@ def build_tiktok_export_response(payload: TiktokDraftExportInput, user: User, db
         .where(ProductDraft.id.in_(payload.draft_ids))
         .values(
             export_count=ProductDraft.export_count + 1,
-            **({"status": "published", "workflow_stage": "published"} if publish else {}),
+            status="published", workflow_stage="published",
             updated_by=user.id,
         )
     )
-    if publish:
-        db.commit()
+    db.commit()
     filename = f"TikTok批量上传_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
     return Response(
         content=workbook_bytes,
@@ -4548,165 +4471,6 @@ def export_drafts_to_shopee(payload: ShopeeDraftExportInput, user: User = Depend
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
     )
-
-
-@app.get("/hub-environments")
-def list_hub_environments(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    raise HTTPException(410, "环境仅在本地工作页同步和选择，不再保存到 ERP")
-
-
-@app.put("/hub-environments/{environment_id}/auto-upload")
-def toggle_hub_environment(environment_id: int, payload: HubEnvironmentToggle, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    raise HTTPException(410, "请升级执行器并在本地工作页配置上品策略")
-
-
-@app.post("/drafts/submit-to-hubstudio")
-def create_hubstudio_upload_task(payload: HubUploadTaskCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    company = db.get(Company, user.company_id)
-    if not company or not (company.hubstudio_app_id and company.hubstudio_secret_encrypted and company.hubstudio_group_code):
-        raise HTTPException(400, "尚未配置 HubStudio API 凭据")
-    catalog = visible_tiktok_catalog(db, user, payload.category_catalog_id)
-    if not catalog or catalog.template_type != "tiktok_local":
-        raise HTTPException(400, "自动上品仅支持 tk本土店类目库")
-    export_url = None
-    committed = False
-    try:
-        export_payload = TiktokDraftExportInput(**payload.model_dump())
-        response = build_tiktok_export_response(export_payload, user, db, publish=False)
-        if len(response.body) > hub.MAX_XLSX_BYTES:
-            raise HTTPException(413, "上品表格超过 20 MB 单次上传上限，请减少本次草稿数量后重试")
-        export_url = upload_hub_export(response.body, user.company_id)
-        draft = db.get(ProductDraft, payload.draft_ids[0])
-        template = db.get(ProductTemplate, draft.template_id)
-        task = HubUploadTask(template_id=template.id, template_name=template.name, company_id=user.company_id,
-            created_by=user.id, draft_ids=payload.draft_ids, export_filename=f"TikTok批量上传_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
-            export_blob=None, export_url=export_url, export_size=len(response.body),
-            export_sha256=hashlib.sha256(response.body).hexdigest(), export_expires_at=datetime.utcnow() + timedelta(days=7), parameters=payload.model_dump(exclude={"draft_ids"}), status="queued", stage="queued", logs=[])
-        db.add(task); db.commit(); committed = True; db.refresh(task)
-    except Exception as exc:
-        db.rollback()
-        if export_url and not committed:
-            try:
-                delete_hub_export(export_url, user.company_id)
-            except StorageError:
-                logger.error("回滚任务后清理 R2 Excel 失败，将由过期清理处理")
-        if isinstance(exc, StorageError):
-            raise HTTPException(503, str(exc)) from exc
-        raise
-    return hub.task_view(db, task)
-
-
-@app.get("/hub-upload-tasks")
-def list_hub_upload_tasks(page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=1000), status: str | None = None, template_id: int | None = Query(None, ge=1), scope: Literal["own", "company"] = "own", creator_id: int | None = Query(None, ge=1), user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if user.role != Role.COMPANY_ADMIN and (scope == "company" or creator_id is not None and creator_id != user.id):
-        raise HTTPException(403, "无权查看其他成员的上品记录")
-    return hub.list_tasks(db, user.id, user.company_id, page, page_size, status, company_scope=scope == "company", creator_id=creator_id, template_id=template_id)
-
-
-@app.get("/hub-upload-tasks/{task_id}")
-def get_hub_upload_task(task_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return hub.detail(db, task_id, user.id, user.company_id)
-
-
-@app.post("/hub-upload-tasks/{task_id}/{action}")
-def act_hub_upload_task(task_id: int, action: str, payload: HubTaskAction, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return hub.task_action(db, task_id, user.id, user.company_id, action, payload)
-
-
-@app.get("/hub-agent/config")
-def hub_agent_config(request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    company, owner = db.get(Company, agent.company_id), db.get(User, agent.user_id)
-    configured = bool(company.hubstudio_app_id and company.hubstudio_secret_encrypted and company.hubstudio_group_code)
-    credentials = {"app_id": company.hubstudio_app_id, "app_secret": decrypt_secret(company.hubstudio_secret_encrypted), "group_code": company.hubstudio_group_code} if configured else None
-    return {"user": {"id": owner.id, "name": owner.name}, "configured": configured, "hubstudio": credentials}
-
-
-@app.post("/hub-agent/environments/sync")
-def sync_hub_agent_environments(payload: HubEnvironmentSync, request: Request, db: Session = Depends(get_db)):
-    hub_protocol_agent(request, db)
-    raise HTTPException(410, "环境同步仅在本机完成，不再上传到 ERP")
-
-
-@app.get("/hub-agent/environments")
-def get_hub_agent_environments(request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    raise HTTPException(410, "请在本地工作页查看环境")
-
-
-@app.put("/hub-agent/environments/{environment_id}/auto-upload")
-def toggle_hub_agent_environment(environment_id: int, payload: HubEnvironmentToggle, request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    raise HTTPException(410, "请升级执行器并在本地工作页配置上品策略")
-
-
-@app.get("/hub-agent/templates")
-def hub_agent_templates(request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    rows = db.scalars(select(ProductTemplate).where(or_(ProductTemplate.is_platform.is_(True), ProductTemplate.company_id == agent.company_id)).order_by(ProductTemplate.id)).all()
-    return [{"id": row.id, "name": row.name} for row in rows]
-
-
-@app.get("/hub-agent/queue")
-def hub_agent_queue(request: Request, after_id: int = Query(0, ge=0), page_size: int = Query(100, ge=1, le=100), db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    hub.sweep_expired(db)
-    rows = db.scalars(select(HubUploadTask).where(HubUploadTask.company_id == agent.company_id, HubUploadTask.created_by == agent.user_id, HubUploadTask.source_kind == "draft", HubUploadTask.status == "queued", HubUploadTask.id > after_id).order_by(HubUploadTask.id).limit(page_size)).all()
-    blocked = db.scalars(select(HubUploadTask.container_code).where(HubUploadTask.company_id == agent.company_id, HubUploadTask.status.in_(["running", "awaiting_attention"]), HubUploadTask.container_code.is_not(None))).all()
-    return {"items": [hub.task_view(db, row) for row in rows], "next_after_id": rows[-1].id if len(rows) == page_size else None, "blocked_container_codes": sorted(set(blocked))}
-
-
-@app.get("/hub-agent/tasks")
-def get_hub_agent_tasks(request: Request, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100), status: str | None = None, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    return hub.list_tasks(db, agent.user_id, agent.company_id, page, page_size, status)
-
-
-@app.get("/hub-agent/tasks/{task_id}")
-def get_hub_agent_task(task_id: int, request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    return hub.detail(db, task_id, agent.user_id, agent.company_id)
-
-
-@app.post("/hub-agent/tasks/{task_id}/actions/{action}")
-def act_hub_agent_task(task_id: int, action: str, payload: HubTaskAction, request: Request, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    return hub.task_action(db, task_id, agent.user_id, agent.company_id, action, payload)
-
-
-@app.post("/hub-agent/heartbeat")
-def hub_agent_heartbeat(request: Request, task_id: int | None = None, claim_token: str | None = None, db: Session = Depends(get_db)):
-    return hub.heartbeat(db, hub_protocol_agent(request, db), task_id, claim_token)
-
-
-@app.post("/hub-agent/claim")
-def claim_hub_upload_task(request: Request, payload: HubTaskClaimInput | None = None, db: Session = Depends(get_db)):
-    agent = hub_protocol_agent(request, db)
-    if payload is None:
-        raise HTTPException(400, "请升级执行器并按上品策略领取指定任务")
-    return hub.claim(db, agent, payload)
-
-
-@app.get("/hub-agent/tasks/{task_id}/file")
-def download_hub_upload_file(task_id: int, request: Request, claim_token: str = Query(min_length=20), db: Session = Depends(get_db)):
-    task, _ = hub.claimed_task(db, hub_protocol_agent(request, db), task_id, claim_token)
-    hub.require_file(task)
-    content, filename = task.export_blob, task.export_filename
-    url, company_id, size, checksum = task.export_url, task.company_id, task.export_size, task.export_sha256
-    db.commit()
-    if url:
-        try:
-            content = read_hub_export(url, company_id, size, checksum)
-        except ExportMissingError as exc:
-            raise HTTPException(410, str(exc)) from exc
-        except StorageError as exc:
-            raise HTTPException(502, str(exc)) from exc
-    return Response(content=content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})
-
-
-@app.post("/hub-agent/tasks/{task_id}/report")
-def report_hub_upload_task(task_id: int, payload: HubUploadTaskReport, request: Request, claim_token: str = Query(min_length=20), db: Session = Depends(get_db)):
-    return hub.report(db, hub_protocol_agent(request, db), task_id, claim_token, payload)
 
 
 @app.post("/drafts/{draft_id}/publish-to-miaoshou")

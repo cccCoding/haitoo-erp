@@ -49,8 +49,6 @@ class ShopOut(BaseModel):
     auth_status: str
     auth_expires_at: str | None
     shop_type: str
-    hubstudio_container_code: str | None = None
-    hub_agent_id: int | None = None
 
     class Config:
         from_attributes = True
@@ -72,12 +70,6 @@ class LocalShopCreate(BaseModel):
     nickname: str | None = Field(default=None, max_length=120)
 
 
-class HubstudioAccountUpdate(BaseModel):
-    app_id: str = Field(min_length=1, max_length=255)
-    app_secret: str = Field(min_length=1, max_length=2000)
-    group_code: str = Field(min_length=1, max_length=120)
-
-
 class HubAgentRegisterInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     platform: Literal["macos", "windows"]
@@ -85,11 +77,6 @@ class HubAgentRegisterInput(BaseModel):
 
 class HubAgentPairingCompleteInput(BaseModel):
     code: str = Field(min_length=32, max_length=128)
-
-
-class HubShopBindingUpdate(BaseModel):
-    hubstudio_container_code: str = Field(min_length=1, max_length=120)
-    hub_agent_id: int = Field(ge=1)
 
 
 class TemplateAiPrompt(BaseModel):
@@ -545,43 +532,6 @@ class ShopeeDraftExportInput(BaseModel):
     default_quantity: int = Field(default=999, ge=0, le=10_000_000)
     shipping_channels: list[str] = Field(min_length=1, max_length=20)
     product_overrides: list[ShopeeDraftProductOverride] = Field(default_factory=list, max_length=100)
-
-
-class HubUploadTaskCreate(TiktokDraftExportInput):
-    model_config = ConfigDict(extra="forbid")
-
-
-class HubTaskClaimInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    task_id: int = Field(ge=1)
-    container_code: str = Field(min_length=1, max_length=120)
-    environment_name: str = Field(min_length=1, max_length=255)
-    confirmed_local: bool = False
-
-
-class HubEnvironmentInput(BaseModel):
-    container_code: str = Field(min_length=1, max_length=120)
-    name: str = Field(min_length=1, max_length=255)
-    metadata_fields: dict[str, str | int | list[str] | None] = Field(default_factory=dict)
-
-
-class HubEnvironmentSync(BaseModel):
-    environments: list[HubEnvironmentInput] = Field(max_length=20000)
-
-
-class HubEnvironmentToggle(BaseModel):
-    enabled: bool
-    confirmed_local: bool = False
-
-
-class HubTaskAction(BaseModel):
-    confirmed_platform_checked: bool = False
-
-
-class HubUploadTaskReport(BaseModel):
-    status: Literal["running", "awaiting_attention", "completed", "failed"]
-    stage: str = Field(min_length=1, max_length=80)
-    message: str | None = Field(default=None, max_length=500)
 
 
 class TiktokCategoryAttributeInputModeUpdate(BaseModel):

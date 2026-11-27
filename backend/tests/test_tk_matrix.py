@@ -2319,7 +2319,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             ('/hub-agent/pairings',main.create_hub_agent_pairing,'POST'),
             ('/hub-agent/pairings/complete',main.complete_hub_agent_pairing,'POST'),
             ('/hub-agents/register',main.register_hub_agent,'POST'),
-            ('/hub-agent/templates',main.hub_agent_templates,'GET'),
             ('/templates',main.list_templates,'GET')):
             self.app.add_api_route(path,endpoint,methods=[method])
         code=self.client.post('/hub-agent/pairings',json={'name':'货盘配对电脑','platform':'macos'}).json()['code']
@@ -2331,8 +2330,8 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         registered=self.request('POST','/hub-agents/register',uid=4,json={'name':'货盘注册电脑','platform':'macos'})
         self.assertEqual(registered.status_code,200,registered.text)
         self.assertEqual(registered.json()['agent']['user_id'],4)
-        legacy=self.client.get('/hub-agent/templates',headers={'X-Hub-Protocol':main.hub.PROTOCOL,'X-Hub-Agent-Token':registered.json()['agent_token']})
-        self.assertEqual(legacy.status_code,403,legacy.text)
+        legacy=self.client.get('/hub-agent/templates',headers={'X-Hub-Protocol':'4','X-Hub-Agent-Token':registered.json()['agent_token']})
+        self.assertEqual(legacy.status_code,404,legacy.text)
         self.assertEqual(self.request('GET','/templates',uid=4).status_code,403)
         with self.sessions() as db:db.get(HubAgent,1).is_active=False;db.commit()
         self.assertEqual(self.request('POST','/hub-agents/register',uid=4,json={'name':'电脑1','platform':'macos'}).status_code,403)

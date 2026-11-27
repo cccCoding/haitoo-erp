@@ -39,9 +39,6 @@ class Company(Base):
     cross_company_collect_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     miaoshou_app_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     miaoshou_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
-    hubstudio_app_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    hubstudio_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
-    hubstudio_group_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
     supply_ai_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     supply_ai_model: Mapped[str | None] = mapped_column(String(120), default="deepseek-chat", server_default="deepseek-chat", nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -163,8 +160,6 @@ class Shop(Base):
     auth_expires_at: Mapped[str | None] = mapped_column(String(50), nullable=True)
     # 妙手店铺使用此表；旧手工本土店仅为保留历史记录。HubStudio 使用独立环境表。
     shop_type: Mapped[str] = mapped_column(String(20), default="cross_border", index=True)
-    hubstudio_container_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    hub_agent_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
 
 
 class HubAgent(Base):
@@ -195,37 +190,6 @@ class HubAgentPairing(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-class HubEnvironment(Base):
-    """旧版同步环境的历史表；新版不再写入，与妙手店铺无关。"""
-    __tablename__ = "hub_environments"
-    __table_args__ = (UniqueConstraint("company_id", "container_code", name="uq_hub_environment_identity"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    company_id: Mapped[int] = mapped_column(index=True)
-    container_code: Mapped[str] = mapped_column(String(120))
-    name: Mapped[str] = mapped_column(String(255))
-    metadata_fields: Mapped[dict] = mapped_column(JSON, default=dict)
-    auto_upload_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-
-
-class HubEnvironmentAccess(Base):
-    __tablename__ = "hub_environment_access"
-    __table_args__ = (UniqueConstraint("agent_id", "environment_id", name="uq_hub_environment_access"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    company_id: Mapped[int] = mapped_column(index=True)
-    user_id: Mapped[int] = mapped_column(index=True)
-    agent_id: Mapped[int] = mapped_column(index=True)
-    environment_id: Mapped[int] = mapped_column(index=True)
-    synced_at: Mapped[datetime] = mapped_column(DateTime)
-
-
-class HubEnvironmentLock(Base):
-    __tablename__ = "hub_environment_locks"
-    environment_id: Mapped[int] = mapped_column(primary_key=True)
-    company_id: Mapped[int] = mapped_column(index=True)
-    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-
-
 class HubUploadAttempt(Base):
     __tablename__ = "hub_upload_attempts"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -241,23 +205,19 @@ class HubUploadAttempt(Base):
 
 
 class HubUploadTask(Base):
-    """账号拥有的固定 XLSX 上品任务，电脑在领取时确定。"""
+    """TK 矩阵的上品任务及提交状态。"""
     __tablename__ = "hub_upload_tasks"
     __table_args__ = (
         Index("ix_hub_upload_tasks_agent_status", "agent_id", "status", "created_at"),
-        Index("ix_hub_upload_tasks_shop_status", "shop_id", "status"),
-        Index("ix_hub_upload_tasks_owner_queue", "company_id", "created_by", "status", "environment_id"),
         Index("uq_hub_upload_matrix_item", "matrix_item_id", unique=True),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(index=True)
-    shop_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
     agent_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
     created_by: Mapped[int] = mapped_column(index=True)
-    source_kind: Mapped[str] = mapped_column(String(24), default="draft", server_default="draft")
+    source_kind: Mapped[str] = mapped_column(String(24), default="supply", server_default="supply")
     matrix_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     supply_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    environment_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
     environment_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     container_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -266,10 +226,7 @@ class HubUploadTask(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     template_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
     template_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    draft_ids: Mapped[list] = mapped_column(JSON, default=list)
     export_filename: Mapped[str] = mapped_column(String(255))
-    export_blob: Mapped[bytes | None] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB(), "mysql").with_variant(MEDIUMBLOB(), "mariadb"), nullable=True)
-    export_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     export_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     export_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     export_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)

@@ -1,8 +1,8 @@
-"""仅专用临时MySQL库：新旧领取竞争、唯一约束及迁移兼容。"""
+"""仅专用临时MySQL库：领取竞争、唯一约束及迁移兼容。"""
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime,timedelta
+from datetime import datetime
 from threading import Barrier
 from uuid import uuid4
 from fastapi import HTTPException
@@ -10,11 +10,9 @@ from sqlalchemy import create_engine,select,text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from app.models import Company,User,Role,HubAgent,HubUploadTask,HubRuntimeLock
+from app.models import Company,User,Role,HubAgent
 from app.hub_v5.models import *
 from app.hub_v5 import service as s
-from app.hub import claim as legacy_claim
-from app.schemas import HubTaskClaimInput
 from app.db_migrate import upgrade_database
 
 
@@ -57,8 +55,7 @@ class MatrixMySQLTests(unittest.TestCase):
                 run=MatrixRun(company_id=self.cid,owner_id=owner.id,agent_id=aid,plan_id=1,plan_revision=1,idempotency_key=uuid4().hex,request_hash='a'*64,
                     frozen={'config':{'tasks':['shop.collect']},'environments':[{'id':env.id,'name':env.name,'site':'MY','revision':1,'hub_identity':'team','container_code':'same-env'}]})
                 db.add(run);db.flush();item=MatrixItem(company_id=self.cid,run_id=run.id,agent_id=aid,environment_id=env.id);db.add(item);db.flush();self.items.append(item.id)
-            task=HubUploadTask(company_id=self.cid,created_by=owner.id,template_id=1,template_name='模板',draft_ids=[],export_filename='fixed.xlsx',export_blob=b'fixed',export_expires_at=datetime.utcnow()+timedelta(days=1))
-            db.add(task);db.flush();self.legacy=task.id;db.commit()
+            db.commit()
 
     def compete(self,left,right):
         barrier=Barrier(2)
@@ -77,17 +74,6 @@ class MatrixMySQLTests(unittest.TestCase):
         result=self.compete(contender(0),contender(1))
         self.assertEqual(result.count('claimed'),1,result)
         with self.sessions() as db:self.assertEqual(len(db.scalars(select(MatrixItem).where(MatrixItem.company_id==self.cid,MatrixItem.status=='running')).all()),1)
-
-    def test_legacy_and_matrix_share_guard(self):
-        def legacy(db):
-            r=legacy_claim(db,db.get(HubAgent,self.agents[1]),HubTaskClaimInput(task_id=self.legacy,container_code='same-env',environment_name='店铺',confirmed_local=True))
-            return 'claimed' if r['task'] else 'blocked'
-        def matrix(db):s.claim(db,db.get(HubAgent,self.agents[0]),self.items[0]);return 'claimed'
-        result=self.compete(legacy,matrix)
-        self.assertEqual(result.count('claimed'),1,result)
-        with self.sessions() as db:
-            row=db.scalar(select(HubRuntimeLock).where(HubRuntimeLock.company_id==self.cid))
-            self.assertFalse(row.task_id and row.matrix_item_id)
 
     def test_combination_unique_even_without_coordinator(self):
         def insert(db):

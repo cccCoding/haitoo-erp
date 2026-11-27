@@ -12,8 +12,8 @@ from openpyxl import load_workbook
 from pydantic import ValidationError
 
 from app import main
-from app.models import Company, HubUploadTask, ProductDraft, ProductTemplate, TiktokCategoryCatalog, User
-from app.schemas import HubUploadTaskCreate, TiktokDraftExportInput
+from app.models import ProductDraft, ProductTemplate, TiktokCategoryCatalog, User
+from app.schemas import TiktokDraftExportInput
 from app.supply_catalog import StrategyInput
 from app.tiktok_export import OPTIONS_PARSER_VERSION, build_workbook, catalog_listing_options, parse_listing_options
 from tests import test_tiktok_indonesia_templates as indonesia
@@ -86,7 +86,6 @@ class BothplatformsTemplateTests(unittest.TestCase):
     def test_invalid_insurance_is_rejected_by_api_inputs_and_workbook_generator(self):
         for model, payload in (
             (TiktokDraftExportInput, {"draft_ids": [1], "category_catalog_id": 1, "category": "Clothing", "default_price": 10}),
-            (HubUploadTaskCreate, {"draft_ids": [1], "category_catalog_id": 1, "category": "Clothing", "default_price": 10}),
             (StrategyInput, {"name": "Strategy", "category_catalog_id": 1, "category_name": "Clothing", "template_id": 1,
                              "price": "10", "sku_count": 5, "link_count": 10}),
         ):
@@ -149,13 +148,9 @@ class BothplatformsCatalogFlowTests(unittest.TestCase):
     setUp = indonesia.TiktokIndonesiaCatalogTests.setUp
     tearDown = indonesia.TiktokIndonesiaCatalogTests.tearDown
 
-    def test_upload_download_and_hub_file_include_insurance(self):
+    def test_upload_and_draft_download_include_insurance(self):
         with self.session_factory() as db:
             user = db.get(User, 1)
-            company = db.get(Company, 1)
-            company.hubstudio_app_id = "test-app"
-            company.hubstudio_secret_encrypted = "configured"
-            company.hubstudio_group_code = "test-group"
             db.add_all([
                 ProductTemplate(id=1, company_id=1, name="ID", product_description="English product description",
                     package_weight=.28, package_length=30, package_width=16, package_height=2,
@@ -176,11 +171,11 @@ class BothplatformsCatalogFlowTests(unittest.TestCase):
                         category=case["category"], default_price=199000, shipping_insurance=None)
                     with patch("app.main.resolve_export_images"):
                         response = main.export_drafts_to_tiktok(payload, user=user, db=db)
-                        with patch("app.main.upload_hub_export", return_value="https://r2.invalid/private/test.xlsx") as upload:
-                            task = main.create_hubstudio_upload_task(
-                                HubUploadTaskCreate(**{**payload.model_dump(), "shipping_insurance": "Mandatory"}), user=user, db=db)
-                    self.assertEqual(db.get(HubUploadTask, task["id"]).parameters["shipping_insurance"], "Mandatory")
-                    for data, expected in ((response.body, "Optional"), (upload.call_args.args[0], "Mandatory")):
+                        insured = main.export_drafts_to_tiktok(
+                            payload.model_copy(update={"shipping_insurance": "Mandatory"}), user=user, db=db)
+                    draft = db.get(ProductDraft, 1)
+                    self.assertEqual((draft.status, draft.workflow_stage), ("published", "published"))
+                    for data, expected in ((response.body, "Optional"), (insured.body, "Mandatory")):
                         workbook = load_workbook(BytesIO(data))
                         try:
                             self.assertEqual(workbook["Template"]["AE7"].value, expected)

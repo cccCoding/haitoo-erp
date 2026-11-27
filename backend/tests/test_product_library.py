@@ -409,7 +409,7 @@ class ProductLibraryTests(unittest.TestCase):
                 ("/tasks", {}), ("/material-assets", {}),
                 ("/product-library/stagnant", {}), ("/product-library/new-images", {}),
                 ("/product-library/rankings", {"category": "potential"}),
-                ("/hub-upload-tasks", {}), (f"/product-library/{product_id}/orders", {}),
+                (f"/product-library/{product_id}/orders", {}),
             ]
             for endpoint, params in endpoints:
                 maximum = 2000 if endpoint == "/material-assets" else 1000

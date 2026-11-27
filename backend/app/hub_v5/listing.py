@@ -140,7 +140,7 @@ def prepare(db, agent, item_id, payload):
         env = db.get(MatrixEnvironment, item.environment_id)
         task = HubUploadTask(company_id=item.company_id, created_by=run.owner_id, agent_id=agent.id, source_kind="supply",
             matrix_item_id=item.id, supply_job_id=job.id, environment_name=env.name, container_code=env.container_code,
-            template_id=job.template_id, template_name=job.snapshot["template"]["name"], draft_ids=[],
+            template_id=job.template_id, template_name=job.snapshot["template"]["name"],
             export_filename=f"TK矩阵_{item.id}.xlsx", export_sha256=job.output_sha256, export_size=job.output_size,
             export_expires_at=job.output_expires_at, parameters={"source": "supply", "link_count": job.snapshot["strategy"]["link_count"]},
             status="running", stage="file_ready", claim_token=payload.claim_token, lease_expires_at=attempt.lease_until)
