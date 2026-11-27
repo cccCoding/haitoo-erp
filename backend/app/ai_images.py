@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
@@ -172,39 +172,53 @@ def generation_reference(db, company_id, url):
     return url
 
 
-def candidate_views(task):
+def candidate_views(task, *, preview_only=False):
     db = object_session(task)
-    if (db is None or (task.storage_context or {}).get("mode") != "direct"
-            or task.status not in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}):
+    if db is None or task.status not in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}:
         return []
-    key = task.id, task.storage_context["run_id"]
+    context = task.storage_context or {}
+    if context.get("mode") != "direct" or not context.get("run_id"):
+        return []
+    key = task.id, context["run_id"], preview_only
     if key not in db.info.get("ai_candidate_views", {}):
-        prefetch_candidate_views(db, [task])
+        prefetch_candidate_views(db, [task], preview_only=preview_only)
     return db.info["ai_candidate_views"][key]
 
 
-def prefetch_candidate_views(db, tasks):
-    """列表与批量审核按页读取，避免 1000 张图片产生逐行 SQL 查询。"""
-    owners = {task.id: task for task in tasks if (task.storage_context or {}).get("mode") == "direct"
-        and task.status in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}}
-    cache = db.info.setdefault("ai_candidate_views", {})
-    for task in owners.values():
-        cache[task.id, task.storage_context["run_id"]] = []
-    if not owners:
+def prefetch_candidate_views(db, tasks, *, preview_only=False):
+    """批量读取当前执行批次的候选，列表只取排在首位的候选。"""
+    runs = []
+    for task in tasks:
+        context = task.storage_context or {}
+        if (context.get("mode") == "direct" and context.get("run_id")
+                and task.status in {TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED}):
+            runs.append((task.company_id, task.id, context["run_id"]))
+    if not runs:
         return
-    rows = list(db.scalars(select(AIImageCandidate).where(AIImageCandidate.task_id.in_(owners))
-        .order_by(AIImageCandidate.task_id, AIImageCandidate.position)))
-    ids = [row.image_file_id for row in rows if row.image_file_id]
-    files = {f.id: f for f in db.scalars(select(ImageFile).where(ImageFile.id.in_(ids)))} if ids else {}
-    for row in rows:
-        task = owners[row.task_id]
-        if row.company_id != task.company_id or row.run_id != task.storage_context["run_id"]:
-            continue
-        file = files.get(row.image_file_id)
-        if file and file.company_id != row.company_id:
-            file = None
-        state = "ready" if file else "expired" if row.expires_at and row.expires_at <= now() else row.state
-        cache[task.id, row.run_id].append({"id": row.id, "source_url": row.source_url, "display_url": file.url if file else row.source_url,
+
+    cache = db.info.setdefault("ai_candidate_views", {})
+    for _, task_id, run_id in runs:
+        cache[task_id, run_id, preview_only] = []
+
+    candidate = AIImageCandidate
+    current_runs = tuple_(candidate.company_id, candidate.task_id, candidate.run_id).in_(runs)
+    query = select(candidate.task_id, candidate.run_id, candidate.id, candidate.source_url,
+        candidate.state, candidate.error, candidate.expires_at, ImageFile.id.label("file_id"), ImageFile.url.label("file_url")
+    ).outerjoin(ImageFile, and_(ImageFile.id == candidate.image_file_id, ImageFile.company_id == candidate.company_id))
+    if preview_only:
+        ranked = select(candidate.id, func.row_number().over(partition_by=candidate.task_id,
+            order_by=(candidate.position, candidate.id)).label("candidate_rank")
+        ).where(current_runs).subquery()
+        query = query.join(ranked, candidate.id == ranked.c.id).where(ranked.c.candidate_rank == 1)
+    else:
+        query = query.where(current_runs)
+
+    observed_at = now()
+    for row in db.execute(query.order_by(candidate.task_id, candidate.position, candidate.id)):
+        ready = row.file_id is not None
+        state = "ready" if ready else "expired" if row.expires_at and row.expires_at <= observed_at else row.state
+        cache[row.task_id, row.run_id, preview_only].append({
+            "id": row.id, "source_url": row.source_url, "display_url": row.file_url if ready else row.source_url,
             "state": state, "error": row.error, "expires_at": int(row.expires_at.replace(tzinfo=timezone.utc).timestamp() * 1000) if row.expires_at else None})
 
 

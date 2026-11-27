@@ -5,6 +5,7 @@ import hmac
 from io import BytesIO
 import json
 import logging
+from os import getpid
 import re
 import random
 import secrets
@@ -23,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import and_, case, delete, func, inspect, or_, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from . import hub
 from .config import get_settings
 from .database import SessionLocal, engine, get_db
@@ -376,12 +377,18 @@ async def log_request(request: Request, call_next):
             request_id, request.method, request.url.path, duration_ms,
         )
         raise
-    duration_ms = (time.perf_counter() - started_at) * 1000
+    response_ready_at = time.perf_counter()
+    duration_ms = (response_ready_at - started_at) * 1000
     response.headers["X-Request-ID"] = request_id
+    details = ""
+    task_list_timing = getattr(request.state, "task_list_timing", None)
+    if task_list_timing is not None:
+        view_ready_at, phases = task_list_timing
+        details = f" worker_pid={getpid()} {phases} response_ms={(response_ready_at - view_ready_at) * 1000:.2f}"
     logger.info(
-        "HTTP 请求完成 | request_id=%s method=%s path=%s status=%s duration_ms=%.2f client=%s",
+        "HTTP 请求完成 | request_id=%s method=%s path=%s status=%s duration_ms=%.2f client=%s%s",
         request_id, request.method, request.url.path, response.status_code, duration_ms,
-        client_ip(request),
+        client_ip(request), details,
     )
     return response
 
@@ -406,13 +413,14 @@ def timestamp_ms(value: datetime) -> int:
     return int(value.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
-def serialize_record(record) -> dict:
+def serialize_record(record, *, columns=None) -> dict:
     """序列化 ORM 记录，确保所有 datetime 字段均返回 Unix 毫秒时间戳。"""
+    names = (column.name for column in record.__table__.columns) if columns is None else (column.key for column in columns)
     return {
-        column.name: timestamp_ms(value) if isinstance(value := getattr(record, column.name), datetime)
+        name: timestamp_ms(value) if isinstance(value := getattr(record, name), datetime)
         else value.value if isinstance(value, Enum) else value
-        for column in record.__table__.columns
-        if not isinstance(record, PodTask) or column.name not in {"storage_context", "provider_result_urls"}
+        for name in names
+        if not isinstance(record, PodTask) or name not in {"storage_context", "provider_result_urls"}
     }
 
 
@@ -2161,8 +2169,16 @@ def commit_material_assets(payload: MaterialUploadCommitInput, user: User = Depe
         "duplicates": sum(item["outcome"] == "duplicate" for item in results)}
 
 
+TASK_LIST_COLUMNS = (
+    PodTask.id, PodTask.company_id, PodTask.template_id, PodTask.draft_id, PodTask.creative_task_id,
+    PodTask.created_by, PodTask.task_type, PodTask.status, PodTask.selected_result_url, PodTask.provider,
+    PodTask.provider_model, PodTask.provider_task_id, PodTask.failure_reason, PodTask.failure_ignored,
+    PodTask.submit_attempts, PodTask.submitted_at, PodTask.completed_at, PodTask.created_at,
+)
+
+
 def serialize_task_view(task: PodTask, creator_name: str, template_name: str, viewer: User, *, include_details: bool,
-                        image_failed: bool = False) -> dict:
+                        image_failed: bool = False, columns=None) -> dict:
     """任务列表只返回首图摘要；详情返回完整印花和结果映射。"""
     parameters = dict(task.parameters or {})
     parameters["task_type"] = {"sku_image": "SKU图", "carousel": "轮播图", "main_image": "首图"}.get(task.task_type, "SKU图")
@@ -2177,8 +2193,8 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
             parameters.pop(key, None)
         parameters["creative_requirement"] = None
         parameters["private_creative_configuration"] = True
-    result = serialize_record(task) | {
-        "result_images": candidate_views(task) if include_details else candidate_views(task)[:1],
+    result = serialize_record(task, columns=columns) | {
+        "result_images": candidate_views(task, preview_only=not include_details),
         # 配置键用于区分 Grsai 的模型，不应暴露为面向运营人员的平台名称。
         "provider": "grsai" if task.provider in {"grsai", "grsai-gpt-image-2"} else task.provider,
         "provider_key": task.provider,
@@ -2212,6 +2228,7 @@ def list_tasks(
     creative_task_id: Annotated[int | None, Query(ge=1)] = None,
     user: User = Depends(creative_user),
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
     if task_type not in {"sku_image", "carousel", "main_image"}:
         raise HTTPException(422, "不支持的任务类型")
@@ -2233,6 +2250,7 @@ def list_tasks(
         filters.append(PodTask.created_at >= normalized_created_from)
     if normalized_created_to is not None:
         filters.append(PodTask.created_at <= normalized_created_to)
+    counts_started_at = time.perf_counter()
     task_type_counts_stmt = select(PodTask.task_type, func.count()).group_by(PodTask.task_type)
     if scope_filters:
         task_type_counts_stmt = task_type_counts_stmt.where(*scope_filters)
@@ -2246,22 +2264,38 @@ def list_tasks(
                        for status in (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES))
     page_count = max(1, (total + page_size - 1) // page_size)
     page = min(page, page_count)
-    stmt = select(PodTask)
-    if filters:
-        stmt = stmt.where(*filters)
-    tasks = db.scalars(stmt.order_by(PodTask.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    counts_ready_at = time.perf_counter()
+    tasks = db.scalars(select(PodTask).options(load_only(
+        *TASK_LIST_COLUMNS, PodTask.parameters, PodTask.result_urls, PodTask.storage_context, raiseload=True,
+    )).where(*filters).order_by(PodTask.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    page_ready_at = time.perf_counter()
     creator_ids = {task.created_by for task in tasks}
-    creator_names = {member.id: member.name for member in db.scalars(select(User).where(User.id.in_(creator_ids))).all()} if creator_ids else {}
+    creator_names = dict(db.execute(select(User.id, User.name).where(User.id.in_(creator_ids))).all()) if creator_ids else {}
     template_ids = {task.template_id for task in tasks}
-    template_names = {template.id: template.name for template in db.scalars(select(ProductTemplate).where(ProductTemplate.id.in_(template_ids))).all()} if template_ids else {}
-    prefetch_candidate_views(db, tasks)
+    template_names = dict(db.execute(select(ProductTemplate.id, ProductTemplate.name)
+        .where(ProductTemplate.id.in_(template_ids))).all()) if template_ids else {}
+    prefetch_candidate_views(db, tasks, preview_only=True)
     image_failures = failed_conversion_tasks(db, tasks)
+    lookups_ready_at = time.perf_counter()
+    items = [
+        serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"),
+            template_names.get(task.template_id, "历史模板已删除"), user, include_details=False,
+            image_failed=task.id in image_failures, columns=TASK_LIST_COLUMNS)
+        for task in tasks
+    ]
+    summaries_ready_at = time.perf_counter()
+    items = enrich_task_views(db, user, tasks, items)
+    if request is not None:
+        view_ready_at = time.perf_counter()
+        request.state.task_list_timing = (view_ready_at,
+            f"page={page} page_size={page_size} items={len(items)} "
+            f"count_ms={(counts_ready_at - counts_started_at) * 1000:.2f} "
+            f"page_query_ms={(page_ready_at - counts_ready_at) * 1000:.2f} "
+            f"lookup_ms={(lookups_ready_at - page_ready_at) * 1000:.2f} "
+            f"summary_ms={(summaries_ready_at - lookups_ready_at) * 1000:.2f} "
+            f"enrichment_ms={(view_ready_at - summaries_ready_at) * 1000:.2f}")
     return {
-        "items": enrich_task_views(db, user, tasks, [
-            serialize_task_view(task, creator_names.get(task.created_by, "历史记录缺失"), template_names.get(task.template_id, "历史模板已删除"), user,
-                                include_details=False, image_failed=task.id in image_failures)
-            for task in tasks
-        ]),
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -3459,7 +3493,7 @@ def draft_image_task_views(db: Session, user: User, draft_id: int, task_type: st
         filters.append(PodTask.created_by == user.id)
     rows = db.scalars(select(PodTask).where(*filters).order_by(PodTask.id.desc()).limit(300)).all()
     matched = [task for task in rows if task.draft_id == draft_id or (task.parameters or {}).get("draft_id") == draft_id][:limit]
-    prefetch_candidate_views(db, matched)
+    prefetch_candidate_views(db, matched, preview_only=not include_details)
     if not matched:
         return []
     creator_ids = {task.created_by for task in matched}

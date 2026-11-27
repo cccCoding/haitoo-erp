@@ -213,6 +213,63 @@ class DirectStorageTests(TestCase):
         self.assertEqual(self.prepare(ids)["state"],"ready")
         self.assertIsNone(worker.claim_one(self.sessions))
 
+    def test_task_list_reads_only_preview_and_detail_keeps_all_current_results(self):
+        task_id, urls, _ = self.register(count=2)
+        with self.sessions() as db:
+            ids = list(db.scalars(select(AIImageCandidate.id).where(AIImageCandidate.task_id == task_id)
+                .order_by(AIImageCandidate.position)))
+        self.prepare(ids[:1])
+        self.assertEqual(self.run_candidate(), "ready")
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            task.provider_result_urls = urls
+            run_id = task.storage_context["run_id"]
+            first = db.get(AIImageCandidate, ids[0])
+            formal_url = db.get(ImageFile, first.image_file_id).url
+            for company_id, candidate_run, label in ((1, "old-run", "old"), (2, run_id, "foreign")):
+                url = f"https://pending.example/{label}.png"
+                db.add(AIImageCandidate(company_id=company_id, task_id=task_id, run_id=candidate_run,
+                    position=-1, source_url=url, url_hash=ai_images.digest(url), bucket="pending", object_key=f"{label}.png"))
+            token = main.create_access_token(db.get(User, 1))
+            db.commit()
+
+        statements = []
+        def capture(_conn, _cursor, statement, _params, _context, _many):
+            statements.append(statement.lower())
+
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        headers = {"Authorization": f"Bearer {token}", "X-Request-ID": "tasks-list-regression"}
+        with patch.dict(main.app.dependency_overrides, {main.get_db: self.get_db}):
+            event.listen(self.engine, "before_cursor_execute", capture)
+            try:
+                with self.assertLogs(main.logger, level="INFO") as output:
+                    response = client.get("/tasks", params={"page_size": 20}, headers=headers)
+            finally:
+                event.remove(self.engine, "before_cursor_execute", capture)
+            self.assertEqual(response.status_code, 200, response.text)
+            summary = response.json()["items"][0]
+            detail_response = client.get(f"/tasks/{task_id}", headers=headers)
+            self.assertEqual(detail_response.status_code, 200, detail_response.text)
+            detail = detail_response.json()
+
+        self.assertNotIn("result_map", summary)
+        self.assertNotIn("provider_result_urls", detail)
+        self.assertEqual(summary["result_urls"], urls[:1])
+        self.assertEqual(summary["result_count"], 2)
+        self.assertEqual([row["id"] for row in summary["result_images"]], ids[:1])
+        self.assertEqual(summary["result_images"][0]["display_url"], formal_url)
+        self.assertEqual(summary["result_images"][0]["state"], "ready")
+        self.assertEqual(detail["result_urls"], urls)
+        self.assertEqual(detail["result_map"][0]["result_urls"], urls)
+        self.assertEqual([row["id"] for row in detail["result_images"]], ids)
+        self.assertFalse(any("pod_tasks.result_map" in sql or "pod_tasks.provider_result_urls" in sql for sql in statements))
+        preview_queries = [sql for sql in statements if "ai_image_candidates" in sql]
+        self.assertEqual(len(preview_queries), 1)
+        self.assertIn("row_number()", preview_queries[0])
+        self.assertRegex(output.records[-1].getMessage(),
+            r"request_id=tasks-list-regression .*worker_pid=\d+ page=1 page_size=20 items=1 .*page_query_ms=.*response_ms=")
+
     def test_storage_identity_is_random_persisted_and_reused_on_registration_and_copy_retry(self):
         task_id, urls, ids = self.register(2)
         with self.sessions() as db:

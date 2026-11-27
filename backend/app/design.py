@@ -1,4 +1,5 @@
 """美工权限、模板公开、结果审核和创作统计。"""
+from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone
 import hashlib
 from tempfile import SpooledTemporaryFile
@@ -97,10 +98,23 @@ def enrich_task_views(db, user, tasks, views):
     ids = [task.id for task in tasks]
     if not ids:
         return views
-    assets = db.scalars(select(MaterialAsset).where(MaterialAsset.source_task_id.in_(ids),
-        MaterialAsset.company_id.in_({task.company_id for task in tasks}), MaterialAsset.sku.is_not(None))).all()
-    reviews = db.execute(select(TaskResultReview, User.name).outerjoin(User, User.id == TaskResultReview.marked_by)
-        .where(TaskResultReview.task_id.in_(ids))).all()
+    assets_by_task = defaultdict(list)
+    assets = db.execute(select(MaterialAsset.source_task_id, MaterialAsset.company_id,
+        MaterialAsset.id, MaterialAsset.sku, MaterialAsset.url).where(MaterialAsset.source_task_id.in_(ids),
+        MaterialAsset.company_id.in_({task.company_id for task in tasks}), MaterialAsset.sku.is_not(None)))
+    for task_id, company_id, asset_id, sku, url in assets:
+        assets_by_task[task_id, company_id].append({'asset_id': asset_id, 'sku': sku, 'url': url})
+
+    reviews_by_task = defaultdict(list)
+    result_urls_by_task = {task.id: task.result_urls or () for task in tasks}
+    reviews = db.execute(select(TaskResultReview.task_id, TaskResultReview.result_url, TaskResultReview.rejected,
+        TaskResultReview.marked_by, User.name, TaskResultReview.marked_at)
+        .outerjoin(User, User.id == TaskResultReview.marked_by).where(TaskResultReview.task_id.in_(ids)))
+    for task_id, url, rejected, marked_by, name, marked_at in reviews:
+        if url in result_urls_by_task[task_id]:
+            reviews_by_task[task_id].append({'url': url, 'rejected': rejected, 'marked_by': marked_by,
+                'marked_by_name': name or '历史成员', 'marked_at': timestamp(marked_at)})
+
     reviewable_ids = set(db.scalars(select(PodTask.id).where(PodTask.id.in_(ids),
         PodTask.company_id == user.company_id, PodTask.created_by.in_(design_member_ids(user))))) if user.role == Role.DESIGN_LEADER else set()
     public_ids = set(db.scalars(public_template_ids(user.company_id)))
@@ -108,11 +122,8 @@ def enrich_task_views(db, user, tasks, views):
         view['design_public'] = task.template_id in public_ids
         view['can_manage'] = can_manage_task(user, task)
         view['can_review'] = task.task_type == 'sku_image' and (user.role == Role.COMPANY_ADMIN or task.id in reviewable_ids)
-        view['adopted_images'] = [{'asset_id': a.id, 'sku': a.sku, 'url': a.url} for a in assets
-                                  if a.source_task_id == task.id and a.company_id == task.company_id]
-        view['result_reviews'] = [{'url': row.result_url, 'rejected': row.rejected, 'marked_by': row.marked_by,
-            'marked_by_name': name or '历史成员', 'marked_at': timestamp(row.marked_at)}
-            for row, name in reviews if row.task_id == task.id and row.result_url in (task.result_urls or [])]
+        view['adopted_images'] = assets_by_task.get((task.id, task.company_id), [])
+        view['result_reviews'] = reviews_by_task.get(task.id, [])
         view['rejected_count'] = sum(row['rejected'] for row in view['result_reviews'])
     return attach_creative_task_options(db, tasks, views)
 
