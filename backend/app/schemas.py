@@ -21,6 +21,7 @@ class UserOut(BaseModel):
     company_id: int | None
     is_active: bool
     supply_admin: bool = False
+    creative_admin: bool = False
     title_library_admin: bool = False
     supply_agent_id: int | None = None
     supply_expires_at: datetime | None = None
@@ -163,6 +164,8 @@ class PodTaskCreate(BaseModel):
     quality: Literal["auto", "1K", "2K"] = "1K"
     print_url: str | None = None
     print_urls: list[str] = Field(default_factory=list, max_length=500)
+    creative_task_id: PositiveInt | None = None
+    creative_material_image_ids: list[PositiveInt] = Field(default_factory=list, max_length=500)
     creative_requirement: str = Field(min_length=1, max_length=1000)
 
 

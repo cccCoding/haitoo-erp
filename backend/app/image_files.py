@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .credentials import decrypt_secret, encrypt_secret
 from .image_download import MAX_IMAGE_BYTES, ImageDownloadError, InvalidImageContentError, decode_image, download_image
-from .models import Company, ImageAddress, ImageFile, MaterialAsset, ProductLibraryProduct, ProductLibrarySource
+from .models import Company, CreativeImageEvent, ImageAddress, ImageFile, MaterialAsset, ProductLibraryProduct, ProductLibrarySource
 from .storage import (StorageError, create_temporary_image_upload, r2_object_key,
     read_image_object, save_content_image)
 
@@ -210,6 +210,15 @@ def create_material(db, *, image_file: ImageFile, template, owner, request_key: 
         if commit:
             db.commit()
         return {"outcome": "created", "replayed": True, "asset_id": prior.id}
+    if source_type == "ai_created" and source_task_id is not None:
+        # 创作任务的采用事件在素材移除后仍保留原请求标识。
+        adopted_asset_id = db.scalar(select(CreativeImageEvent.asset_id).where(
+            CreativeImageEvent.company_id == company_id, CreativeImageEvent.task_id == source_task_id,
+            CreativeImageEvent.kind == "adopt", CreativeImageEvent.request_key == request_key).with_for_update())
+        if adopted_asset_id is not None:
+            if commit:
+                db.commit()
+            return {"outcome": "created", "replayed": True, "asset_id": adopted_asset_id}
     duplicate = db.scalar(select(MaterialAsset.id).where(MaterialAsset.company_id == company_id,
         MaterialAsset.image_file_id == file_id).limit(1).with_for_update())
     if duplicate and not force_create:

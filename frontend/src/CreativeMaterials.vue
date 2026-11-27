@@ -27,8 +27,8 @@ type Dialog = { kind: 'import' } | { kind: 'create'; parent: CreativeFolder | nu
 
 type ImageMoveStatus = 'movable' | 'duplicate' | 'already-there'
 
-const props = defineProps<{ api: AxiosInstance; token: string; admin: boolean; imageUrl: (url: string) => string }>()
-const emit = defineEmits<{ preview: [url: string, name: string]; unauthorized: []; createAi: [images: CreativeMaterialImage[]] }>()
+const props = defineProps<{ api: AxiosInstance; token: string; canManageFolders: boolean; imageUrl: (url: string) => string; initialFolderId: number | null }>()
+const emit = defineEmits<{ preview: [url: string, name: string]; unauthorized: []; notice: [message: string]; createAi: [images: CreativeMaterialImage[], folderId: number] }>()
 const headers = computed(() => ({ Authorization: `Bearer ${props.token}` }))
 const folders = ref<CreativeFolder[]>([])
 const foldersById = computed(() => new Map(folders.value.map(folder => [folder.id, folder])))
@@ -70,15 +70,16 @@ const page = ref(1)
 const pageSize = ref(20)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const selected = ref(new Set<number>())
-const manageable = computed(() => images.value.filter(image => image.can_manage))
-const selectedImages = computed(() => manageable.value.filter(image => selected.value.has(image.id)))
-const allSelected = computed(() => Boolean(manageable.value.length && selected.value.size === manageable.value.length))
+const selectedImages = computed(() => images.value.filter(image => selected.value.has(image.id)))
+const canManageSelection = computed(() => selectedImages.value.length > 0 && selectedImages.value.every(image => image.can_manage))
+const allSelected = computed(() => images.value.length > 0 && selected.value.size === images.value.length)
 const foldersLoading = ref(true)
 const galleryLoading = ref(false)
 const folderError = ref('')
 const galleryError = ref('')
 const notice = ref('')
 let foldersRequest = 0
+let initialFolderId = props.initialFolderId
 let galleryRequest = 0
 let disposed = false
 const collator = new Intl.Collator('zh-CN', { numeric: true })
@@ -99,6 +100,11 @@ async function loadFolders() {
     if (disposed || request !== foldersRequest) return
     const previousPath = path.value
     folders.value = data.items.sort((a, b) => collator.compare(a.name, b.name) || a.id - b.id)
+    if (initialFolderId !== null) {
+      if (foldersById.value.get(initialFolderId)?.depth === 3) browse(initialFolderId)
+      else emit('notice', '任务关联的三级目录已不可用')
+      initialFolderId = null
+    }
     if (currentId.value !== null && !foldersById.value.has(currentId.value)) {
       browse(previousPath.reverse().find(folder => foldersById.value.has(folder.id))?.id ?? null)
     }
@@ -169,7 +175,7 @@ function selectImage(id: number, event: Event) {
 }
 
 function selectPage(event: Event) {
-  selected.value = (event.target as HTMLInputElement).checked ? new Set(manageable.value.map(image => image.id)) : new Set()
+  selected.value = (event.target as HTMLInputElement).checked ? new Set(images.value.map(image => image.id)) : new Set()
 }
 
 const dialog = ref<Dialog | null>(null)
@@ -589,7 +595,7 @@ watch([currentId, page, pageSize], loadGallery)
 <template>
   <section class="creative-library" aria-label="创作素材">
     <div class="library-sidebar" role="region" aria-label="目录导航">
-      <div class="sidebar-heading"><strong>目录</strong><button v-if="admin && currentFolder" type="button" class="secondary compact" @click="openDialog({ kind: 'create', parent: null })">新建一级</button></div>
+      <div class="sidebar-heading"><strong>目录</strong><button v-if="canManageFolders && currentFolder" type="button" class="secondary compact" @click="openDialog({ kind: 'create', parent: null })">新建一级</button></div>
       <button type="button" class="tree-root" :aria-current="currentId === null ? 'location' : undefined" @click="browse(null)">全部目录</button>
       <ul class="folder-tree">
         <li v-for="folder in treeRows" :key="folder.id" :style="{ paddingInlineStart: `${(folder.depth - 1) * 15}px` }">
@@ -611,9 +617,9 @@ watch([currentId, page, pageSize], loadGallery)
           </div>
         </div>
         <div class="library-actions">
-          <button v-if="admin && (!currentFolder || currentFolder.depth < 3)" type="button" class="secondary"
+          <button v-if="canManageFolders && (!currentFolder || currentFolder.depth < 3)" type="button" class="secondary"
             @click="openDialog({ kind: 'create', parent: currentFolder ?? null })">{{ currentFolder ? '新建子目录' : '新建一级目录' }}</button>
-          <CreativeActionMenu v-if="admin && currentFolder" :key="currentFolder.id" label="目录操作" :actions="folderActions"
+          <CreativeActionMenu v-if="canManageFolders && currentFolder" :key="currentFolder.id" label="目录操作" :actions="folderActions"
             @select="openDialog({ kind: $event, folder: currentFolder })" />
           <button type="button" class="primary" :disabled="!hasLeaf" @click="openDialog({ kind: 'import' })">导入图片</button>
         </div>
@@ -626,10 +632,12 @@ watch([currentId, page, pageSize], loadGallery)
           <span>共 {{ total }} 张图片</span>
           <template v-if="selected.size">
             <span>已选 {{ selected.size }} 张</span>
-            <button type="button" class="primary compact" @click="emit('createAi', selectedImages)">AI 创作</button>
-            <button type="button" class="secondary compact" @click="openImageAction('move-images', selectedImages)">批量移动</button>
-            <button type="button" class="secondary compact" @click="openImageAction('copy-images', selectedImages)">批量复制</button>
-            <button type="button" class="secondary compact danger" @click="openDialog({ kind: 'delete-images', ids: [...selected] })">批量删除</button>
+            <button type="button" class="primary compact" @click="emit('createAi', selectedImages, currentFolder.id)">AI 创作</button>
+            <template v-if="canManageSelection">
+              <button type="button" class="secondary compact" @click="openImageAction('move-images', selectedImages)">批量移动</button>
+              <button type="button" class="secondary compact" @click="openImageAction('copy-images', selectedImages)">批量复制</button>
+              <button type="button" class="secondary compact danger" @click="openDialog({ kind: 'delete-images', ids: [...selected] })">批量删除</button>
+            </template>
           </template>
         </div>
         <p v-if="notice" class="library-notice" role="status">{{ notice }}</p>
@@ -642,7 +650,7 @@ watch([currentId, page, pageSize], loadGallery)
               <tr>
                 <th scope="col">
                   <label class="material-checkbox image-selection">
-                    <input type="checkbox" aria-label="全选本页可管理图片" :disabled="!manageable.length"
+                    <input type="checkbox" aria-label="全选本页图片" :disabled="!images.length"
                       :checked="allSelected" :indeterminate="selected.size > 0 && !allSelected" @change="selectPage" /> 全选
                   </label>
                 </th>
@@ -656,7 +664,7 @@ watch([currentId, page, pageSize], loadGallery)
             <tbody>
               <tr v-for="image in images" :key="image.id" :class="{ 'image-selected': selected.has(image.id) }">
                 <td>
-                  <label v-if="image.can_manage" class="material-checkbox image-selection">
+                  <label class="material-checkbox image-selection">
                     <input type="checkbox" :checked="selected.has(image.id)" :aria-label="`选择 ${image.name}`" @change="selectImage(image.id, $event)" />
                   </label>
                 </td>
@@ -686,7 +694,7 @@ watch([currentId, page, pageSize], loadGallery)
           :busy="galleryLoading || !!galleryError" aria-label="图片分页" @change-page="page = $event" @update:page-size="changePageSize" />
       </template>
       <template v-else>
-        <p v-if="!hasLeaf" class="library-notice">{{ admin ? '请创建到三级目录，即可导入图片。' : '还没有三级目录，请联系公司管理员创建。' }}</p>
+        <p v-if="!hasLeaf" class="library-notice">{{ canManageFolders ? '请创建到三级目录，即可导入图片。' : '还没有三级目录，请联系创作管理人员创建。' }}</p>
         <ul v-if="children.length" class="library-folders">
           <li v-for="folder in children" :key="folder.id">
             <button type="button" @click="browse(folder.id)">

@@ -74,6 +74,7 @@ class User(Base):
     design_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     supply_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    creative_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     title_library_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     supply_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     supply_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
@@ -119,6 +120,7 @@ class CreativeImageEvent(Base):
         UniqueConstraint("company_id", "user_id", "kind", "sku", name="uq_creative_image_event"),
         Index("ix_creative_event_company_time", "company_id", "occurred_at"),
         Index("ix_creative_event_member_time", "company_id", "user_id", "occurred_at"),
+        Index("ix_creative_event_task_kind", "company_id", "task_id", "kind"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column()
@@ -409,12 +411,14 @@ class PodTask(Base):
         # 列表按编号倒序分页；状态放在尾部，让统计可只读索引而不读取任务 JSON。
         Index("ix_pod_tasks_company_type_id_status", "company_id", "task_type", "id", "status"),
         Index("ix_pod_tasks_company_creator_type_id_status", "company_id", "created_by", "task_type", "id", "status"),
+        Index("ix_pod_tasks_creative_task", "creative_task_id", "company_id", "task_type"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(index=True)
     template_id: Mapped[int] = mapped_column()
     # 商品草稿图片任务的可索引归属；普通 SKU 图任务保持为空。
     draft_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    creative_task_id: Mapped[int | None] = mapped_column(ForeignKey("creative_tasks.id", name="fk_pod_tasks_creative_task"))
     created_by: Mapped[int] = mapped_column()
     # 稳定的内部任务类型：sku_image、carousel、main_image。
     task_type: Mapped[str] = mapped_column(String(30), default="sku_image", index=True)
@@ -598,6 +602,25 @@ class CreativeMaterialFolder(Base):
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("creative_material_folders.id"))
     depth: Mapped[int] = mapped_column()
     name: Mapped[str] = mapped_column(String(100))
+
+
+class CreativeTask(Base):
+    __tablename__ = "creative_tasks"
+    __table_args__ = (
+        Index("ix_creative_tasks_company", "company_id", "id"),
+        Index("ix_creative_tasks_folder", "folder_id", "company_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column()
+    name: Mapped[str | None] = mapped_column(String(100))
+    folder_id: Mapped[int | None] = mapped_column(ForeignKey(
+        "creative_material_folders.id", name="fk_creative_tasks_folder", ondelete="SET NULL"))
+    original_folder_path: Mapped[str] = mapped_column(String(306))
+    target_count: Mapped[int] = mapped_column()
+    created_by: Mapped[int] = mapped_column()
+    claimed_by: Mapped[int | None] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class CreativeMaterialImage(Base):

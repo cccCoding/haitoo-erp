@@ -8,6 +8,7 @@ const props = withDefaults(defineProps<{
   options: any[]
   valueKey?: string
   labelKey?: string
+  searchKey?: string
   placeholder?: string
   searchPlaceholder?: string
   disabled?: boolean
@@ -48,6 +49,7 @@ const activeIndex = ref(0)
 const normalizedOptions = computed(() => (props.options || []).map(option => ({
   value: (option?.[props.valueKey] ?? null) as OptionValue,
   label: String(option?.[props.labelKey] ?? ''),
+  searchText: String((props.searchKey ? option?.[props.searchKey] : undefined) ?? option?.[props.labelKey] ?? ''),
 })))
 
 const selectedLabel = computed(() => props.multiple
@@ -60,7 +62,7 @@ const keywordTerms = computed(() => keyword.value.trim().toLocaleLowerCase().spl
 const matchedOptions = computed(() => {
   if (!keywordTerms.value.length) return normalizedOptions.value
   return normalizedOptions.value.filter(option => {
-    const haystack = option.label.toLocaleLowerCase()
+    const haystack = option.searchText.toLocaleLowerCase()
     return keywordTerms.value.every(term => haystack.includes(term))
   })
 })

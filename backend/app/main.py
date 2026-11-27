@@ -366,6 +366,8 @@ app.add_middleware(MatrixRequestLimit)
 app.include_router(material_styles_router)
 from .creative_materials import router as creative_materials_router
 app.include_router(creative_materials_router)
+from .creative_tasks import router as creative_tasks_router, validate_task_association
+app.include_router(creative_tasks_router)
 from .finance import router as finance_router
 app.include_router(finance_router)
 from .title_api import router as title_router, generate_single
@@ -2279,6 +2281,7 @@ def list_tasks(
     created_to: datetime | None = None,
     sku_query: str | None = Query(default=None, max_length=10000),
     template_id: Annotated[int | None, Query(ge=1)] = None,
+    creative_task_id: Annotated[int | None, Query(ge=1)] = None,
     user: User = Depends(creative_user),
     db: Session = Depends(get_db),
 ):
@@ -2292,6 +2295,8 @@ def list_tasks(
     filters = list(scope_filters)
     if template_id is not None:
         filters.append(PodTask.template_id == template_id)
+    if creative_task_id is not None:
+        filters.append(PodTask.creative_task_id == creative_task_id)
     if user.role in {Role.SUPER_ADMIN, Role.COMPANY_ADMIN, Role.DESIGN_LEADER} and creator_id is not None:
         filters.append(PodTask.created_by == creator_id)
     if status is not None:
@@ -2973,6 +2978,8 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
         raise HTTPException(400, "请至少上传一张印花图")
     if len(print_urls) > 500:
         raise HTTPException(400, "单次印花贴合最多支持 500 张图片")
+    if payload.creative_task_id is not None:
+        validate_task_association(db, user, payload.creative_task_id, payload.creative_material_image_ids, print_urls)
     if any(not registered_image_url(url, user.company_id, db) for url in print_urls):
         raise HTTPException(400, "印花图必须通过当前公司的图片上传接口保存")
     provider = None
@@ -2994,7 +3001,9 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
     images_per_task = max(1, provider.images_per_task or 1)
     chunks = [print_urls[start:start + images_per_task] for start in range(0, len(print_urls), images_per_task)]
     style = style_for_white_image(db, white_image)
-    common_parameters = payload.model_dump(exclude={"print_urls", "print_url", "white_image_id"}) | {
+    common_parameters = payload.model_dump(exclude={
+        "print_urls", "print_url", "white_image_id", "creative_task_id", "creative_material_image_ids",
+    }) | {
         "style_id": style.id,
         "white_image_id": white_image.id,
         "white_image_name": white_image.name,
@@ -3008,6 +3017,7 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
             template_id=template.id,
             created_by=user.id,
             task_type="sku_image",
+            creative_task_id=payload.creative_task_id,
             status=TaskStatus.QUEUED,
             parameters=common_parameters | {"print_urls": chunk, "print_url": chunk[0]},
             result_urls=[],

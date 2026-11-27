@@ -12,7 +12,9 @@ import CrossCompanyCollection from './CrossCompanyCollection.vue'
 import MaterialTransferDialog from './MaterialTransferDialog.vue'
 import CreativeUploadNotice from './CreativeUploadNotice.vue'
 import CreativeMaterials from './CreativeMaterials.vue'
+import CreativeTasks from './CreativeTasks.vue'
 import type { CreativeMaterialImage } from './creative-materials'
+import { creativeSourceFolder, creativeTaskLabel, type CreativeTaskOption } from './creative-tasks'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import TaskResultGallery from './TaskResultGallery.vue'
 import AIImagePreparationPanel from './AIImagePreparationPanel.vue'
@@ -246,6 +248,41 @@ const templateQuery = ref(''), activeGroupId = ref<number | null>(null), selecte
 const showGroupDialog = ref(false), showTemplateDialog = ref(false), templateFormTab = ref<'basic' | 'product' | 'logistics' | 'ai-prompts'>('basic'), newGroupName = ref(''), newTemplateName = ref(''), newTemplateDescription = ref(''), newTemplateTitleTemplate = ref(''), newTemplateProductDescription = ref(''), newTemplateSizeChart = ref<File | null>(null), newTemplateSizeChartPreview = ref(''), newTemplateGroupId = ref<number | null>(null), newTemplateImage = ref<File | null>(null), newTemplateImagePreview = ref(''), newPackageWeight = ref<number | null>(null), newPackageLength = ref<number | null>(null), newPackageWidth = ref<number | null>(null), newPackageHeight = ref<number | null>(null), newSkuSizeOptions = ref<string[]>([]), newTemplateAiPrompts = ref<{name:string; content:string}[]>([]), editingTemplate = ref<any>(null)
 const showMemberDialog = ref(false), editingMember = ref<any>(null), memberForm = ref({ name: '', user_code: '', email: '', password: '', is_active: true, role: 'member', group_id: null as number | null, design_group_id: null as number | null }), memberSaving = ref(false), memberFormError = ref(''), memberListRefreshing = ref(false)
 const memberSupplyGrantSaving = ref(false)
+const memberCreativeGrantSaving = ref(false)
+const memberPermissionDetails = [
+  {
+    label: '货盘管理',
+    eligible: '普通运营和运营组长',
+    actions: [
+      '上架、下架货盘素材，设置本公司产品模板的公开状态。',
+      '查看本公司的货盘用户、代理、任务及数据统计。',
+      '货盘用户和代理的增改、兜底标题及 AI 配置由公司管理员管理。',
+    ],
+  },
+  {
+    label: '创作管理',
+    eligible: '普通运营、运营组长、普通美工和美工组长',
+    actions: [
+      '新建、重命名和同层移动本公司的创作素材目录。',
+      '可删除空目录，关联的创作任务须已完成。',
+      '创建创作任务。',
+    ],
+  },
+  {
+    label: '标题词库管理',
+    eligible: '普通运营和运营组长',
+    actions: [
+      '管理本公司词库的关键词、分类和标签。',
+      '维护模板词库配置，管理词库导入和入库。',
+      '查看本公司的词库使用统计。',
+    ],
+  },
+]
+const memberPermissionDetail = ref<typeof memberPermissionDetails[number] | null>(null)
+function closeMemberPermissionDetail() { memberPermissionDetail.value = null }
+const creativeEmployeeRoles = ['member', 'team_leader', 'designer', 'design_leader']
+const canManageCreative = computed(() => user.value?.role === 'company_admin' ||
+  (creativeEmployeeRoles.includes(user.value?.role) && user.value?.creative_admin === true))
 const memberMatrixGrantSaving = ref(false)
 const memberMatrixGrants = ref<Record<number,{enabled:boolean;view_scope:'own'|'company';revision:number}>>({})
 const memberTitleGrantSaving = ref(false)
@@ -464,6 +501,17 @@ const initialTaskFrom = initialTaskParams.get('task_from') || ''
 const initialTaskTo = initialTaskParams.get('task_to') || ''
 const initialTaskSkuQuery = initialTaskParams.get('task_skus') || ''
 const initialTaskTemplateId = Number(initialTaskParams.get('task_template')) || null
+const initialCreativeTaskId = Number(initialTaskParams.get('task_creative_task'))
+const taskCreativeTaskFilterId = ref<number | null>(activeTaskType.value === 'sku_image' && Number.isSafeInteger(initialCreativeTaskId) && initialCreativeTaskId > 0 ? initialCreativeTaskId : null)
+const taskCreativeTaskOptions = ref<CreativeTaskOption[]>([])
+const taskCreativeTaskFilterOptions = computed(() => {
+  const options = taskCreativeTaskOptions.value.map(task => ({
+    value: task.id, label: creativeTaskLabel(task), search: `#${task.id} ${task.name}`,
+  }))
+  const id = taskCreativeTaskFilterId.value
+  if (id !== null && !options.some(option => option.value === id)) options.unshift({ value: id, label: `#${id}`, search: `#${id}` })
+  return [{ value: null, label: '全部关联任务', search: '' }, ...options]
+})
 const taskPageSize = ref(pageSizeOptions.includes(initialTaskPageSize) ? initialTaskPageSize : 20), currentTaskPage = ref(initialTaskPage > 0 ? initialTaskPage : 1), taskTotal = ref(0), taskActiveCount = ref(0), taskCreatorFilterId = ref<number | null>(initialTaskCreator && initialTaskCreator !== 'all' ? Number(initialTaskCreator) || null : null)
 const taskTypeTotals = ref<Record<string,number>>({sku_image:0,carousel:0,main_image:0})
 const taskTypeFilteredTotals = ref<Record<string,number | null>>({sku_image:null,carousel:null,main_image:null})
@@ -471,7 +519,7 @@ const taskTabStates = ref<Record<TaskType,any>>({sku_image:null,carousel:null,ma
 const taskStatusFilter = ref(Object.keys(taskStatusLabel).includes(initialTaskStatus) ? initialTaskStatus : ''), taskCreatedFrom = ref(initialTaskFrom), taskCreatedTo = ref(initialTaskTo)
 const taskSkuQuery = ref(initialTaskSkuQuery)
 const taskTemplateFilterId = ref<number | null>(initialTaskTemplateId)
-const appliedTaskFilters = ref({ creator_id: taskCreatorFilterId.value, status: taskStatusFilter.value, created_from: initialTaskFrom ? dateTimeInstant(initialTaskFrom) : '', created_to: initialTaskTo ? dateTimeInstant(initialTaskTo) : '', sku_query: initialTaskSkuQuery, template_id: initialTaskTemplateId })
+const appliedTaskFilters = ref({ creator_id: taskCreatorFilterId.value, status: taskStatusFilter.value, created_from: initialTaskFrom ? dateTimeInstant(initialTaskFrom) : '', created_to: initialTaskTo ? dateTimeInstant(initialTaskTo) : '', sku_query: initialTaskSkuQuery, template_id: initialTaskTemplateId, creative_task_id: taskCreativeTaskFilterId.value })
 const selectedBatchClaimImages = ref(new Set<string>())
 type ImageHoverPreview = {url:string; alt:string; left:number; top:number; width:number; height:number}
 const batchClaimHoverPreview = ref<ImageHoverPreview | null>(null)
@@ -501,7 +549,21 @@ const showMainApplyDialog = ref(false), pendingMainApply = ref<{task:any;url:str
 const showShopManagersDialog = ref(false), managingShop = ref<any>(null), selectedManagerIds = ref<number[]>([]), shopManagersSaving = ref(false)
 const showTaskDetailDialog = ref(false), viewingTask = ref<any>(null), taskDetailLoading = ref(false)
 const taskListRefreshing = ref(false), retryingTaskId = ref<number | null>(null), batchRetryingTasks = ref(false), retryingWorkspaceTaskId = ref<number | null>(null)
-type CreativeAsset = CreativeUploadAsset & { id: string; name: string; preview: string }
+type CreativeAsset = CreativeUploadAsset & { id: string; name: string; preview: string; source?: { folderId: number; imageId: number } }
+type CreativeSubmission = {
+  assets: CreativeAsset[]
+  fields: { label: string; value: string }[]
+  parameters: {
+    template_id: number
+    white_image_id: number
+    provider: string
+    ratio: '1:1' | '3:4'
+    quality: '1K'
+    creative_requirement: string
+    creative_task_id?: number
+    creative_material_image_ids?: number[]
+  }
+}
 const maxCreativeAssets = 500
 const defaultSkuSizes = ['S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL']
 const defaultPackageLogistics = { weight: 0.28, length: 30, width: 16, height: 2 }
@@ -510,16 +572,33 @@ const creativeUploadedCount = computed(() => creativeAssets.value.filter(asset =
 const creativeSkippedCount = computed(() => creativeAssets.value.filter(asset => asset.skippedReason).length)
 const creativeProcessedCount = computed(() => creativeUploadedCount.value + creativeSkippedCount.value)
 const creativeUploadNotice = ref<CreativeSubmissionNotice | null>(null)
+const pendingCreativeSubmission = ref<CreativeSubmission | null>(null)
+const creativeFolderId = computed(() => creativeSourceFolder(creativeAssets.value))
+const showCreativeTaskLink = computed(() => creativeAssets.value.length > 0 && creativeAssets.value.every(asset => asset.source))
+const associatedCreativeTaskId = ref<number | null>(null)
+const availableCreativeTasks = ref<CreativeTaskOption[]>([])
+const creativeTaskOptionsLoading = ref(false), creativeTaskOptionsError = ref(''), creativeTaskOptionsRetry = ref(0)
+watch(creativeFolderId, () => { associatedCreativeTaskId.value = null }, { flush: 'sync' })
 watch(token, () => {
   resetCreativeAssets()
+  pendingCreativeSubmission.value = null
   creativeAssetError.value = ''
   creativeSubmitError.value = ''
   creativeUploadNotice.value = null
+  associatedCreativeTaskId.value = null
+  taskCreativeTaskOptions.value = []
+  taskCreativeTaskFilterId.value = null
+  appliedTaskFilters.value.creative_task_id = null
+  if (taskTabStates.value.sku_image) {
+    taskTabStates.value.sku_image.creativeTaskId = null
+    taskTabStates.value.sku_image.applied.creative_task_id = null
+  }
 }, { flush: 'sync' })
 const personalWhiteImages = ref<any[]>([]), personalPrompts = ref<any[]>([]), selectedWhiteImageId = ref<number | null>(null), personalResourcesLoading = ref(false)
 const resourceTabs = [
   { id: 'white-images', label: '白底图' }, { id: 'prompts', label: '创作要求' },
   { id: 'styles', label: '风格分组' }, { id: 'creative-materials', label: '创作素材' },
+  { id: 'creative-tasks', label: '创作任务' },
 ] as const
 type ResourceTab = typeof resourceTabs[number]['id']
 const personalResourceTab = ref<ResourceTab>('white-images'), managedResourceUserId = ref<number | null>(null), managedWhiteImages = ref<any[]>([]), managedPrompts = ref<any[]>([]), personalResourceSaving = ref(false)
@@ -630,6 +709,43 @@ async function confirmMaterialSetting() {
   finally { materialSettingSaving.value = false }
 }
 const headers = computed(() => ({ Authorization: `Bearer ${token.value}` }))
+async function fetchCreativeTaskOptions(signal: AbortSignal, folderId?: number) {
+  const { data } = await api.get<{ items: CreativeTaskOption[] }>('/creative-tasks/options', {
+    headers: headers.value, signal, timeout: 30000, params: { folder_id: folderId },
+  })
+  return data.items
+}
+const creativeTaskCompanyId = computed(() => user.value?.role === 'supply_user' ? null : user.value?.company_id)
+watch([page, activeTaskType, token, creativeTaskCompanyId], async ([nextPage, type, session, companyId], _, onCleanup) => {
+  if (nextPage !== 'tasks' || type !== 'sku_image' || !session || !companyId) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  try {
+    const options = await fetchCreativeTaskOptions(request.signal)
+    if (!request.signal.aborted) taskCreativeTaskOptions.value = options
+  } catch {
+    if (!request.signal.aborted) showToast('关联任务选项加载失败，请刷新页面重试')
+  }
+}, { immediate: true })
+watch([page, creativeFolderId, token, creativeTaskOptionsRetry], async ([nextPage, folderId, session], _, onCleanup) => {
+  availableCreativeTasks.value = []
+  creativeTaskOptionsError.value = ''
+  creativeTaskOptionsLoading.value = false
+  if (nextPage !== 'pod' || folderId === null || !session) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  creativeTaskOptionsLoading.value = true
+  try {
+    const options = await fetchCreativeTaskOptions(request.signal, folderId)
+    if (request.signal.aborted) return
+    availableCreativeTasks.value = options
+    if (!options.some(task => task.id === associatedCreativeTaskId.value)) associatedCreativeTaskId.value = null
+  } catch {
+    if (!request.signal.aborted) creativeTaskOptionsError.value = '无法加载关联任务'
+  } finally {
+    if (!request.signal.aborted) creativeTaskOptionsLoading.value = false
+  }
+})
 const canViewProductStatistics = computed(() => ['company_admin', 'member', 'team_leader'].includes(user.value?.role))
 const isDesignRole = computed(() => ['designer','design_leader'].includes(user.value?.role))
 const designPages = new Set(['templates','pod','creative-resources','tasks'])
@@ -1080,16 +1196,20 @@ function toggleAllBatchClaimImages() {
   if (batchClaimLoading.value || batchClaiming.value) return
   selectedBatchClaimImages.value = allBatchClaimImagesSelected.value ? new Set() : new Set(batchClaimItems.value.map(item => batchClaimImageKey(item.taskId, item.url)))
 }
-function syncTaskUrl() { if (page.value !== 'tasks') return; void router.replace({ name: 'tasks', query: { task_type:activeTaskType.value, task_page:String(currentTaskPage.value), task_page_size:String(taskPageSize.value), task_creator:taskCreatorFilterId.value ? String(taskCreatorFilterId.value) : 'all', task_status:taskStatusFilter.value, ...(taskCreatedFrom.value ? {task_from:taskCreatedFrom.value} : {}), ...(taskCreatedTo.value ? {task_to:taskCreatedTo.value} : {}), ...(activeTaskType.value==='sku_image' && taskSkuQuery.value.trim() ? {task_skus:taskSkuQuery.value} : {}), ...(activeTaskType.value==='sku_image' && taskTemplateFilterId.value ? {task_template:String(taskTemplateFilterId.value)} : {}) } }) }
+function syncTaskUrl() { if (page.value !== 'tasks') return; void router.replace({ name: 'tasks', query: { task_type:activeTaskType.value, task_page:String(currentTaskPage.value), task_page_size:String(taskPageSize.value), task_creator:taskCreatorFilterId.value ? String(taskCreatorFilterId.value) : 'all', task_status:taskStatusFilter.value, ...(taskCreatedFrom.value ? {task_from:taskCreatedFrom.value} : {}), ...(taskCreatedTo.value ? {task_to:taskCreatedTo.value} : {}), ...(activeTaskType.value==='sku_image' && taskSkuQuery.value.trim() ? {task_skus:taskSkuQuery.value} : {}), ...(activeTaskType.value==='sku_image' && taskTemplateFilterId.value ? {task_template:String(taskTemplateFilterId.value)} : {}), ...(activeTaskType.value==='sku_image' && appliedTaskFilters.value.creative_task_id ? {task_creative_task:String(appliedTaskFilters.value.creative_task_id)} : {}) } }) }
 function clearTaskUrl() { if (route.query.task_type) void router.replace({ name: page.value }) }
 watch(page,value=>{
+  if (value !== 'members') closeMemberPermissionDetail()
   if (isDesignRole.value && !designPages.has(value)) { void router.replace({name:'templates'}); return }
   if (user.value && route.meta.requiresCompanyAdmin && user.value.role !== 'company_admin') { void router.replace({name:'templates'}); return }
   if (user.value?.role === 'supply_user' && value !== 'supply' && !(value === 'shops' && matrixAuthorized.value)) { void router.replace({name:'supply'}); return }
   value==='tasks'?syncTaskUrl():clearTaskUrl()
   shopError.value = ''
   if (value === 'shops' && user.value?.role !== 'supply_user') void loadHubUploadTasks()
-  if (value === 'creative-resources') void enterCreativeResources()
+  if (value === 'creative-resources') {
+    void enterCreativeResources()
+    void refreshCreativeManagement()
+  }
   if (value === 'materials') void loadMaterialStyles()
   if (value === 'product-library' && canViewProductStatistics.value) {
     if (user.value?.role !== 'company_admin' && activeProductLibraryTab.value === 'shops') activeProductLibraryTab.value = 'products'
@@ -1115,7 +1235,7 @@ function applyTaskPage(data: any) {
 }
 async function changeTaskPageSize() { if (taskListRefreshing.value) return; currentTaskPage.value = 1; selectedTaskIds.value = []; syncTaskUrl(); await refreshTaskList() }
 async function changeTaskPage(targetPage: number) { if (taskListRefreshing.value) return; currentTaskPage.value = Math.min(Math.max(1, targetPage), taskPageCount.value); selectedTaskIds.value = []; syncTaskUrl(); await refreshTaskList() }
-function taskQueryParams() { return { page: currentTaskPage.value, page_size: taskPageSize.value, task_type: activeTaskType.value, creator_id: appliedTaskFilters.value.creator_id ?? undefined, status: appliedTaskFilters.value.status || undefined, created_from: appliedTaskFilters.value.created_from || undefined, created_to: appliedTaskFilters.value.created_to || undefined, sku_query: activeTaskType.value==='sku_image' ? appliedTaskFilters.value.sku_query.trim() || undefined : undefined, template_id: activeTaskType.value==='sku_image' ? appliedTaskFilters.value.template_id ?? undefined : undefined } }
+function taskQueryParams() { return { page: currentTaskPage.value, page_size: taskPageSize.value, task_type: activeTaskType.value, creator_id: appliedTaskFilters.value.creator_id ?? undefined, status: appliedTaskFilters.value.status || undefined, created_from: appliedTaskFilters.value.created_from || undefined, created_to: appliedTaskFilters.value.created_to || undefined, sku_query: activeTaskType.value==='sku_image' ? appliedTaskFilters.value.sku_query.trim() || undefined : undefined, template_id: activeTaskType.value==='sku_image' ? appliedTaskFilters.value.template_id ?? undefined : undefined, creative_task_id: activeTaskType.value==='sku_image' ? appliedTaskFilters.value.creative_task_id ?? undefined : undefined } }
 const taskPageLoader = createTaskPageLoader(
   async (params: ReturnType<typeof taskQueryParams>, signal) => (await api.get('/tasks', {
     headers: headers.value, params, signal, timeout: 30000,
@@ -1123,7 +1243,7 @@ const taskPageLoader = createTaskPageLoader(
   applyTaskPage,
 )
 function snapshotTaskTab() {
-  taskTabStates.value[activeTaskType.value] = { page:currentTaskPage.value, pageSize:taskPageSize.value, creator:taskCreatorFilterId.value, status:taskStatusFilter.value, from:taskCreatedFrom.value, to:taskCreatedTo.value, skuQuery:taskSkuQuery.value, templateId:taskTemplateFilterId.value, applied:{...appliedTaskFilters.value} }
+  taskTabStates.value[activeTaskType.value] = { page:currentTaskPage.value, pageSize:taskPageSize.value, creator:taskCreatorFilterId.value, status:taskStatusFilter.value, from:taskCreatedFrom.value, to:taskCreatedTo.value, skuQuery:taskSkuQuery.value, templateId:taskTemplateFilterId.value, creativeTaskId:taskCreativeTaskFilterId.value, applied:{...appliedTaskFilters.value} }
 }
 async function switchTaskType(rawType:string) {
   const type=rawType as TaskType
@@ -1134,7 +1254,8 @@ async function switchTaskType(rawType:string) {
   taskCreatorFilterId.value=state?.creator ?? user.value?.id ?? null; taskStatusFilter.value=state?.status ?? ''; taskCreatedFrom.value=state?.from || ''; taskCreatedTo.value=state?.to || ''
   taskSkuQuery.value=state?.skuQuery || ''
   taskTemplateFilterId.value=state?.templateId ?? null
-  appliedTaskFilters.value=state?.applied || {creator_id:taskCreatorFilterId.value,status:taskStatusFilter.value,created_from:'',created_to:'',sku_query:'',template_id:null}
+  taskCreativeTaskFilterId.value=state?.creativeTaskId ?? null
+  appliedTaskFilters.value=state?.applied || {creator_id:taskCreatorFilterId.value,status:taskStatusFilter.value,created_from:'',created_to:'',sku_query:'',template_id:null,creative_task_id:null}
   selectedTaskIds.value=[]
   syncTaskUrl()
   await refreshTaskList()
@@ -1143,7 +1264,7 @@ function taskTypeLabel(task:any) { return taskTypeLabels[(task?.task_type || 'sk
 function toUtcIso(value: string) { return value ? dateTimeInstant(value) : '' }
 async function searchTasks() {
   if (taskCreatedFrom.value && taskCreatedTo.value && new Date(taskCreatedFrom.value) > new Date(taskCreatedTo.value)) { showToast('创建开始时间不能晚于结束时间'); return }
-  appliedTaskFilters.value = { creator_id: taskCreatorFilterId.value, status: taskStatusFilter.value, created_from: toUtcIso(taskCreatedFrom.value), created_to: toUtcIso(taskCreatedTo.value), sku_query: activeTaskType.value==='sku_image' ? taskSkuQuery.value : '', template_id: activeTaskType.value==='sku_image' ? taskTemplateFilterId.value : null }
+  appliedTaskFilters.value = { creator_id: taskCreatorFilterId.value, status: taskStatusFilter.value, created_from: toUtcIso(taskCreatedFrom.value), created_to: toUtcIso(taskCreatedTo.value), sku_query: activeTaskType.value==='sku_image' ? taskSkuQuery.value : '', template_id: activeTaskType.value==='sku_image' ? taskTemplateFilterId.value : null, creative_task_id: activeTaskType.value==='sku_image' ? taskCreativeTaskFilterId.value : null }
   currentTaskPage.value = 1
   selectedTaskIds.value = []
   syncTaskUrl()
@@ -1640,25 +1761,25 @@ function onCreativeAssetChange(event: Event) {
   if (files.length > available) creativeAssetError.value = `单次印花贴合最多支持 ${maxCreativeAssets} 张图片。`
   ;(event.target as HTMLInputElement).value = ''
 }
-function createAiFromMaterials(images: CreativeMaterialImage[]) {
+function createAiFromMaterials(images: CreativeMaterialImage[], folderId: number) {
   if (creativeUploading.value) { showToast('图片上传处理中，请等待本轮上传结束'); return }
-  const seen = new Set(creativeAssets.value.map(asset => asset.uploadedUrl))
-  const additions: CreativeAsset[] = []
+  const seen = new Set<string>()
+  const batch: CreativeAsset[] = []
   for (const image of images) {
     if (seen.has(image.image_url)) continue
     seen.add(image.image_url)
-    additions.push({ id: `material-${image.id}`, name: image.name, preview: imageUrl(image.image_url), uploadedUrl: image.image_url })
+    batch.push({ id: `material-${image.id}`, name: image.name, preview: imageUrl(image.image_url), uploadedUrl: image.image_url, source: { folderId, imageId: image.id } })
   }
-  const available = maxCreativeAssets - creativeAssets.value.length
-  if (additions.length > available) {
-    showToast(available > 0
-      ? `单次印花贴合最多支持 ${maxCreativeAssets} 张图片，还可添加 ${available} 张，请减少勾选数量。`
-      : `印花贴合已添加 ${maxCreativeAssets} 张图片，请先移除部分素材。`)
+  if (!batch.length) return
+  if (batch.length > maxCreativeAssets) {
+    showToast(`单次印花贴合最多支持 ${maxCreativeAssets} 张图片，请减少勾选数量。`)
     return
   }
-  creativeAssets.value.push(...additions)
+  resetCreativeAssets()
+  creativeAssets.value = batch
   creativeAssetError.value = ''
   creativeSubmitError.value = ''
+  creativeUploadNotice.value = null
   page.value = 'pod'
 }
 function removeCreativeAsset(id: string) {
@@ -1676,7 +1797,7 @@ function clearCreativeAssets() {
   if (creativeUploading.value) { showToast('图片上传处理中，暂时不能清空素材'); return }
   resetCreativeAssets()
 }
-async function uploadCreativeAssets() {
+async function uploadCreativeAssets(assets: CreativeAsset[]) {
   const uploadHeaders = headers.value
   const upload = deduplicatedImageUpload(async (file, sha256) => {
     const {data: target} = await api.post('/uploads/creative-asset/presign', {
@@ -1689,40 +1810,82 @@ async function uploadCreativeAssets() {
       category: 'creative', upload_token: target.upload_token, file_token: target.file_token,
     }, {headers: uploadHeaders})).data.url
   })
-  return uploadCreativeImages(creativeAssets.value, upload)
+  return uploadCreativeImages(assets, upload)
 }
-function setCreativeUploadNotice(message: string) {
-  creativeUploadNotice.value = { message, skipped: creativeAssets.value.filter(asset => asset.skippedReason).map(asset => ({
+function setCreativeUploadNotice(message: string, assets: CreativeAsset[]) {
+  creativeUploadNotice.value = { message, skipped: assets.filter(asset => asset.skippedReason).map(asset => ({
     id: asset.id, name: asset.name, reason: asset.skippedReason!,
   })) }
 }
-async function createTask() {
-  if (creativeUploading.value) return
+function openCreativeConfirmation() {
+  if (creativeUploading.value || pendingCreativeSubmission.value) return
   creativeSubmitError.value = ''
   if (!creativeAssets.value.length) { creativeAssetError.value = '请先上传至少一张印花图，再开始印花贴合。'; return }
-  if (!selectedWhiteImageId.value) { showToast(personalWhiteImages.value.length ? '请选择产品白底图' : '请先设置该模板的产品白底图'); return }
-  if (!creativeRequirement.value.trim()) { showToast('请填写创作要求'); return }
-  if (!selectedTemplateId.value) return
-  if (!creativeProvider.value || !availableAiProviders.value.some(item => item.provider === creativeProvider.value)) { showToast('暂无可用的 AI 模型，请联系超级管理员在后台启用模型'); return }
+  const whiteImageId = selectedWhiteImageId.value
+  if (!whiteImageId) { showToast(personalWhiteImages.value.length ? '请选择产品白底图' : '请先设置该模板的产品白底图'); return }
+  const requirement = creativeRequirement.value.trim()
+  if (!requirement) { showToast('请填写创作要求'); return }
+  const templateId = selectedTemplateId.value
+  if (!templateId) return
+  const provider = selectedCreativeProvider.value
+  if (!provider) { showToast('暂无可用的 AI 模型，请联系超级管理员在后台启用模型'); return }
   if (creativeCredentialError.value) { creativeSubmitError.value = creativeCredentialError.value; showToast(creativeCredentialError.value); return }
+  const linkedTaskId = associatedCreativeTaskId.value
+  if (linkedTaskId !== null && creativeTaskOptionsLoading.value) return
+  const linkedTask = availableCreativeTasks.value.find(task => task.id === linkedTaskId)
+  const assets = [...creativeAssets.value]
+  const parameters: CreativeSubmission['parameters'] = {
+    template_id: templateId,
+    white_image_id: whiteImageId,
+    provider: provider.provider,
+    ratio: provider.model === 'gpt-image-2' ? '1:1' : creativeRatio.value,
+    quality: '1K',
+    creative_requirement: requirement,
+  }
+  if (linkedTaskId !== null) {
+    parameters.creative_task_id = linkedTaskId
+    parameters.creative_material_image_ids = assets.flatMap(asset => asset.source ? [asset.source.imageId] : [])
+  }
+  pendingCreativeSubmission.value = {
+    assets,
+    parameters,
+    fields: [
+      { label: '创作素材', value: `${assets.length} 张` },
+      { label: '产品模板', value: selectedTemplate.value?.name || `#${templateId}` },
+      { label: 'AI 模型', value: [provider.display_name, provider.model].filter(Boolean).join(' · ') },
+      { label: '关联任务', value: linkedTask ? creativeTaskLabel(linkedTask) : linkedTaskId === null ? '不关联' : `#${linkedTaskId}` },
+    ],
+  }
+}
+function closeCreativeConfirmation() { pendingCreativeSubmission.value = null }
+watch(page, value => { if (value !== 'pod') closeCreativeConfirmation() })
+
+async function createTask() {
+  const submission = pendingCreativeSubmission.value
+  if (!submission || creativeUploading.value || page.value !== 'pod') return
+  closeCreativeConfirmation()
+  const { assets, parameters } = submission
   const session = token.value
   try {
     creativeAssetError.value = ''
     creativeUploadNotice.value = null
     creativeUploading.value = true
-    const print_urls = await uploadCreativeAssets()
+    const print_urls = await uploadCreativeAssets(assets)
     if (token.value !== session) return
     if (!print_urls.length) {
       const message = '全部图片均已损坏，未创建任务，请替换素材'
       creativeSubmitError.value = message
-      setCreativeUploadNotice(message)
+      setCreativeUploadNotice(message, assets)
       showToast(message)
       return
     }
-    const {data} = await api.post('/tasks',{template_id:selectedTemplateId.value,white_image_id:selectedWhiteImageId.value,provider:creativeProvider.value,ratio:creativeRatio.value,quality:'1K',print_url:print_urls[0],print_urls,creative_requirement:creativeRequirement.value.trim()},{headers:headers.value})
+    const {data} = await api.post('/tasks', {
+      ...parameters, print_url: print_urls[0], print_urls,
+    }, { headers: headers.value })
     if (token.value !== session) return
     const message = `已创建 ${data.total} 条任务，使用 ${print_urls.length} 张印花图，已跳过 ${creativeSkippedCount.value} 张损坏图片`
-    setCreativeUploadNotice(message)
+    setCreativeUploadNotice(message, assets)
+    associatedCreativeTaskId.value = null
     activeTaskType.value='sku_image'; currentTaskPage.value = 1
     const taskUrl=new URL(location.href); taskUrl.searchParams.set('task_type','sku_image'); history.replaceState({},'',taskUrl)
     page.value = 'tasks'
@@ -1730,9 +1893,11 @@ async function createTask() {
     catch { showToast(`${message}；任务列表刷新失败，请刷新页面查看`) }
   } catch (e:any) {
     if (token.value !== session) return
-    const reason = e.response?.data?.detail || '创建 AI 任务失败'
+    const detail = e.response?.data?.detail
+    const reason = typeof detail === 'string' ? detail : '创建 AI 任务失败'
+    if (parameters.creative_task_id !== undefined && [404, 409].includes(e.response?.status)) creativeTaskOptionsRetry.value++
     creativeSubmitError.value = reason
-    if (creativeSkippedCount.value) setCreativeUploadNotice(`本次未创建任务，已跳过 ${creativeSkippedCount.value} 张损坏图片；${reason}`)
+    if (creativeSkippedCount.value) setCreativeUploadNotice(`本次未创建任务，已跳过 ${creativeSkippedCount.value} 张损坏图片；${reason}`, assets)
     showToast(reason)
   } finally { creativeUploading.value = false }
 }
@@ -1775,6 +1940,15 @@ async function loadManagedTemplateResources() {
   } catch(e:any) { if(requestId===managedResourcesRequestId) showToast(e.response?.data?.detail || '加载员工模板资源失败') }
   finally { if(requestId===managedResourcesRequestId) managedResourcesLoading.value=false }
 }
+async function refreshCreativeManagement() {
+  const identity = user.value?.id
+  if (!token.value || !creativeEmployeeRoles.includes(user.value?.role)) return
+  const session = token.value
+  try {
+    const { data } = await api.get('/me', { headers: headers.value })
+    if (token.value === session && user.value?.id === identity) user.value.creative_admin = data.user.creative_admin
+  } catch { /* 保留当前显示，写操作由后端校验。 */ }
+}
 async function enterCreativeResources() {
   if (!user.value) return
   personalResourceTab.value=resourceTabs.find(tab => tab.id === route.query.tab)?.id ?? 'white-images'
@@ -1807,7 +1981,17 @@ watch(() => route.query.tab, tab => {
 })
 function setResourceTab(tab:ResourceTab) {
   personalResourceTab.value=tab
-  void router.replace({name:'creative-resources',query:{...route.query,tab}})
+  const query = {...route.query}
+  query.tab = tab
+  if (tab !== 'creative-materials') delete query.folder
+  void router.replace({name:'creative-resources',query})
+}
+const requestedCreativeMaterialFolderId = computed(() => {
+  const folderId = Number(route.query.folder)
+  return typeof route.query.folder === 'string' && Number.isSafeInteger(folderId) && folderId > 0 ? folderId : null
+})
+function openCreativeTaskFolder(folderId: number) {
+  void router.push({name:'creative-resources',query:{tab:'creative-materials',folder:String(folderId)}})
 }
 function resetWhiteImageForm() { editingWhiteImage.value=null; whiteImageForm.value={template_id:resourceTemplateFilterId.value,name:'',file:null} }
 function openResourceEditor(type:'white-images'|'prompts', item:any=null) {
@@ -3071,6 +3255,17 @@ async function toggleMemberSupplyGrant(member:any) {
   } catch(e:any) { showToast(e.response?.data?.detail || '更新货盘管理权限失败') }
   finally { memberSupplyGrantSaving.value = false }
 }
+async function toggleMemberCreativeGrant(member:any) {
+  if (memberCreativeGrantSaving.value || !creativeEmployeeRoles.includes(member.role)) return
+  const enabled = !member.creative_admin
+  try {
+    memberCreativeGrantSaving.value = true
+    const { data } = await api.post(`/creative-materials/grants/${member.id}`, { enabled }, { headers: headers.value })
+    member.creative_admin = data.creative_admin
+    showToast(enabled ? '已授予创作管理权限' : '已撤销创作管理权限')
+  } catch (e:any) { showToast(e.response?.data?.detail || '更新创作管理权限失败') }
+  finally { memberCreativeGrantSaving.value = false }
+}
 async function toggleMemberTitleGrant(member:any) {
   if (memberTitleGrantSaving.value || !['member', 'team_leader'].includes(member.role)) return
   const enabled = !member.title_library_admin
@@ -3169,7 +3364,20 @@ onUnmounted(() => {
       <section v-else-if="page==='templates'" class="page"><div class="toolbar"><input v-model="templateQuery" placeholder="搜索模板名称"/><div v-if="user?.role==='company_admin'" class="toolbar-actions"><button class="primary" @click="openTemplateDialog()">新增模板</button></div></div><div class="template-layout"><section class="groups"><div class="groups-heading"><h3>模板分类</h3><button v-if="user?.role==='company_admin'" class="add-group" @click="showGroupDialog=true">新增</button></div><button :class="{selected:activeGroupId===null}" @click="activeGroupId=null">全部模板</button><div v-for="group in templateGroups" :key="group.id" class="template-group-item"><button :class="{selected:activeGroupId===group.id}" @click="activeGroupId=group.id">{{group.name}}</button><button v-if="user?.role==='company_admin' && !group.is_platform && templateGroupIsEmpty(group.id)" class="template-group-delete" :aria-label="`删除空模板分类 ${group.name}`" :title="`删除空模板分类 ${group.name}`" @click.stop="deleteTemplateGroup(group)">×</button></div></section><section><div class="section-heading"><h2>{{activeGroupId ? templateGroups.find(g=>g.id===activeGroupId)?.name : '全部模板'}}</h2><span>共 {{filteredTemplates.length}} 个模板</span></div><div class="template-grid"><article v-for="t in filteredTemplates" :key="t.id" class="template-card"><button v-if="hasTemplateCover(t)" type="button" class="template-image hasCover template-image-button" :aria-label="`查看 ${t.name} 大图`" title="查看大图" @click="openTemplateCoverPreview(t)"><img :src="templateCoverUrl(t)" :alt="t.name"/></button><div v-else class="template-image"><span>{{t.name.includes('T恤')?'♧':'♔'}}</span></div><h3>{{t.name}}</h3><p v-if="t.description" class="template-description">{{t.description}}</p><section v-if="isDesignRole && t.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{t.design_note}}</p></section><span v-if="['company_admin','design_leader'].includes(user?.role)" class="template-public-badge">{{t.design_public ? '已公开给美工部' : '未公开给美工部'}}</span><div class="template-actions"><button v-if="['company_admin','design_leader'].includes(user?.role)" :disabled="templateVisibilityBusy===t.id" @click="toggleTemplateVisibility(t)">{{t.design_public ? '取消公开' : '公开给美工部'}}</button><button v-if="user?.role==='design_leader'" @click="openTemplateNote(t)">{{t.design_note ? '编辑备注' : '添加备注'}}</button><button @click="useTemplate(t)">AI 创作 →</button><template v-if="!t.is_platform && user?.role==='company_admin'"><button @click="openTemplateDialog(t)">编辑</button><button class="danger" @click="deleteTemplate(t)">删除</button></template></div></article><p v-if="!filteredTemplates.length" class="empty">没有符合条件的模板。</p></div></section></div></section>
       <section v-else-if="page==='pod'" class="page">
         <CreativeUploadNotice :notice="creativeUploadNotice" @close="creativeUploadNotice=null" />
-        <div class="mode-tabs"><button>灵感参考</button><button class="active">印花贴合</button><button>创作变体</button></div><section class="pod-panel"><div class="pod-heading personal-resource-heading"><div><h2>印花贴合</h2><p>上传印花素材，选择产品模板和{{isDesignRole ? '本公司任意成员的' : '个人'}}白底图，生成 AI 创作效果图。</p></div><div class="personal-resource-actions"><button class="secondary" @click="openPersonalResourcesDialog()">管理白底图与创作要求</button></div><label class="requirement-label">创作要求 <b>*</b><span v-if="selectedTemplateAiPrompts().length || personalPrompts.length" class="prompt-picker"><select v-model="creativePromptIndex" @change="applyTemplateAiPrompt"><option value="">选择创作要求</option><optgroup v-if="selectedTemplateAiPrompts().length" label="产品模板创作要求"><option v-for="(prompt,index) in selectedTemplateAiPrompts()" :key="`template-${index}`" :value="`template:${index}`">{{prompt.name}}</option></optgroup><optgroup v-if="personalPrompts.length" :label="isDesignRole ? '本公司创作要求' : '我的创作要求'"><option v-for="prompt in personalPrompts" :key="`personal-${prompt.id}`" :value="`personal:${prompt.id}`">{{creativeResourceLabel(prompt)}}</option></optgroup></select><small>选择后会填充至下方，仍可自行修改。</small></span><textarea v-model="creativeRequirement" maxlength="1000" placeholder="例如：保留花朵细节，色彩清晰自然，印花完整贴合布料"></textarea></label></div><div class="pod-grid"><article><label>创作素材</label><label class="upload floral" :class="{hasAsset:creativeAssets.length, invalid:creativeAssetError}"><input type="file" multiple accept="image/png,image/jpeg,image/webp" @change="onCreativeAssetChange"/><img v-if="creativeAssets.length" :src="creativeAssets[0].preview" alt="印花素材预览"/><template v-else><b>✿</b><span>点击上传印花图</span><small>JPG、PNG、WebP，单张最大 3MB</small></template><button v-if="creativeAssets.length" type="button" class="asset-count" @click.prevent="showCreativeAssetsDialog=true">{{creativeAssets.length}}</button></label><p v-if="creativeAssetError" class="creative-asset-error" role="alert">{{creativeAssetError}}</p><button v-if="creativeAssets.length" class="manage-assets" @click="showCreativeAssetsDialog=true">管理 {{creativeAssets.length}} 张印花图</button></article><article class="white-image-picker"><label>产品模板</label><TemplateSelect v-model="selectedTemplateId" @change="onCreativeTemplateChange" :templates="templates"/><section v-if="isDesignRole && selectedTemplate?.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{selectedTemplate.design_note}}</p></section><label class="white-image-label">产品白底图 <b>*</b></label><select v-model="selectedWhiteImageId" :disabled="personalResourcesLoading || !personalWhiteImages.length"><option :value="null">{{personalWhiteImages.length ? '请选择白底图' : '尚未设置白底图'}}</option><option v-for="item in personalWhiteImages" :key="item.id" :value="item.id">{{creativeResourceLabel(item)}}</option></select><div v-if="selectedWhiteImage" class="product-preview template-preview"><img :src="imageUrl(selectedWhiteImage.image_url)" :alt="selectedWhiteImage.name"/></div><div v-else class="white-image-empty"><span>{{personalWhiteImages.length ? '请从上方选择一张白底图' : '尚未设置该模板的白底图，请先设置'}}</span><button v-if="!personalWhiteImages.length" @click="openPersonalResourcesDialog('white-images')">立即设置</button></div></article><article class="settings"><label class="settings-title">创作参数</label><div class="parameter-fields"><label class="parameter-field"><span>AI模型</span><select v-model="creativeProvider" :disabled="!availableAiProviders.length"><option v-if="!availableAiProviders.length" value="">暂无后台已启用的模型</option><option v-for="provider in availableAiProviders" :key="provider.provider" :value="provider.provider">{{provider.display_name}} · {{provider.model}}{{provider.credential_configured ? '' : ' · 未配置密钥'}}</option></select><small v-if="!availableAiProviders.length">请联系超级管理员在后台启用至少一个模型。</small></label><label class="parameter-field"><span>画面比例</span><select v-model="creativeRatio" :disabled="providerUsesFixedSquare(creativeProvider)"><option>1:1</option><option>3:4</option></select></label><label class="parameter-field"><span>清晰度</span><select value="1K"><option>1K</option></select></label></div></article><aside class="estimate"><div v-if="creativeUploading" class="upload-progress"><span>已处理 {{creativeProcessedCount}} / {{creativeAssets.length}}，已就绪 {{creativeUploadedCount}} 张，已跳过 {{creativeSkippedCount}} 张</span><progress :max="creativeAssets.length" :value="creativeProcessedCount"></progress><small>损坏图片会自动跳过；上传完成后将按模型配置创建独立任务，中断后可继续未完成图片。</small></div><button class="primary full" :disabled="!availableAiProviders.length || creativeUploading || !selectedWhiteImageId || Boolean(creativeCredentialError)" @click="createTask">{{creativeUploading ? `处理中 ${creativeProcessedCount}/${creativeAssets.length}` : '✦ 开始印花贴合'}}</button><p v-if="creativeCredentialError || creativeSubmitError" class="creative-submit-error" role="alert">{{creativeCredentialError || creativeSubmitError}}</p></aside></div></section></section>
+        <div class="mode-tabs"><button>灵感参考</button><button class="active">印花贴合</button><button>创作变体</button></div><section class="pod-panel"><div class="pod-heading personal-resource-heading"><div><h2>印花贴合</h2><p>上传印花素材，选择产品模板和{{isDesignRole ? '本公司任意成员的' : '个人'}}白底图，生成 AI 创作效果图。</p></div><div class="personal-resource-actions"><button class="secondary" @click="openPersonalResourcesDialog()">管理白底图与创作要求</button></div><label class="requirement-label">创作要求 <b>*</b><span v-if="selectedTemplateAiPrompts().length || personalPrompts.length" class="prompt-picker"><select v-model="creativePromptIndex" @change="applyTemplateAiPrompt"><option value="">选择创作要求</option><optgroup v-if="selectedTemplateAiPrompts().length" label="产品模板创作要求"><option v-for="(prompt,index) in selectedTemplateAiPrompts()" :key="`template-${index}`" :value="`template:${index}`">{{prompt.name}}</option></optgroup><optgroup v-if="personalPrompts.length" :label="isDesignRole ? '本公司创作要求' : '我的创作要求'"><option v-for="prompt in personalPrompts" :key="`personal-${prompt.id}`" :value="`personal:${prompt.id}`">{{creativeResourceLabel(prompt)}}</option></optgroup></select><small>选择后会填充至下方，仍可自行修改。</small></span><textarea v-model="creativeRequirement" maxlength="1000" placeholder="例如：保留花朵细节，色彩清晰自然，印花完整贴合布料"></textarea></label></div><div class="pod-grid"><article><label>创作素材</label><label class="upload floral" :class="{hasAsset:creativeAssets.length, invalid:creativeAssetError}"><input type="file" multiple accept="image/png,image/jpeg,image/webp" @change="onCreativeAssetChange"/><img v-if="creativeAssets.length" :src="creativeAssets[0].preview" alt="印花素材预览"/><template v-else><b>✿</b><span>点击上传印花图</span><small>JPG、PNG、WebP，单张最大 3MB</small></template><button v-if="creativeAssets.length" type="button" class="asset-count" @click.prevent="showCreativeAssetsDialog=true">{{creativeAssets.length}}</button></label><p v-if="creativeAssetError" class="creative-asset-error" role="alert">{{creativeAssetError}}</p><button v-if="creativeAssets.length" class="manage-assets" @click="showCreativeAssetsDialog=true">管理 {{creativeAssets.length}} 张印花图</button></article><article class="white-image-picker"><label>产品模板</label><TemplateSelect v-model="selectedTemplateId" @change="onCreativeTemplateChange" :templates="templates"/><section v-if="isDesignRole && selectedTemplate?.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{selectedTemplate.design_note}}</p></section><label class="white-image-label">产品白底图 <b>*</b></label><select v-model="selectedWhiteImageId" :disabled="personalResourcesLoading || !personalWhiteImages.length"><option :value="null">{{personalWhiteImages.length ? '请选择白底图' : '尚未设置白底图'}}</option><option v-for="item in personalWhiteImages" :key="item.id" :value="item.id">{{creativeResourceLabel(item)}}</option></select><div v-if="selectedWhiteImage" class="product-preview template-preview"><img :src="imageUrl(selectedWhiteImage.image_url)" :alt="selectedWhiteImage.name"/></div><div v-else class="white-image-empty"><span>{{personalWhiteImages.length ? '请从上方选择一张白底图' : '尚未设置该模板的白底图，请先设置'}}</span><button v-if="!personalWhiteImages.length" @click="openPersonalResourcesDialog('white-images')">立即设置</button></div></article><article class="settings"><label class="settings-title">创作参数</label><div class="parameter-fields"><label class="parameter-field"><span>AI模型</span><select v-model="creativeProvider" :disabled="!availableAiProviders.length"><option v-if="!availableAiProviders.length" value="">暂无后台已启用的模型</option><option v-for="provider in availableAiProviders" :key="provider.provider" :value="provider.provider">{{provider.display_name}} · {{provider.model}}{{provider.credential_configured ? '' : ' · 未配置密钥'}}</option></select><small v-if="!availableAiProviders.length">请联系超级管理员在后台启用至少一个模型。</small></label><label class="parameter-field"><span>画面比例</span><select v-model="creativeRatio" :disabled="providerUsesFixedSquare(creativeProvider)"><option>1:1</option><option>3:4</option></select></label><label class="parameter-field"><span>清晰度</span><select value="1K"><option>1K</option></select></label></div></article><aside class="estimate"><div v-if="creativeUploading" class="upload-progress"><span>已处理 {{creativeProcessedCount}} / {{creativeAssets.length}}，已就绪 {{creativeUploadedCount}} 张，已跳过 {{creativeSkippedCount}} 张</span><progress :max="creativeAssets.length" :value="creativeProcessedCount"></progress><small>损坏图片会自动跳过；上传完成后将按模型配置创建独立任务，中断后可继续未完成图片。</small></div>
+          <div v-if="showCreativeTaskLink" class="creative-task-link">
+            <label for="creative-task-association">关联任务</label>
+            <select id="creative-task-association" v-model="associatedCreativeTaskId"
+              :disabled="creativeUploading || creativeTaskOptionsLoading || !availableCreativeTasks.length">
+              <option :value="null">不关联</option>
+              <option v-for="task in availableCreativeTasks" :key="task.id" :value="task.id">{{ creativeTaskLabel(task) }}</option>
+            </select>
+            <small v-if="creativeTaskOptionsLoading" role="status">正在加载关联任务…</small>
+            <small v-else-if="creativeTaskOptionsError" role="alert">{{ creativeTaskOptionsError }} <button type="button" class="secondary compact" @click="creativeTaskOptionsRetry++">重试</button></small>
+            <small v-else-if="creativeFolderId === null">整批印花素材须来自同一三级目录。</small>
+            <small v-else-if="!availableCreativeTasks.length">该目录暂无本人已认领的进行中任务。</small>
+          </div>
+          <button class="primary full" :disabled="!availableAiProviders.length || creativeUploading || !selectedWhiteImageId || Boolean(creativeCredentialError) || (associatedCreativeTaskId !== null && creativeTaskOptionsLoading)" @click="openCreativeConfirmation">{{creativeUploading ? `处理中 ${creativeProcessedCount}/${creativeAssets.length}` : '✦ 开始印花贴合'}}</button><p v-if="creativeCredentialError || creativeSubmitError" class="creative-submit-error" role="alert">{{creativeCredentialError || creativeSubmitError}}</p></aside></div></section></section>
       <section v-else-if="page==='tasks'" class="page">
         <CreativeUploadNotice :notice="creativeUploadNotice" @close="creativeUploadNotice=null" />
         <button v-if="aiPreparationJobId" class="image-preparation-entry" type="button" @click="openImagePreparation"><span><strong>{{aiPreparationProgress?.state==='ready' ? '图片已永久保存，待确认审核' : aiPreparationFailed ? '图片保存未完成' : '图片正在后台保存'}}</strong><small v-if="aiPreparationProgress">已保存 {{aiPreparationProgress.ready}} / {{aiPreparationProgress.total}} 张<span v-if="aiPreparationProgress.failed"> · {{aiPreparationProgress.failed}} 张未成功</span></small></span><b>查看进度</b></button>
@@ -3181,18 +3389,24 @@ onUnmounted(() => {
             <em v-if="taskTypeFilteredTotals[type]!==null" class="task-type-tabs-filter">筛选 {{taskTypeFilteredTotals[type]}}</em>
           </button>
         </nav>
-        <div class="section-heading task-center-heading"><div><span>筛选条件设置后需点击搜索；可多选失败任务批量重试，SKU 图任务可批量审核、下载已审核图片；组长可标记不合格结果。</span><div class="task-filter-row"><label v-if="activeTaskType==='sku_image'" class="task-sku-search">SKU 批量查询<textarea v-model="taskSkuQuery" rows="3" placeholder="每行输入一个SKU"></textarea></label><label v-if="activeTaskType==='sku_image'">模版<TemplateSelect v-model="taskTemplateFilterId" :templates="templates" all-label="全部模版"/></label><label>状态<select v-model="taskStatusFilter"><option value="">全部状态</option><option v-for="(label,status) in taskStatusLabel" :key="status" :value="status">{{label}}</option></select></label><label v-if="['company_admin','design_leader'].includes(user?.role)">创作人<select v-model="taskCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label><label>创建开始时间<DateTimePicker v-model="taskCreatedFrom" label="创建开始时间"/></label><label>创建结束时间<DateTimePicker v-model="taskCreatedTo" label="创建结束时间"/></label><button class="primary task-search-button" :disabled="taskListRefreshing" @click="searchTasks">{{taskListRefreshing ? '搜索中…' : '搜索'}}</button></div></div></div>
+        <div class="section-heading task-center-heading"><div><span>筛选条件设置后需点击搜索；可多选失败任务批量重试，SKU 图任务可批量审核、下载已审核图片；组长可标记不合格结果。</span><div class="task-filter-row"><label v-if="activeTaskType==='sku_image'" class="task-sku-search">SKU 批量查询<textarea v-model="taskSkuQuery" rows="3" placeholder="每行输入一个SKU"></textarea></label><label v-if="activeTaskType==='sku_image'">模版<TemplateSelect v-model="taskTemplateFilterId" :templates="templates" all-label="全部模版"/></label><label>状态<select v-model="taskStatusFilter"><option value="">全部状态</option><option v-for="(label,status) in taskStatusLabel" :key="status" :value="status">{{label}}</option></select></label><label v-if="['company_admin','design_leader'].includes(user?.role)">创作人<select v-model="taskCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label>
+          <label v-if="activeTaskType==='sku_image'" class="task-creative-filter">关联任务<SearchableSelect
+            :model-value="taskCreativeTaskFilterId" :options="taskCreativeTaskFilterOptions" aria-label="关联任务"
+            search-key="search" search-placeholder="搜索任务编号或任务名称" no-match-label="没有匹配的任务"
+            @update:model-value="taskCreativeTaskFilterId = typeof $event === 'number' ? $event : null" /></label>
+          <label>创建开始时间<DateTimePicker v-model="taskCreatedFrom" label="创建开始时间"/></label><label>创建结束时间<DateTimePicker v-model="taskCreatedTo" label="创建结束时间"/></label><button class="primary task-search-button" :disabled="taskListRefreshing" @click="searchTasks">{{taskListRefreshing ? '搜索中…' : '搜索'}}</button></div></div></div>
         <div v-if="selectedTaskIds.length" class="task-batch-bar"><strong>已选择 {{selectedTaskIds.length}} 个任务</strong><span class="task-batch-actions"><button v-if="pagedTasks.some(task=>selectedTaskIds.includes(task.id) && task.adopted_images?.length)" class="secondary" :disabled="downloadingTasks" @click="downloadSelectedTasks">{{downloadingTasks ? '打包中…' : '批量下载 SKU 图'}}</button><button v-if="pagedTasks.some(task=>selectedTaskIds.includes(task.id) && task.can_review && task.result_count)" class="secondary" :disabled="resultReviewLoading" @click="openResultReviewDialog">批量标记结果</button><button v-if="selectedRetryTaskIds.length" class="primary" :disabled="batchRetryingTasks || taskListRefreshing" @click="retrySelectedTasks">{{batchRetryingTasks ? '批量重试中…' : `批量重试（${selectedRetryTaskIds.length}）`}}</button><button v-if="activeTaskType==='sku_image' && selectedClaimableTaskIds.length" class="primary" :disabled="batchClaimLoading || batchClaiming || batchRetryingTasks" @click="openBatchClaimDialog()">批量审核（{{selectedClaimableTaskIds.length}}）</button></span></div>
         <section class="draft-table task-table refreshable-list" :aria-busy="taskListRefreshing">
-          <div class="thead task-list-grid"><label class="material-checkbox material-select-all"><input type="checkbox" :checked="allSelectableTasksSelected" :indeterminate="someSelectableTasksSelected" :disabled="!selectablePagedTasks.length" aria-label="全选本页可批量操作任务" @change="toggleAllSelectableTasks"/><span>选择</span></label><span>任务编号</span><span>任务类型</span><span>创作素材</span><span>产品模版</span><span>AI模型</span><span>创建时间</span><span>创建人</span><span>外部任务 ID</span><span>状态</span><span>结果</span><span>处理信息</span><span>操作</span></div>
-          <div v-for="task in pagedTasks" :key="task.id" class="trow task-list-grid" :class="{selected:selectedTaskIds.includes(task.id)}"><label class="material-checkbox"><input v-if="taskCanBeSelected(task)" type="checkbox" :checked="selectedTaskIds.includes(task.id)" :aria-label="`选择任务 ${task.id}`" @change="toggleTaskSelection(task.id)"/></label><strong>#{{task.id}}</strong><span>{{taskTypeLabel(task)}}</span><button v-if="task.parameters?.print_url" type="button" class="task-material-thumbnail" title="查看创作素材" aria-label="查看创作素材大图" @click.stop.prevent="openImagePreview(task.parameters.print_url, '创作素材')"><img :src="imageUrl(task.parameters.print_url)" alt="创作素材"/></button><span v-else>—</span><span>{{task.template_name || '—'}}</span><span class="ai-model-cell"><b>{{task.provider === 'grsai' ? 'Grsai' : task.provider || '默认模型'}}</b><small v-if="task.provider_model">{{task.provider_model}}</small></span><span>{{new Date(task.created_at).toLocaleString()}}</span><span>{{task.created_by_name || '历史记录缺失'}}</span><span class="provider-task-id"><code>{{task.provider_task_id || '—'}}</code><button v-if="task.provider_task_id" class="copy-icon-button" title="复制外部任务 ID" aria-label="复制外部任务 ID" @click="copyProviderTaskId(task)">⧉</button></span><span class="task-progress-cell"><span class="chip" :class="taskStatusClass(task.status)">{{taskStatusLabel[task.status] || task.status || '—'}}</span><small>{{task.progress?.total_prints || 0}} 张参考图 · 已提交 {{task.submit_attempts || 0}} 次</small><small v-if="task.rejected_count" class="error">{{task.rejected_count}} 张不合格</small><small v-if="task.adopted_images?.length">已采用 {{task.adopted_images.length}} 张</small></span><button v-if="task.result_urls?.[0]" type="button" class="task-material-thumbnail" title="查看结果图" aria-label="查看首张结果图" @click.stop.prevent="openImagePreview(task.result_urls[0], `任务 #${task.id} 结果图`)"><img :src="imageUrl(task.result_urls[0])" :alt="`任务 #${task.id} 结果图`"/></button><span v-else>—</span><span class="task-processing-info" :class="{error: task.status==='failed'}">{{task.failure_reason || '—'}}</span><span class="task-actions"><button class="secondary" @click="openTaskDetail(task)">查看详情</button><button v-if="activeTaskType!=='sku_image'" class="secondary" @click="openImageWorkspaceFromTask(task)">打开草稿</button><button v-if="task.can_manage && task.status==='failed'" class="secondary" :disabled="retryingTaskId===task.id || batchRetryingTasks" @click="retryTaskResult(task)">{{retryingTaskId===task.id ? '重试中…' : imageTaskRetryLabel(task)}}</button></span></div>
+          <div class="thead task-list-grid"><label class="material-checkbox material-select-all"><input type="checkbox" :checked="allSelectableTasksSelected" :indeterminate="someSelectableTasksSelected" :disabled="!selectablePagedTasks.length" aria-label="全选本页可批量操作任务" @change="toggleAllSelectableTasks"/><span>选择</span></label><span>任务编号</span><span>任务类型</span><span>创作素材</span><span>产品模版</span><span>AI模型</span><span>创建时间</span><span>创建人</span><span>关联任务</span><span>外部任务 ID</span><span>状态</span><span>结果</span><span>处理信息</span><span>操作</span></div>
+          <div v-for="task in pagedTasks" :key="task.id" class="trow task-list-grid" :class="{selected:selectedTaskIds.includes(task.id)}"><label class="material-checkbox"><input v-if="taskCanBeSelected(task)" type="checkbox" :checked="selectedTaskIds.includes(task.id)" :aria-label="`选择任务 ${task.id}`" @change="toggleTaskSelection(task.id)"/></label><strong>#{{task.id}}</strong><span>{{taskTypeLabel(task)}}</span><button v-if="task.parameters?.print_url" type="button" class="task-material-thumbnail" title="查看创作素材" aria-label="查看创作素材大图" @click.stop.prevent="openImagePreview(task.parameters.print_url, '创作素材')"><img :src="imageUrl(task.parameters.print_url)" alt="创作素材"/></button><span v-else>—</span><span>{{task.template_name || '—'}}</span><span class="ai-model-cell"><b>{{task.provider === 'grsai' ? 'Grsai' : task.provider || '默认模型'}}</b><small v-if="task.provider_model">{{task.provider_model}}</small></span><span>{{new Date(task.created_at).toLocaleString()}}</span><span>{{task.created_by_name || '历史记录缺失'}}</span><span class="task-creative-cell">{{task.creative_task ? creativeTaskLabel(task.creative_task) : '—'}}</span><span class="provider-task-id"><code>{{task.provider_task_id || '—'}}</code><button v-if="task.provider_task_id" class="copy-icon-button" title="复制外部任务 ID" aria-label="复制外部任务 ID" @click="copyProviderTaskId(task)">⧉</button></span><span class="task-progress-cell"><span class="chip" :class="taskStatusClass(task.status)">{{taskStatusLabel[task.status] || task.status || '—'}}</span><small>{{task.progress?.total_prints || 0}} 张参考图 · 已提交 {{task.submit_attempts || 0}} 次</small><small v-if="task.rejected_count" class="error">{{task.rejected_count}} 张不合格</small><small v-if="task.adopted_images?.length">已采用 {{task.adopted_images.length}} 张</small></span><button v-if="task.result_urls?.[0]" type="button" class="task-material-thumbnail" title="查看结果图" aria-label="查看首张结果图" @click.stop.prevent="openImagePreview(task.result_urls[0], `任务 #${task.id} 结果图`)"><img :src="imageUrl(task.result_urls[0])" :alt="`任务 #${task.id} 结果图`"/></button><span v-else>—</span><span class="task-processing-info" :class="{error: task.status==='failed'}">{{task.failure_reason || '—'}}</span><span class="task-actions"><button class="secondary" @click="openTaskDetail(task)">查看详情</button><button v-if="activeTaskType!=='sku_image'" class="secondary" @click="openImageWorkspaceFromTask(task)">打开草稿</button><button v-if="task.can_manage && task.status==='failed'" class="secondary" :disabled="retryingTaskId===task.id || batchRetryingTasks" @click="retryTaskResult(task)">{{retryingTaskId===task.id ? '重试中…' : imageTaskRetryLabel(task)}}</button></span></div>
           <p v-if="!tasks.length && !taskListRefreshing" class="empty">暂无 AI 创作任务。</p><footer v-if="taskTotal" class="draft-pagination"><span>共 {{taskTotal}} 条</span><label>每页 <select v-model.number="taskPageSize" :disabled="taskListRefreshing" @change="changeTaskPageSize"><option v-for="size in pageSizeOptions" :key="size" :value="size">{{size}}</option></select> 条</label><button :disabled="taskListRefreshing || visibleTaskPage===1" @click="changeTaskPage(visibleTaskPage-1)">上一页</button><span>第 {{visibleTaskPage}} / {{taskPageCount}} 页</span><button :disabled="taskListRefreshing || visibleTaskPage===taskPageCount" @click="changeTaskPage(visibleTaskPage+1)">下一页</button></footer>
           <div v-if="taskListRefreshing" class="list-refresh-overlay" role="status"><i></i><span>正在刷新列表…</span></div>
         </section>
       </section>
       <section v-else-if="page==='creative-resources'" class="page creative-resources-page">
       <div class="material-usage-tabs" role="tablist" aria-label="创作资源类型"><button v-for="tab in resourceTabs" :key="tab.id" type="button" role="tab" :aria-selected="personalResourceTab===tab.id" :class="{active:personalResourceTab===tab.id}" @click="setResourceTab(tab.id)">{{tab.label}}</button></div>
-      <CreativeMaterials v-if="personalResourceTab==='creative-materials'" :key="user?.id" :api="api" :token="token" :admin="user?.role==='company_admin'" :image-url="imageUrl" @preview="openImagePreview" @create-ai="createAiFromMaterials" @unauthorized="logout" />
+      <CreativeMaterials v-if="personalResourceTab==='creative-materials'" :key="`materials-${user?.id}-${requestedCreativeMaterialFolderId}`" :api="api" :token="token" :can-manage-folders="canManageCreative" :image-url="imageUrl" :initial-folder-id="requestedCreativeMaterialFolderId" @preview="openImagePreview" @create-ai="createAiFromMaterials" @notice="showToast" @unauthorized="logout" />
+      <CreativeTasks v-else-if="personalResourceTab==='creative-tasks'" :key="user?.id" :api="api" :token="token" :can-create="canManageCreative" @open-folder="openCreativeTaskFolder" @notice="showToast" @unauthorized="logout" />
       <template v-else>
       <div class="creative-resource-filters">
         <label v-if="user?.role==='company_admin'">创建人<select v-model="managedResourceUserId" :disabled="personalResourceSaving"><option :value="null">全部成员</option><option v-for="owner in resourceOwners" :key="owner.id" :value="owner.id">{{owner.name}}</option></select></label>
@@ -3400,7 +3614,42 @@ onUnmounted(() => {
         <div class="operator-group-list"><MemberGroupCard v-for="group in designGroups" :key="group.id" :group="group" :members="members.filter(member=>member.design_group_id===group.id)" :role-label="memberRoleLabel" rename-label="编辑" @rename="openDesignGroupDialog(group)" @remove="deleteDesignGroup(group)" /><p v-if="!designGroups.length" class="operator-groups-empty">暂无美工组；先新增普通美工，再指定组长创建美工组。</p></div>
         <div class="section-heading company-members-heading"><h2>公司成员 <small>共 {{members.length}} 人</small></h2><div class="section-heading-actions"><button class="ghost" @click="openCompanyStorage">AI 存储设置</button><button class="primary" @click="openMemberDialog()">新增成员</button></div></div>
         <div class="ai-storage-summary"><span class="ai-storage-badge" :class="{enabled:grsaiCompanyEnabled}">{{grsaiCompanyEnabled ? '直存已启用' : '直存未启用'}}</span><span>{{grsaiCompanyId ? '公司默认库已配置' : '公司默认库未配置'}}</span></div>
-        <section class="draft-table refreshable-list member-list-scroll" :aria-busy="memberListRefreshing"><div class="thead member-grid"><span>成员</span><span>用户代码</span><span>角色</span><span>所属组</span><span>邮箱</span><span>货盘管理权限</span><span>标题词库管理权限</span><span>使用矩阵</span><span>状态</span><span>加入时间</span><span>操作</span></div><div v-for="member in members" :key="member.id" class="trow member-grid"><span><b>{{member.name}}</b></span><span>{{member.user_code || '—'}}</span><span>{{memberRoleLabel(member)}}</span><span>{{memberIsDesigner(member) ? designGroupName(member.design_group_id) : member.group_id ? operatorGroupName(member.group_id) : '—'}}</span><span>{{member.email}}</span><span class="member-supply-access"><template v-if="member.role === 'member' || member.role === 'team_leader'"><span class="member-permission-status" :class="member.supply_admin ? 'configured' : 'missing'">{{member.supply_admin ? '已授予' : '未授予'}}</span><button :class="member.supply_admin ? 'negative' : 'positive'" :disabled="memberSupplyGrantSaving" :aria-label="`${member.supply_admin ? '撤销' : '授予'} ${member.name} 的货盘管理权限`" @click="toggleMemberSupplyGrant(member)">{{member.supply_admin ? '撤销权限' : '授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin' ? '默认拥有' : '—'}}</span></span><span class="member-supply-access"><template v-if="member.role === 'member' || member.role === 'team_leader'"><span class="member-permission-status" :class="member.title_library_admin ? 'configured' : 'missing'">{{member.title_library_admin ? '已授予' : '未授予'}}</span><button :class="member.title_library_admin ? 'negative' : 'positive'" :disabled="memberTitleGrantSaving" :aria-label="`${member.title_library_admin ? '撤销' : '授予'} ${member.name} 的标题词库管理权限`" @click="toggleMemberTitleGrant(member)">{{member.title_library_admin ? '撤销权限' : '授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin' ? '默认拥有' : '—'}}</span></span><span class="member-supply-access"><template v-if="member.role==='member'||member.role==='team_leader'"><span class="member-permission-status" :class="memberMatrixGrants[member.id]?.enabled?'configured':'missing'">{{!memberMatrixGrants[member.id]?'未读取':memberMatrixGrants[member.id].enabled?'已授予':'未授予'}}</span><button :class="memberMatrixGrants[member.id]?.enabled?'negative':'positive'" :disabled="memberMatrixGrantSaving||memberListRefreshing||!memberMatrixGrants[member.id]||(!member.is_active&&!memberMatrixGrants[member.id]?.enabled)" :aria-label="`${memberMatrixGrants[member.id]?.enabled?'撤销':'授予'} ${member.name} 的使用矩阵权限`" @click="toggleMemberMatrixGrant(member)">{{memberMatrixGrants[member.id]?.enabled?'撤销权限':'授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin'?'默认拥有':'—'}}</span></span><span class="chip" :class="member.is_active ? 'blue' : 'orange'">{{member.is_active ? '启用中' : '已停用'}}</span><span>{{new Date(member.created_at).toLocaleDateString()}}</span><span class="member-row-actions"><template v-if="['member','team_leader','designer','design_leader'].includes(member.role)"><button @click="openMemberDialog(member)">编辑</button><button v-if="!['team_leader','design_leader'].includes(member.role)" :class="member.is_active ? 'negative' : 'positive'" @click="toggleMember(member)">{{member.is_active ? '停用' : '启用'}}</button></template><span class="member-ai-entry"><button type="button" class="member-ai-button" @click="openMemberStorage(member)">AI 配置</button></span></span></div><p v-if="!members.length && !memberListRefreshing" class="empty">暂无公司成员。</p><div v-if="memberListRefreshing" class="list-refresh-overlay" role="status"><i></i><span>正在刷新列表…</span></div></section>
+        <section class="draft-table refreshable-list member-list-scroll" :aria-busy="memberListRefreshing"><div class="thead member-grid"><span>成员</span><span>用户代码</span><span>角色</span><span>所属组</span><span>邮箱</span>
+          <span v-for="permission in memberPermissionDetails" :key="permission.label" class="member-permission-heading">
+            {{ permission.label }}
+            <button type="button" class="member-permission-info" :aria-label="'查看' + permission.label + '权限详情'"
+              aria-haspopup="dialog" @click="memberPermissionDetail = permission">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 9v5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="6" r="1" fill="currentColor"/></svg>
+            </button>
+          </span><span>使用矩阵</span><span>状态</span><span>加入时间</span><span>操作</span></div><div v-for="member in members" :key="member.id" class="trow member-grid"><span><b>{{member.name}}</b></span><span>{{member.user_code || '—'}}</span><span>{{memberRoleLabel(member)}}</span><span>{{memberIsDesigner(member) ? designGroupName(member.design_group_id) : member.group_id ? operatorGroupName(member.group_id) : '—'}}</span><span>{{member.email}}</span><span class="member-stacked-cell"><template v-if="member.role === 'member' || member.role === 'team_leader'"><span class="member-permission-status" :class="member.supply_admin ? 'configured' : 'missing'">{{member.supply_admin ? '已授予' : '未授予'}}</span><button :class="member.supply_admin ? 'negative' : 'positive'" :disabled="memberSupplyGrantSaving" :aria-label="`${member.supply_admin ? '撤销' : '授予'} ${member.name} 的货盘管理权限`" @click="toggleMemberSupplyGrant(member)">{{member.supply_admin ? '撤销权限' : '授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin' ? '默认拥有' : '—'}}</span></span><span class="member-stacked-cell">
+          <template v-if="creativeEmployeeRoles.includes(member.role)">
+            <span class="member-permission-status" :class="member.creative_admin ? 'configured' : 'missing'">{{ member.creative_admin ? '已授予' : '未授予' }}</span>
+            <button type="button" :class="member.creative_admin ? 'negative' : 'positive'"
+              :disabled="memberCreativeGrantSaving || memberListRefreshing"
+              :aria-label="`${member.creative_admin ? '撤销' : '授予'} ${member.name} 的创作管理权限`"
+              @click="toggleMemberCreativeGrant(member)">{{ member.creative_admin ? '撤销权限' : '授予权限' }}</button>
+          </template>
+          <span v-else class="member-permission-status">{{ member.role === 'company_admin' ? '默认拥有' : '—' }}</span>
+        </span><span class="member-stacked-cell"><template v-if="member.role === 'member' || member.role === 'team_leader'"><span class="member-permission-status" :class="member.title_library_admin ? 'configured' : 'missing'">{{member.title_library_admin ? '已授予' : '未授予'}}</span><button :class="member.title_library_admin ? 'negative' : 'positive'" :disabled="memberTitleGrantSaving" :aria-label="`${member.title_library_admin ? '撤销' : '授予'} ${member.name} 的标题词库管理权限`" @click="toggleMemberTitleGrant(member)">{{member.title_library_admin ? '撤销权限' : '授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin' ? '默认拥有' : '—'}}</span></span><span class="member-stacked-cell"><template v-if="member.role==='member'||member.role==='team_leader'"><span class="member-permission-status" :class="memberMatrixGrants[member.id]?.enabled?'configured':'missing'">{{!memberMatrixGrants[member.id]?'未读取':memberMatrixGrants[member.id].enabled?'已授予':'未授予'}}</span><button :class="memberMatrixGrants[member.id]?.enabled?'negative':'positive'" :disabled="memberMatrixGrantSaving||memberListRefreshing||!memberMatrixGrants[member.id]||(!member.is_active&&!memberMatrixGrants[member.id]?.enabled)" :aria-label="`${memberMatrixGrants[member.id]?.enabled?'撤销':'授予'} ${member.name} 的使用矩阵权限`" @click="toggleMemberMatrixGrant(member)">{{memberMatrixGrants[member.id]?.enabled?'撤销权限':'授予权限'}}</button></template><span v-else class="member-permission-status">{{member.role==='company_admin'?'默认拥有':'—'}}</span></span><span class="member-stacked-cell">
+          <span class="member-permission-status" :class="member.is_active ? 'configured' : 'orange'">{{ member.is_active ? '启用中' : '已停用' }}</span>
+          <button v-if="['member', 'designer'].includes(member.role)" type="button" :class="member.is_active ? 'negative' : 'positive'"
+            :aria-label="`${member.is_active ? '停用' : '启用'} ${member.name}`"
+            @click="toggleMember(member)">{{ member.is_active ? '停用' : '启用' }}</button>
+        </span><span>{{new Date(member.created_at).toLocaleDateString()}}</span><span class="member-row-actions"><template v-if="['member','team_leader','designer','design_leader'].includes(member.role)"><button @click="openMemberDialog(member)">编辑</button></template><span class="member-ai-entry"><button type="button" class="member-ai-button" @click="openMemberStorage(member)">AI 配置</button></span></span></div><p v-if="!members.length && !memberListRefreshing" class="empty">暂无公司成员。</p><div v-if="memberListRefreshing" class="list-refresh-overlay" role="status"><i></i><span>正在刷新列表…</span></div></section>
+
+        <Teleport to="body">
+          <div v-if="memberPermissionDetail" class="modal-backdrop" @click.self="closeMemberPermissionDetail">
+            <section v-dialog-focus="{ close: closeMemberPermissionDetail }" class="modal-card member-permission-dialog"
+              role="dialog" aria-modal="true" aria-labelledby="member-permission-detail-title">
+              <button type="button" class="modal-close" aria-label="关闭权限详情" @click="closeMemberPermissionDetail">×</button>
+              <h2 id="member-permission-detail-title">{{ memberPermissionDetail.label }}权限</h2>
+              <p>公司管理员默认拥有，可授予{{ memberPermissionDetail.eligible }}。</p>
+              <ul>
+                <li v-for="action in memberPermissionDetail.actions" :key="action">{{ action }}</li>
+              </ul>
+            </section>
+          </div>
+        </Teleport>
       </section>
       <TKMatrix v-else-if="page==='shops'" :token="token" :user="user" @unauthorized="logout" @access-change="matrixAuthorized=$event">
         <template v-if="user?.role!=='supply_user'" #legacy>
@@ -3490,6 +3739,22 @@ onUnmounted(() => {
   </Teleport>
   <div v-if="showMiaoshouPublishDialog" class="modal-backdrop" @click.self="!miaoshouPublishing && (showMiaoshouPublishDialog=false)"><section class="modal-card"><button class="modal-close" :disabled="miaoshouPublishing" @click="showMiaoshouPublishDialog=false">×</button><h2>{{miaoshouPublishDraftIds.length > 1 ? '批量发布至妙手' : '发布至妙手'}}</h2><p>将 {{miaoshouPublishDraftIds.length}} 条商品发布到妙手公共采集箱、认领至 TikTok 采集箱，并分配给下方店铺。</p><label>分配店铺 <b class="required">*</b><select v-model="miaoshouPublishShopId" :disabled="miaoshouPublishing"><option :value="null" disabled>请选择店铺</option><option v-for="shop in miaoshouAssignableShops" :key="shop.id" :value="shop.id">{{shop.name}}（#{{shop.external_shop_id}}）</option></select><small>仅显示您有管理权限的妙手同步店铺。</small></label><div v-if="miaoshouPublishing || miaoshouPublishCompleted" class="batch-claim-progress"><span>发布进度 {{miaoshouPublishCompleted}} / {{miaoshouPublishDraftIds.length}}<b v-if="miaoshouPublishFailed"> · 失败 {{miaoshouPublishFailed}}</b></span><progress :max="miaoshouPublishDraftIds.length || 1" :value="miaoshouPublishCompleted"></progress></div><div class="modal-actions"><button class="ghost" :disabled="miaoshouPublishing" @click="showMiaoshouPublishDialog=false">取消</button><button class="primary" :disabled="miaoshouPublishing || !miaoshouPublishShopId" @click="confirmMiaoshouPublish">{{miaoshouPublishing ? `发布中 ${miaoshouPublishCompleted}/${miaoshouPublishDraftIds.length}` : miaoshouPublishFailed ? '重试发布' : '确认并发布'}}</button></div></section></div>
   <div v-if="showTaskDetailDialog && viewingTask?.task_type==='sku_image'" class="modal-backdrop" @click.self="showTaskDetailDialog=false"><section class="modal-card material-draft-dialog"><button class="modal-close" @click="showTaskDetailDialog=false">×</button><h2>任务详情 #{{viewingTask?.id}}</h2><p>{{viewingTask?.parameters?.task_type || 'SKU图'}} · {{viewingTask?.template_name || '历史模板已删除'}}</p><section class="draft-edit-section"><strong>印花图</strong><div class="material-draft-preview-images"><button v-for="url in viewingTask?.parameters?.print_urls || []" :key="url" @click="openImagePreview(url, '印花图')"><img :src="imageUrl(url)" alt="印花图"/></button><p v-if="!(viewingTask?.parameters?.print_urls?.length)">未保留印花图。</p></div></section><section v-if="viewingTask?.parameters?.white_image_url" class="draft-edit-section"><strong>产品白底图</strong><button class="task-material-thumbnail" @click="openImagePreview(viewingTask.parameters.white_image_url, viewingTask.parameters.white_image_name || '产品白底图')"><img :src="imageUrl(viewingTask.parameters.white_image_url)" :alt="viewingTask.parameters.white_image_name || '产品白底图'"/></button></section><section class="draft-edit-section"><strong>创作参数</strong><p>画面比例：{{viewingTask?.parameters?.ratio || '—'}} · 清晰度：{{viewingTask?.parameters?.quality || '—'}}</p><p>创作要求：{{viewingTask?.parameters?.private_creative_configuration ? '个人创作配置已隐藏' : viewingTask?.parameters?.creative_requirement || '未填写'}}</p></section><section class="draft-edit-section"><strong>任务信息</strong><p>模型：{{viewingTask?.provider === 'grsai' ? 'Grsai' : viewingTask?.provider || '默认模型'}} <span v-if="viewingTask?.provider_model">· {{viewingTask.provider_model}}</span></p><p>状态：<span class="chip" :class="taskStatusClass(viewingTask?.status)">{{taskStatusLabel[viewingTask?.status] || viewingTask?.status || '—'}}</span> · {{viewingTask?.parameters?.print_urls?.length || 0}} 张印花 · 已提交 {{viewingTask?.submit_attempts || 0}} 次</p><p>外部任务 ID：<code>{{viewingTask?.provider_task_id || '—'}}</code></p><p v-if="viewingTask?.failure_reason" :class="{error:viewingTask?.status==='failed'}">{{viewingTask.failure_reason}}</p></section><section class="draft-edit-section"><strong>生成结果</strong><TaskResultGallery :tasks="[viewingTask]" :token="token" @preview="openImagePreview($event,'生成结果')" @changed="refreshReviewedTasks" /></section><section v-if="viewingTask?.result_map?.length" class="draft-edit-section"><strong>结果映射</strong><div class="task-result-map"><article v-for="item in viewingTask.result_map" :key="item.print_url"><button class="task-material-thumbnail" @click="openImagePreview(item.print_url, '印花图')"><img :src="imageUrl(item.print_url)" alt="印花图"/></button><small>{{item.result_urls?.length || 0}} 张生成结果</small><div class="material-draft-preview-images"><button v-for="url in item.result_urls || []" :key="url" @click="openImagePreview(url, '生成结果')"><img :src="imageUrl(url)" alt="生成结果"/></button></div></article></div></section><div class="modal-actions"><button class="primary" @click="showTaskDetailDialog=false">关闭</button></div></section></div>
+  <div v-if="pendingCreativeSubmission" class="modal-backdrop" @click.self="closeCreativeConfirmation">
+    <section v-dialog-focus="{ close: closeCreativeConfirmation }" class="modal-card creative-confirmation"
+      role="dialog" aria-modal="true" aria-labelledby="creative-confirmation-title">
+      <h2 id="creative-confirmation-title">确认印花贴合</h2>
+      <dl class="creative-confirmation-fields">
+        <div v-for="field in pendingCreativeSubmission.fields" :key="field.label">
+          <dt>{{ field.label }}</dt>
+          <dd>{{ field.value }}</dd>
+        </div>
+      </dl>
+      <div class="modal-actions">
+        <button type="button" class="secondary" @click="closeCreativeConfirmation">返回修改</button>
+        <button type="button" class="primary" @click="createTask">确认开始</button>
+      </div>
+    </section>
+  </div>
   <div v-if="showCreativeAssetsDialog" class="modal-backdrop" @click.self="showCreativeAssetsDialog=false">
     <section class="modal-card asset-dialog">
       <button class="modal-close" @click="showCreativeAssetsDialog=false">×</button>
@@ -3956,6 +4221,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.member-permission-heading { display:flex; align-items:center; gap:4px; }
+.member-permission-info { display:grid; place-items:center; flex:none; width:24px; height:24px; padding:2px; border-radius:50%; color:var(--erp-muted); }
+.member-permission-info:hover { background:var(--erp-primary-soft); color:var(--erp-primary); }
+.member-permission-info:focus-visible { outline:2px solid var(--erp-primary); outline-offset:2px; }
+.member-permission-info svg { width:18px; height:18px; }
+.member-permission-dialog { position:relative; width:min(460px,calc(100vw - 32px)); }
+.member-permission-dialog h2 { padding-right:24px; }
+.member-permission-dialog ul { margin:0; padding-left:20px; color:var(--erp-text-secondary); font-size:14px; line-height:1.6; }
+.member-permission-dialog li + li { margin-top:8px; }
+.creative-confirmation { width:min(560px,calc(100vw - 32px)); max-height:calc(100dvh - 32px); overflow:auto; }
+.creative-confirmation-fields { display:grid; gap:10px; margin:16px 0; font-size:13px; }
+.creative-confirmation-fields > div { display:grid; grid-template-columns:90px minmax(0,1fr); gap:12px; }
+.creative-confirmation-fields dt { color:var(--erp-text-secondary); font-weight:600; }
+.creative-confirmation-fields dd { margin:0; overflow-wrap:anywhere; }
 .carousel-image-workspace {
   width: min(960px, calc(100vw - 40px));
   height: min(820px, calc(100vh - 40px));

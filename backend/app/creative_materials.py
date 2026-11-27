@@ -18,7 +18,8 @@ router = APIRouter(prefix="/creative-materials")
 FolderName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 ImageName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 ImageDigest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-MaterialRoles = require_roles(Role.COMPANY_ADMIN, Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER)
+CREATIVE_EMPLOYEE_ROLES = (Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER)
+MaterialRoles = require_roles(Role.COMPANY_ADMIN, *CREATIVE_EMPLOYEE_ROLES)
 MAX_IMAGE_PAGE_SIZE = 1000
 
 
@@ -78,8 +79,33 @@ def company_employee(user: User = Depends(MaterialRoles), db: Session = Depends(
 
 def company_admin(user: User = Depends(company_employee)) -> User:
     if user.role != Role.COMPANY_ADMIN:
-        raise HTTPException(403, "仅公司管理员可管理目录")
+        raise HTTPException(403, "仅公司管理员可执行此操作")
     return user
+
+
+def require_creative_manager(user: User) -> None:
+    if not user.is_active or not (user.role == Role.COMPANY_ADMIN or (
+            user.role in CREATIVE_EMPLOYEE_ROLES and user.creative_admin)):
+        raise HTTPException(403, "当前账号没有创作管理权限")
+
+
+class CreativeManagementGrant(BaseModel):
+    enabled: bool
+
+
+@router.post("/grants/{member_id}")
+def grant_creative_management(member_id: int, payload: CreativeManagementGrant,
+                              user: User = Depends(company_admin), db: Session = Depends(get_db)):
+    company_id = user.company_id
+    lock_company(db, company_id)
+    member = db.scalar(select(User).where(User.id == member_id, User.company_id == company_id).with_for_update())
+    if member is None:
+        raise HTTPException(404, "成员不存在")
+    if member.role not in CREATIVE_EMPLOYEE_ROLES:
+        raise HTTPException(400, "只能向本公司的运营或美工员工分配创作管理权限")
+    member.creative_admin = payload.enabled
+    db.commit()
+    return {"id": member_id, "creative_admin": payload.enabled}
 
 
 def get_folder(db: Session, company_id: int, folder_id: int, *, leaf: bool = False) -> CreativeMaterialFolder:
@@ -113,9 +139,10 @@ def list_folders(user: User = Depends(company_employee), db: Session = Depends(g
 
 
 @router.post("/folders", status_code=201)
-def create_folder(payload: FolderCreate, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+def create_folder(payload: FolderCreate, user: User = Depends(company_employee), db: Session = Depends(get_db)):
     company_id = user.company_id
     lock_company(db, company_id)
+    require_creative_manager(user)
     parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
     depth = parent.depth + 1 if parent else 1
     if depth > 3:
@@ -130,9 +157,10 @@ def create_folder(payload: FolderCreate, user: User = Depends(company_admin), db
 
 
 @router.patch("/folders/{folder_id}")
-def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(company_employee), db: Session = Depends(get_db)):
     company_id = user.company_id
     lock_company(db, company_id)
+    require_creative_manager(user)
     folder = get_folder(db, company_id, folder_id)
     if "parent_id" in payload.model_fields_set:
         parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
@@ -148,9 +176,12 @@ def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(co
 
 
 @router.delete("/folders/{folder_id}")
-def delete_folder(folder_id: int, user: User = Depends(company_admin), db: Session = Depends(get_db)):
+def delete_folder(folder_id: int, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+    from .creative_tasks import folder_has_open_tasks
+
     company_id = user.company_id
     lock_company(db, company_id)
+    require_creative_manager(user)
     folder = get_folder(db, company_id, folder_id)
     has_children = db.scalar(select(CreativeMaterialFolder.id).where(
         CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.parent_id == folder_id).limit(1))
@@ -158,6 +189,8 @@ def delete_folder(folder_id: int, user: User = Depends(company_admin), db: Sessi
         CreativeMaterialImage.company_id == company_id, CreativeMaterialImage.folder_id == folder_id).limit(1))
     if has_children or has_images:
         raise HTTPException(409, "只能删除空目录，请先整理子目录或图片")
+    if folder_has_open_tasks(db, company_id, folder_id):
+        raise HTTPException(409, "该目录仍有关联的未完成创作任务，达标后可删除")
     db.delete(folder)
     db.commit()
     return {"deleted": True}

@@ -16,6 +16,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.credentials import encrypt_secret
 from app.creative_materials import router
+from app.creative_tasks import router as tasks_router
 from app.database import Base, get_db
 from app.image_files import digest, file_ticket, finish_upload
 from app.models import Company, CreativeMaterialFolder, CreativeMaterialImage, ImageFile, Role, User
@@ -48,6 +49,7 @@ class CreativeMaterialsTests(unittest.TestCase):
             db.commit()
         app = FastAPI()
         app.include_router(router)
+        app.include_router(tasks_router)
 
         def test_db():
             with self.sessions() as db:
@@ -67,6 +69,92 @@ class CreativeMaterialsTests(unittest.TestCase):
         response = self.request("POST", FOLDERS, uid, json={"name": name, "parent_id": parent_id})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["id"]
+
+    def test_creative_assignment_permissions_claim_and_folder_lifecycle(self):
+        endpoint = "/creative-tasks"
+        payload = {"folder_id": self.source, "target_count": 2, "name": "  春季玫瑰  "}
+        self.assertEqual(self.request("POST", endpoint, 2, json=payload).status_code, 403)
+        self.assertEqual(self.request("POST", endpoint, 7, json=payload).status_code, 404)
+        self.assertEqual(self.request("POST", endpoint, json=payload | {"folder_id": self.branch}).status_code, 422)
+        self.assertEqual(self.request("POST", endpoint, json={"folder_id": self.source, "target_count": 2}).status_code, 422)
+        for name in (" ", "花" * 101):
+            self.assertEqual(self.request("POST", endpoint, json=payload | {"name": name}).status_code, 422)
+        for target in (0, -1, 1.5, True):
+            with self.subTest(target=target):
+                self.assertEqual(self.request("POST", endpoint, json=payload | {"target_count": target}).status_code, 422)
+        created = self.request("POST", endpoint, json=payload)
+        self.assertEqual(created.status_code, 201, created.text)
+        task = created.json()
+        self.assertEqual((task["status"], task["folder_path"]), ("unclaimed", "花纹 / 花卉 / 玫瑰"))
+        self.assertEqual(task["name"], "春季玫瑰")
+        self.assertFalse(task["can_continue"])
+        self.request("POST", endpoint, json=payload).raise_for_status()
+        page = self.request("GET", endpoint, 5, params={"page": 2, "page_size": 1}).json()
+        self.assertEqual((page["total"], page["items"][0]["id"]), (2, task["id"]))
+        self.assertEqual(self.request("GET", endpoint, 7).json()["items"], [])
+        self.assertEqual(self.request("GET", endpoint, 6).status_code, 403)
+        self.assertEqual(self.request("GET", endpoint, 8).status_code, 403)
+        claim_path = f"{endpoint}/{task['id']}/claim"
+        self.assertEqual(self.request("POST", claim_path, 7).status_code, 404)
+        claimed = self.request("POST", claim_path, 4).json()
+        self.assertEqual((claimed["status"], claimed["claimed_by_name"]), ("in_progress", "成员4"))
+        self.assertTrue(claimed["can_continue"])
+        self.assertFalse(self.request("GET", endpoint, 1, params={"page": 2, "page_size": 1}).json()["items"][0]["can_continue"])
+        self.assertEqual(self.request("POST", claim_path, 4).json(), claimed)
+        self.assertEqual(self.request("POST", claim_path, 2).status_code, 409)
+        scoped = self.request("GET", endpoint, 2, params={"claimant_id": 4, "status": "in_progress",
+                                                          "page": 2, "page_size": 1}).json()
+        self.assertEqual((scoped["total"], scoped["page"], [item["id"] for item in scoped["items"]]),
+                         (1, 1, [task["id"]]))
+        self.assertEqual(scoped["claimants"], [{"id": 4, "name": "成员4"}])
+        unclaimed = self.request("GET", endpoint, 2, params={"status": "unclaimed"}).json()
+        self.assertEqual(unclaimed["total"], 1)
+        self.assertNotEqual(unclaimed["items"][0]["id"], task["id"])
+        self.assertEqual(unclaimed["claimants"], scoped["claimants"])
+        self.assertEqual(self.request("GET", endpoint, 7, params={"claimant_id": 4}).json()["claimants"], [])
+        self.assertEqual(self.request("GET", endpoint, 2, params={"claimant_id": 4, "status": "unclaimed"}).json()["total"], 0)
+        self.assertEqual(self.request("GET", endpoint, 2, params={"status": "invalid"}).status_code, 422)
+        params = {"folder_id": self.source}
+        self.assertEqual(self.request("GET", f"{endpoint}/options", 2, params=params).json()["items"], [])
+        options = self.request("GET", f"{endpoint}/options", 4, params=params).json()["items"]
+        self.assertEqual([option["id"] for option in options], [task["id"]])
+        self.assertEqual(options[0]["name"], "春季玫瑰")
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{self.source}").status_code, 409)
+        self.request("PATCH", f"{FOLDERS}/{self.source}", json={"name": "重命名"}).raise_for_status()
+        options = self.request("GET", f"{endpoint}/options", 4, params=params).json()["items"]
+        self.assertEqual(options[0]["folder_path"], "花纹 / 花卉 / 重命名")
+
+    def test_creative_management_can_be_granted_and_revoked(self):
+        grants = "/creative-materials/grants"
+        task_payload = {"folder_id": self.source, "name": "试做印花", "target_count": 2}
+        self.assertEqual(self.request("POST", FOLDERS, 2, json={"name": "新目录"}).status_code, 403)
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{self.destination}", 2).status_code, 403)
+        self.assertEqual(self.request("POST", f"{grants}/2", 2, json={"enabled": True}).status_code, 403)
+        self.assertEqual(self.request("POST", f"{grants}/2", 7, json={"enabled": True}).status_code, 404)
+        self.assertEqual(self.request("POST", f"{grants}/6", 1, json={"enabled": True}).status_code, 400)
+        for member_id in (2, 3, 4, 5):
+            with self.subTest(member_id=member_id):
+                grant = self.request("POST", f"{grants}/{member_id}", json={"enabled": True})
+                self.assertEqual(grant.json(), {"id": member_id, "creative_admin": True})
+                self.assertEqual(self.request("POST", "/creative-tasks", member_id, json=task_payload).status_code, 201)
+        extra_branch = self.folder("新分类", self.root, uid=2)
+        leaf = self.folder("新目录", self.branch, uid=2)
+        updated = self.request("PATCH", f"{FOLDERS}/{leaf}", 2, json={"name": "新目录调整", "parent_id": extra_branch})
+        self.assertEqual((updated.json()["name"], updated.json()["parent_id"]), ("新目录调整", extra_branch))
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{extra_branch}", 2).status_code, 409)
+        blocked = self.request("DELETE", f"{FOLDERS}/{self.source}", 2)
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("未完成创作任务", blocked.json()["detail"])
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{leaf}", 2).json(), {"deleted": True})
+        foreign_root = self.folder("其他公司目录", uid=7)
+        self.assertEqual(self.request("PATCH", f"{FOLDERS}/{foreign_root}", 2, json={"name": "越权"}).status_code, 404)
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{foreign_root}", 2).status_code, 404)
+        self.assertEqual(self.request("POST", f"{grants}/4", 2, json={"enabled": False}).status_code, 403)
+        revoked = self.request("POST", f"{grants}/2", json={"enabled": False})
+        self.assertEqual(revoked.json(), {"id": 2, "creative_admin": False})
+        self.assertEqual(self.request("PATCH", f"{FOLDERS}/{extra_branch}", 2, json={"name": "再次修改"}).status_code, 403)
+        self.assertEqual(self.request("DELETE", f"{FOLDERS}/{extra_branch}", 2).status_code, 403)
+        self.assertEqual(self.request("POST", "/creative-tasks", 2, json=task_payload).status_code, 403)
 
     def add_file(self, company_id=1, size=24, sha256=None):
         with self.sessions() as db:

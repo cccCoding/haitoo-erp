@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from .database import get_db
+from .creative_tasks import attach_creative_task_options
 from .models import (CreativeImageEvent, DesignGroup, DesignTemplateVisibility, ImageFile,
                      MaterialAsset, PodTask, ProductTemplate, Role, TaskResultReview, User)
 from .schemas import OperatorGroupCreate, OperatorGroupUpdate
@@ -113,7 +114,7 @@ def enrich_task_views(db, user, tasks, views):
             'marked_by_name': name or '历史成员', 'marked_at': timestamp(row.marked_at)}
             for row, name in reviews if row.task_id == task.id and row.result_url in (task.result_urls or [])]
         view['rejected_count'] = sum(row['rejected'] for row in view['result_reviews'])
-    return views
+    return attach_creative_task_options(db, tasks, views)
 
 
 class VisibilityInput(BaseModel):
@@ -283,7 +284,8 @@ def record_adoption(db, asset):
     if owner is None:
         return
     db.add(CreativeImageEvent(company_id=asset.company_id, user_id=owner.id, user_name=owner.name,
-        kind='adopt', sku=asset.sku, task_id=task.id, asset_id=asset.id, occurred_at=asset.created_at))
+        kind='adopt', sku=asset.sku, task_id=task.id, asset_id=asset.id, occurred_at=asset.created_at,
+        request_key=asset.creation_request_key if task.creative_task_id is not None else None))
 
 
 class DownloadInput(BaseModel):

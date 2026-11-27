@@ -133,6 +133,91 @@ class TaskJobTests(unittest.TestCase):
                     main.create_task(PodTaskCreate(template_id=1, white_image_id=1, provider="grsai",
                         creative_requirement="test", print_urls=[invalid]), user=user, db=db)
 
+    def test_creative_assignment_tracks_only_adopted_skus_and_filters_linked_tasks(self):
+        from app.creative_materials import FolderCreate, create_folder, delete_folder
+        from app.creative_tasks import (CreativeTaskCreate, claim_creative_task, create_creative_task,
+                                        creative_task_options, list_creative_tasks)
+        from app.models import CreativeMaterialImage
+        from tests.image_file_helpers import index_urls
+
+        legacy_task_id = self.add_task()
+        print_urls = [f"https://img.example/creative/{index}.png" for index in range(3)]
+        with self.session_factory() as db:
+            db.execute(text("PRAGMA foreign_keys=ON"))
+            member, admin, other = [db.get(User, uid) for uid in (1, 2, 3)]
+            root = create_folder(FolderCreate(name="主题"), admin, db)["id"]
+            branch = create_folder(FolderCreate(name="中类", parent_id=root), admin, db)["id"]
+            folder = create_folder(FolderCreate(name="印花", parent_id=branch), admin, db)["id"]
+            alternate = create_folder(FolderCreate(name="其他", parent_id=branch), admin, db)["id"]
+            assignment = create_creative_task(CreativeTaskCreate(folder_id=folder, name="印花验收", target_count=1), admin, db)["id"]
+            claim_creative_task(assignment, member, db)
+            index_urls(db, 1, [db.get(UserTemplateWhiteImage, 1).image_url])
+            images = [CreativeMaterialImage(company_id=1, folder_id=folder, image_file_id=image_file.id,
+                                             name="印花图", created_by=2)
+                      for image_file in index_urls(db, 1, print_urls)]
+            db.add_all(images)
+            db.commit()
+            payload = PodTaskCreate(template_id=1, white_image_id=1, provider="grsai", creative_requirement="test",
+                                    print_urls=print_urls, creative_task_id=assignment,
+                                    creative_material_image_ids=[image.id for image in images])
+            images[-1].folder_id = alternate
+            db.commit()
+            with self.assertRaisesRegex(HTTPException, "重新选择本批全部印花素材"):
+                main.create_task(payload, user=member, db=db)
+            images[-1].folder_id = folder
+            db.commit()
+            with self.assertRaisesRegex(HTTPException, "重新选择本批全部印花素材"):
+                main.create_task(payload.model_copy(update={"creative_material_image_ids": [images[0].id]}),
+                                 user=member, db=db)
+            created = main.create_task(payload, user=member, db=db)["items"]
+            self.assertEqual([item["creative_task_id"] for item in created], [assignment, assignment])
+            first, second = [db.get(PodTask, item["id"]) for item in created]
+            first.status = TaskStatus.FAILED
+            db.commit()
+            main.retry_task(first.id, user=member, db=db)
+            self.assertEqual(first.creative_task_id, assignment)
+
+            filtered = main.list_tasks(page=1, page_size=1, template_id=1, creative_task_id=assignment, user=member, db=db)
+            self.assertEqual((filtered["total"], filtered["items"][0]["id"]), (2, second.id))
+            self.assertEqual(filtered["items"][0]["creative_task"], {"id": assignment, "name": "印花验收", "folder_path": "主题 / 中类 / 印花"})
+            self.assertEqual(main.list_tasks(page=1, page_size=20, creative_task_id=assignment, user=other, db=db)["total"], 0)
+            self.assertIsNone(main.get_task_detail(legacy_task_id, user=member, db=db)["creative_task_id"])
+
+            first.status = second.status = TaskStatus.AWAITING_SELECTION
+            first.result_urls = ["https://img.example/result-one.png"]
+            second.result_urls = ["https://img.example/result-one.png", "https://img.example/result-two.png"]
+            db.commit()
+            main.claim_task_materials(first.id, ClaimMaterials(request_key="no-selection", result_urls=[]), member, db)
+            self.assertEqual(list_creative_tasks(user=admin, db=db)["items"][0]["adopted_count"], 0)
+            adopt = ClaimMaterials(request_key="first-selection", result_urls=first.result_urls)
+            main.claim_task_materials(first.id, adopt, member, db)
+            main.claim_task_materials(first.id, adopt, member, db)
+            view = list_creative_tasks(user=admin, db=db)["items"][0]
+            self.assertEqual((view["status"], view["adopted_count"]), ("completed", 1))
+            self.assertFalse(list_creative_tasks(user=member, db=db)["items"][0]["can_continue"])
+            completed = list_creative_tasks(claimant_id=member.id, status="completed", user=admin, db=db)
+            self.assertEqual((completed["total"], completed["items"][0]["id"]), (1, assignment))
+            self.assertEqual(list_creative_tasks(status="in_progress", user=admin, db=db)["total"], 0)
+            self.assertEqual(creative_task_options(folder_id=folder, user=member, db=db)["items"], [])
+            self.assertEqual(creative_task_options(user=member, db=db)["items"][0]["id"], assignment)
+            with self.assertRaisesRegex(HTTPException, "创作任务已完成"):
+                main.create_task(payload, user=member, db=db)
+            result = main.claim_task_materials(second.id, ClaimMaterials(request_key="second-selection",
+                                               result_urls=second.result_urls), member, db)
+            self.assertEqual((result["claimed"], result["duplicates"]), (1, 1))
+            for asset in db.scalars(select(MaterialAsset)).all():
+                db.delete(asset)
+            for image in images:
+                db.delete(image)
+            db.commit()
+            replay = main.claim_task_materials(first.id, adopt, member, db)
+            self.assertTrue(replay["items"][0]["replayed"])
+            self.assertEqual(db.scalar(select(func.count(MaterialAsset.id))), 0)
+            delete_folder(folder, admin, db)
+            view = list_creative_tasks(user=admin, db=db)["items"][0]
+            self.assertEqual((view["status"], view["adopted_count"], view["folder_id"], view["folder_path"]),
+                             ("completed", 2, None, "主题 / 中类 / 印花"))
+
     def test_submit_retries_twice_with_same_idempotency_key(self) -> None:
         task_id = self.add_task()
         requests = []
