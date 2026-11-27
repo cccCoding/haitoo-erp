@@ -588,16 +588,19 @@ def claim(identity:int, agent=Depends(agent_auth), db=Depends(get_db)):
 
 
 @router.post("/agent/items/{identity}/renew")
-def renew(identity:int,payload:AttemptInput,agent=Depends(agent_auth),db=Depends(get_db)):
-    item,attempt,run=s.checked_attempt(db,agent,identity,payload)
-    stopping=run.stop_requested or not permissions.tasks_allowed(db,db.get(User,agent.user_id),run.frozen["config"]["tasks"])
+def renew(identity: int, payload: AttemptInput, agent=Depends(agent_auth), db=Depends(get_db)):
+    item, attempt, run = s.checked_attempt(db, agent, identity, payload, load_frozen=False)
+    stopping = run.stop_requested or not permissions.access(db, db.get(User, agent.user_id))["enabled"]
     # 停止或收回权限后，仅保留现有租约供结果收尾，不能无限续租。
-    if not stopping:attempt.lease_until=s.utcnow()+timedelta(seconds=90)
+    if not stopping:
+        attempt.lease_until = s.utcnow() + timedelta(seconds=90)
     if item.upload_task_id:
-        task=db.get(HubUploadTask,item.upload_task_id)
-        if task.status=="running":task.lease_expires_at=attempt.lease_until
-    remaining=max(0,int((attempt.lease_until-s.utcnow()).total_seconds()))
-    db.commit(); return {"stop_requested":stopping,"lease_seconds":remaining}
+        task = db.get(HubUploadTask, item.upload_task_id)
+        if task.status == "running":
+            task.lease_expires_at = attempt.lease_until
+    remaining = max(0, int((attempt.lease_until - s.utcnow()).total_seconds()))
+    db.commit()
+    return {"stop_requested": stopping, "lease_seconds": remaining}
 
 
 @router.post("/agent/items/{identity}/events")

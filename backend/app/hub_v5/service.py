@@ -6,6 +6,7 @@ import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, func, or_, and_, String
+from sqlalchemy.orm import load_only
 from fastapi import HTTPException
 from .. import hub
 from ..security import validate_supply_user_access
@@ -814,12 +815,13 @@ def cancel_queued(db, item, message):
     event(db, item, 'item.result', {'status':'cancelled', 'stage':'queued', 'message':message})
 
 
-def checked_attempt(db, agent, item_id, payload, allow_attention=False):
+def checked_attempt(db, agent, item_id, payload, allow_attention=False, *, load_frozen=True):
     guard(db, agent.company_id)
     item = db.get(MatrixItem, item_id)
     if not item or item.company_id != agent.company_id or item.agent_id != agent.id: fail("任务不存在", 404)
     attempt = db.get(MatrixAttempt, item.attempt_id) if item.attempt_id else None
-    run = db.get(MatrixRun, item.run_id)
+    run_options = () if load_frozen else (load_only(MatrixRun.owner_id, MatrixRun.stop_requested, raiseload=True),)
+    run = db.get(MatrixRun, item.run_id, options=run_options)
     env = db.get(MatrixEnvironment, item.environment_id)
     device = db.get(MatrixDevice, agent.id)
     lock = hub.runtime_guard(db, agent.company_id, env.container_code)

@@ -1606,6 +1606,48 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('POST',f"/agent/environment-syncs/{row['id']}/commit",json={}).status_code,409)
         self.assertEqual(self.request('GET','/hub-v5/environments').json()['total'],1)
 
+    def test_renew_uses_run_metadata_and_refreshes_linked_upload_lease(self):
+        from sqlalchemy import event
+
+        run, _ = self.make_run(self.plan(listing=True))
+        item_id, credentials = self.claim(run)
+        now = s.utcnow()
+        initial_expiry = now + timedelta(seconds=30)
+        with self.sessions() as db:
+            item = db.get(MatrixItem, item_id)
+            attempt_id = item.attempt_id
+            db.get(MatrixAttempt, attempt_id).lease_until = initial_expiry
+            upload = HubUploadTask(company_id=item.company_id, created_by=1, agent_id=1, matrix_item_id=item_id,
+                export_filename="renew.xlsx", status="running", lease_expires_at=initial_expiry)
+            db.add(upload)
+            db.flush()
+            upload_id = upload.id
+            item.upload_task_id = upload_id
+            db.scalar(select(HubRuntimeLock).where(HubRuntimeLock.matrix_item_id == item_id)).task_id = upload_id
+            db.commit()
+
+        columns = []
+        def capture(_conn, cursor, statement, _params, _context, _executemany):
+            if "FROM matrix_runs" in statement and cursor.description:
+                columns.append({column[0].removeprefix("matrix_runs_") for column in cursor.description})
+
+        event.listen(self.engine, "after_cursor_execute", capture)
+        try:
+            for seconds in (0, 15):
+                renewed_at = now + timedelta(seconds=seconds)
+                with patch.object(s, "utcnow", return_value=renewed_at):
+                    response = self.ar("POST", f"/agent/items/{item_id}/renew", json=credentials)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {"stop_requested": False, "lease_seconds": 90})
+        finally:
+            event.remove(self.engine, "after_cursor_execute", capture)
+
+        self.assertEqual(columns, [{"id", "owner_id", "stop_requested"}] * 2)
+        expected_expiry = now + timedelta(seconds=105)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixAttempt, attempt_id).lease_until, expected_expiry)
+            self.assertEqual(db.get(HubUploadTask, upload_id).lease_expires_at, expected_expiry)
+
     def test_old_fence_cannot_report(self):
         run,_=self.make_run();item,creds=self.claim(run)
         with self.sessions() as db:
