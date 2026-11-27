@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import and_, case, delete, func, inspect, or_, select, text, tuple_, update
+from sqlalchemy import LargeBinary, and_, case, cast, delete, func, inspect, or_, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 from . import hub
@@ -3428,16 +3428,20 @@ def draft_published_images(draft: ProductDraft) -> list[str]:
 
 
 DRAFT_TABS = ("all", "pending", "carousel_pending", "main_image_pending", "ready_to_publish", "published")
+DRAFT_IMAGE_TASK_TYPES = ("carousel", "main_image")
+DRAFT_TASK_TYPE_BY_TAB = {"carousel_pending": "carousel", "main_image_pending": "main_image"}
+DRAFT_RUNNING_TASK_STATUSES = (TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES)
+DRAFT_WORK_PRIORITIES = {"not_started": 0, "in_progress": 2, "awaiting_review": 1, "failed": 3}
 
 
 def draft_task_summary(tasks: list[PodTask], task_type: str | None = None) -> dict:
     """商品草稿列表的轻量任务摘要；失败只有未忽略时才会阻塞流程。"""
-    image_tasks = [task for task in tasks if task.task_type in {"carousel", "main_image"} and (task_type is None or task.task_type == task_type)]
+    image_tasks = [task for task in tasks if task.task_type in DRAFT_IMAGE_TASK_TYPES and (task_type is None or task.task_type == task_type)]
     failed = [task for task in image_tasks if task.status == TaskStatus.FAILED and not task.failure_ignored]
     return {
         "total": len(image_tasks),
         "queued": sum(task.status == TaskStatus.QUEUED for task in image_tasks),
-        "running": sum(task.status in (TaskStatus.RUNNING, TaskStatus.PROCESSING_IMAGES) for task in image_tasks),
+        "running": sum(task.status in DRAFT_RUNNING_TASK_STATUSES for task in image_tasks),
         "awaiting_selection": sum(task.status == TaskStatus.AWAITING_SELECTION for task in image_tasks),
         "completed": sum(task.status == TaskStatus.COMPLETED for task in image_tasks),
         "failed": len(failed),
@@ -3457,6 +3461,18 @@ def draft_work_status(summary: dict) -> str:
     if summary["awaiting_selection"]:
         return "awaiting_review"
     return "not_started"
+
+
+def draft_work_priorities(drafts, task_type: str):
+    priority = case(
+        (and_(PodTask.status == TaskStatus.FAILED, PodTask.failure_ignored.is_not(True)), DRAFT_WORK_PRIORITIES["failed"]),
+        (PodTask.status.in_((TaskStatus.QUEUED, *DRAFT_RUNNING_TASK_STATUSES)), DRAFT_WORK_PRIORITIES["in_progress"]),
+        (PodTask.status == TaskStatus.AWAITING_SELECTION, DRAFT_WORK_PRIORITIES["awaiting_review"]),
+        else_=DRAFT_WORK_PRIORITIES["not_started"],
+    )
+    return select(drafts.c.id, func.max(priority).label("priority")).outerjoin(
+        PodTask, and_(PodTask.draft_id == drafts.c.id, cast(PodTask.task_type, LargeBinary) == task_type.encode()),
+    ).group_by(drafts.c.id).subquery()
 
 
 def draft_display_tab(draft: ProductDraft, summary: dict) -> str:
@@ -4560,9 +4576,17 @@ def list_drafts(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    if tab not in DRAFT_TABS or work_status not in {"all", "not_started", "in_progress", "awaiting_review", "failed"} or page < 1 or not 1 <= page_size <= 1000:
+    if tab not in DRAFT_TABS or (work_status != "all" and work_status not in DRAFT_WORK_PRIORITIES) or page < 1 or not 1 <= page_size <= 1000:
         raise HTTPException(400, "无效的草稿 Tab")
-    stmt = select(ProductDraft).where(
+
+    # MySQL 默认排序规则可能忽略大小写，草稿阶段仍使用原有的精确匹配。
+    stage = cast(ProductDraft.workflow_stage, LargeBinary)
+    display_tab = case(
+        (or_(stage == b"published", func.length(ProductDraft.tiktok_collect_box_id) > 0), "published"),
+        (stage.in_([name.encode() for name in DRAFT_TABS]), ProductDraft.workflow_stage),
+        else_="pending",
+    ).label("display_tab")
+    stmt = select(ProductDraft.id, display_tab).where(
         ProductDraft.company_id == user.company_id,
         or_(ProductDraft.shop_id.is_(None), ProductDraft.shop_id.in_(allowed_shop_ids(db, user))),
     )
@@ -4571,37 +4595,58 @@ def list_drafts(
     elif creator_id is not None:
         stmt = stmt.where(ProductDraft.created_by == creator_id)
     if shop_id:
-        ensure_shop(db, user, shop_id); stmt = stmt.where(ProductDraft.shop_id == shop_id)
+        ensure_shop(db, user, shop_id)
+        stmt = stmt.where(ProductDraft.shop_id == shop_id)
     if template_id:
         stmt = stmt.where(ProductDraft.template_id == template_id)
-    drafts = db.scalars(stmt.order_by(ProductDraft.id.desc())).all()
+
+    visible = stmt.subquery()
+    tab_counts = dict.fromkeys(DRAFT_TABS, 0)
+    tab_counts.update(db.execute(select(visible.c.display_tab, func.count()).group_by(visible.c.display_tab)).all())
+    visible_total = sum(tab_counts.values())
+    # 保留历史 all 阶段的计数口径，实际分页总数使用可见草稿数。
+    tab_counts["all"] += visible_total
+
+    page_ids = select(visible.c.id)
+    total = visible_total if tab == "all" else tab_counts[tab]
+    if tab != "all":
+        page_ids = page_ids.where(visible.c.display_tab == tab)
+    work_status_counts = {"all": total, **dict.fromkeys(DRAFT_WORK_PRIORITIES, 0)}
+    task_type = DRAFT_TASK_TYPE_BY_TAB.get(tab)
+    if task_type:
+        priorities = draft_work_priorities(page_ids.subquery(), task_type)
+        counts_by_priority = dict(db.execute(
+            select(priorities.c.priority, func.count()).group_by(priorities.c.priority),
+        ).all())
+        work_status_counts.update({
+            status: counts_by_priority.get(priority, 0) for status, priority in DRAFT_WORK_PRIORITIES.items()
+        })
+        if work_status != "all":
+            total = work_status_counts[work_status]
+            page_ids = select(priorities.c.id).where(priorities.c.priority == DRAFT_WORK_PRIORITIES[work_status])
+
+    response = {"items": [], "total": total, "tab_counts": tab_counts, "work_status_counts": work_status_counts}
+    offset = (page - 1) * page_size
+    if offset >= total:
+        return response
+
+    page_rows = page_ids.order_by(page_ids.selected_columns.id.desc()).offset(offset).limit(page_size).subquery()
+    drafts = db.scalars(select(ProductDraft).join(page_rows, page_rows.c.id == ProductDraft.id)
+        .order_by(ProductDraft.id.desc())).all()
     user_ids = {
         user_id
         for draft in drafts
         for user_id in (draft.created_by, draft.updated_by)
         if user_id is not None
     }
-    user_names = {
-        record.id: record.name
-        for record in db.scalars(select(User).where(User.id.in_(user_ids))).all()
-    } if user_ids else {}
+    user_names = dict(db.execute(select(User.id, User.name).where(User.id.in_(user_ids))).all()) if user_ids else {}
     draft_ids = [draft.id for draft in drafts]
     tasks_by_draft: dict[int, list[PodTask]] = {draft_id: [] for draft_id in draft_ids}
     if draft_ids:
-        for task in db.scalars(select(PodTask).where(PodTask.draft_id.in_(draft_ids), PodTask.task_type.in_(("carousel", "main_image")))).all():
-            tasks_by_draft.setdefault(task.draft_id, []).append(task)
-    views = [draft_view(draft, user_names, tasks_by_draft.get(draft.id, [])) for draft in drafts]
-    tab_counts = {name: 0 for name in DRAFT_TABS}
-    tab_counts["all"] = len(views)
-    for view in views:
-        tab_counts[view["display_tab"]] += 1
-    filtered = views if tab == "all" else [view for view in views if view["display_tab"] == tab]
-    summary_key = "carousel_task_summary" if tab == "carousel_pending" else "main_image_task_summary" if tab == "main_image_pending" else None
-    work_status_counts = {"all": len(filtered), "not_started": 0, "in_progress": 0, "awaiting_review": 0, "failed": 0}
-    if summary_key:
-        for view in filtered:
-            work_status_counts[view[summary_key]["work_status"]] += 1
-        if work_status != "all":
-            filtered = [view for view in filtered if view[summary_key]["work_status"] == work_status]
-    start = (page - 1) * page_size
-    return {"items": filtered[start:start + page_size], "total": len(filtered), "tab_counts": tab_counts, "work_status_counts": work_status_counts}
+        tasks = db.scalars(select(PodTask).options(load_only(
+            PodTask.draft_id, PodTask.task_type, PodTask.status, PodTask.failure_ignored, PodTask.failure_reason, raiseload=True,
+        )).where(PodTask.draft_id.in_(draft_ids), PodTask.task_type.in_(DRAFT_IMAGE_TASK_TYPES)))
+        for task in tasks:
+            tasks_by_draft[task.draft_id].append(task)
+    response["items"] = [draft_view(draft, user_names, tasks_by_draft[draft.id]) for draft in drafts]
+    return response

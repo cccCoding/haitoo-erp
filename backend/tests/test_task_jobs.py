@@ -1013,9 +1013,12 @@ class TaskJobTests(unittest.TestCase):
             db.add_all([active, untouched, carousel_failed, main_failed]); db.commit()
             db.refresh(active); db.refresh(untouched); db.refresh(carousel_failed); db.refresh(main_failed)
             db.add_all([
-                PodTask(company_id=1, template_id=1, draft_id=active.id, created_by=1, task_type="carousel", status=TaskStatus.QUEUED, parameters={"draft_id": active.id}, result_urls=[], result_map=[]),
+                PodTask(company_id=1, template_id=1, draft_id=active.id, created_by=1, task_type="carousel", status=TaskStatus.PROCESSING_IMAGES),
+                PodTask(company_id=1, template_id=1, draft_id=active.id, created_by=1, task_type="carousel", status=TaskStatus.AWAITING_SELECTION),
                 PodTask(company_id=1, template_id=1, draft_id=active.id, created_by=1, task_type="main_image", status=TaskStatus.AWAITING_SELECTION, parameters={"draft_id": active.id}, result_urls=["https://img.example/main.png"], result_map=[]),
+                PodTask(company_id=1, template_id=1, draft_id=untouched.id, created_by=1, task_type="carousel", status=TaskStatus.FAILED, failure_ignored=True),
                 PodTask(company_id=1, template_id=1, draft_id=carousel_failed.id, created_by=1, task_type="carousel", status=TaskStatus.FAILED, failure_reason="轮播图生成失败", parameters={"draft_id": carousel_failed.id}, result_urls=[], result_map=[]),
+                PodTask(company_id=1, template_id=1, draft_id=carousel_failed.id, created_by=1, task_type="carousel", status=TaskStatus.QUEUED),
                 PodTask(company_id=1, template_id=1, draft_id=main_failed.id, created_by=1, task_type="main_image", status=TaskStatus.FAILED, failure_reason="首图生成失败", parameters={"draft_id": main_failed.id}, result_urls=[], result_map=[]),
             ])
             db.commit()
@@ -1033,6 +1036,78 @@ class TaskJobTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in unstarted["items"]], [untouched.id])
         self.assertEqual([item["id"] for item in carousel_failures["items"]], [carousel_failed.id])
         self.assertEqual([item["id"] for item in main_failures["items"]], [main_failed.id])
+
+    def test_draft_list_paginates_before_reading_full_drafts_and_task_summaries(self):
+        with self.session_factory.begin() as db:
+            db.add_all([
+                ProductDraft(id=1, company_id=1, created_by=1, title="失败一", workflow_stage="carousel_pending"),
+                ProductDraft(id=2, company_id=1, created_by=1, title="失败二", workflow_stage="carousel_pending"),
+                ProductDraft(id=3, company_id=1, created_by=1, title="待审核", workflow_stage="carousel_pending"),
+                ProductDraft(id=4, company_id=1, created_by=1, title="历史阶段", workflow_stage="PUBLISHED", tiktok_collect_box_id=""),
+                ProductDraft(id=5, company_id=1, created_by=1, title="已认领", workflow_stage="main_image_pending", tiktok_collect_box_id="tiktok-1"),
+            ])
+            db.add_all([
+                PodTask(company_id=1, template_id=1, created_by=1, draft_id=identity, task_type="carousel",
+                    status=TaskStatus.FAILED, failure_reason="1 张图片处理失败：内部详情")
+                for identity in (1, 2)
+            ])
+            db.add_all([
+                PodTask(company_id=1, template_id=1, created_by=1, draft_id=2, task_type="main_image", status=TaskStatus.COMPLETED),
+                PodTask(company_id=1, template_id=1, created_by=1, draft_id=3, task_type="carousel", status=TaskStatus.AWAITING_SELECTION),
+                PodTask(company_id=1, template_id=1, created_by=1, draft_id=3, task_type="CAROUSEL", status=TaskStatus.FAILED),
+            ])
+
+        statements = []
+        draft_loads = []
+        task_loads = []
+
+        def capture(_conn, _cursor, statement, _params, _context, _executemany):
+            statements.append(statement.lower())
+
+        def draft_loaded(draft, _context):
+            draft_loads.append(draft.id)
+
+        def task_loaded(task, _context):
+            task_loads.append(task.draft_id)
+
+        event.listen(self.engine, "before_cursor_execute", capture)
+        event.listen(ProductDraft, "load", draft_loaded)
+        event.listen(PodTask, "load", task_loaded)
+        try:
+            with self.session_factory() as db:
+                result = main.list_drafts(creator_id=None, tab="carousel_pending", work_status="failed",
+                    page_size=1, user=db.get(User, 1), db=db)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture)
+            event.remove(ProductDraft, "load", draft_loaded)
+            event.remove(PodTask, "load", task_loaded)
+
+        self.assertEqual(draft_loads, [2])
+        self.assertEqual(task_loads, [2, 2])
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["tab_counts"], {
+            "all": 5, "pending": 1, "carousel_pending": 3, "main_image_pending": 0, "ready_to_publish": 0, "published": 1,
+        })
+        self.assertEqual(result["work_status_counts"], {
+            "all": 3, "not_started": 0, "in_progress": 0, "awaiting_review": 1, "failed": 2,
+        })
+        self.assertEqual([item["id"] for item in result["items"]], [2])
+        self.assertEqual(result["items"][0]["carousel_task_summary"]["failure_reasons"], [main.PUBLIC_FAILURE])
+        self.assertEqual(result["items"][0]["main_image_task_summary"]["completed"], 1)
+        full_draft_queries = [sql for sql in statements if "product_drafts.sku_items" in sql]
+        self.assertEqual(len(full_draft_queries), 1)
+        self.assertIn("limit", full_draft_queries[0])
+        self.assertFalse(any(f"pod_tasks.{name}" in sql for sql in statements
+                             for name in ("parameters", "result_map", "result_urls", "storage_context")))
+
+        with self.session_factory() as db:
+            user = db.get(User, 1)
+            second = main.list_drafts(creator_id=None, tab="carousel_pending", work_status="failed", page=2, page_size=1,
+                user=user, db=db)
+            empty = main.list_drafts(creator_id=None, tab="carousel_pending", work_status="failed", page=3, page_size=1,
+                user=user, db=db)
+        self.assertEqual([item["id"] for item in second["items"]], [1])
+        self.assertEqual(empty, result | {"items": []})
 
     def test_batch_skip_carousel_advances_all_or_none(self) -> None:
         with self.session_factory() as db:
