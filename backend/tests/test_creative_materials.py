@@ -194,6 +194,35 @@ class CreativeMaterialsTests(unittest.TestCase):
         item, = self.images(self.source)["items"]
         self.assertEqual(item["id"], image_id)
         self.assertIsNone(item["created_by_name"])
+        historical = self.images(self.source, creator_id=2)
+        self.assertEqual(historical["creators"], [{"id": 2, "name": "历史成员 #2"}])
+        self.assertEqual([item["id"] for item in historical["items"]], [image_id])
+
+    def test_image_creator_filter_applies_before_pagination(self):
+        older = self.import_file(self.source, self.add_file(), uid=2).json()["id"]
+        newer = self.import_file(self.source, self.add_file(), uid=2).json()["id"]
+        other = self.import_file(self.source, self.add_file(), uid=3).json()["id"]
+        self.import_file(self.destination, self.add_file(), uid=4).raise_for_status()
+        with self.sessions.begin() as db:
+            db.get(User, 3).name = "成员2"
+
+        all_images = self.images(self.source, uid=4, page_size=1)
+        self.assertEqual(all_images["total"], 3)
+        self.assertEqual([item["id"] for item in all_images["items"]], [other])
+        self.assertEqual(all_images["creators"], [{"id": 2, "name": "成员2 #2"}, {"id": 3, "name": "成员2 #3"}])
+
+        for page, image_id in ((1, newer), (2, older)):
+            with self.subTest(page=page):
+                filtered = self.images(self.source, uid=4, creator_id=2, page=page, page_size=1)
+                self.assertEqual(filtered["total"], 2)
+                self.assertEqual([item["id"] for item in filtered["items"]], [image_id])
+                self.assertEqual(filtered["creators"], all_images["creators"])
+
+        empty = self.images(self.source, creator_id=4)
+        self.assertEqual((empty["total"], empty["items"]), (0, []))
+        self.assertEqual(empty["creators"], all_images["creators"])
+        invalid = self.request("GET", IMAGES, params={"folder_id": self.source, "creator_id": 0})
+        self.assertEqual(invalid.status_code, 422)
 
     def test_full_image_page_can_be_moved_and_deleted_as_one_selection(self):
         with self.sessions.begin() as db:

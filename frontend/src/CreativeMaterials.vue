@@ -10,9 +10,13 @@ import { dialogFocus as vDialogFocus } from './dialog-focus'
 import { imageSha256, runMaterialTransfers, transferItem, type MaterialTransferItem, type TransferResult } from './material-transfer'
 
 interface ImagePlacement extends CreativeMaterialImage {
-  created_at: number | null
   created_by_name?: string | null
   can_manage: boolean
+}
+
+interface ImageCreator {
+  id: number
+  name: string
 }
 
 interface CreativeImportItem extends MaterialTransferItem {
@@ -43,14 +47,27 @@ const folderGroups = computed(() => {
 })
 const expanded = ref(new Set<number>())
 const currentId = ref<number | null>(null)
+const selectedChildId = ref<number | null>(null)
 const path = computed(() => folderPath(foldersById.value, currentId.value))
 const currentFolder = computed(() => foldersById.value.get(currentId.value ?? 0))
 const renameFolder = { id: 'rename', label: '重命名目录' } as const
 const moveFolder = { id: 'move-folder', label: '移动目录' } as const
 const deleteFolder = { id: 'delete-folder', label: '删除目录', danger: true } as const
+const subfolderActions = [renameFolder, moveFolder, deleteFolder]
 const folderActions = computed(() => currentFolder.value && currentFolder.value.depth > 1
-  ? [renameFolder, moveFolder, deleteFolder] : [renameFolder, deleteFolder])
+  ? subfolderActions : [renameFolder, deleteFolder])
 const children = computed(() => folderGroups.value.get(currentId.value) ?? [])
+const thirdLevelFolders = computed(() => {
+  const folder = currentFolder.value
+  if (folder?.depth === 2) return children.value
+  return folder?.depth === 3 ? folderGroups.value.get(folder.parent_id) ?? [] : []
+})
+const galleryFolder = computed(() => {
+  if (currentFolder.value?.depth === 3) return currentFolder.value
+  return thirdLevelFolders.value.find(folder => folder.id === selectedChildId.value) ?? thirdLevelFolders.value[0]
+})
+const galleryFolderId = computed(() => galleryFolder.value?.id ?? null)
+const selectedTreeFolderId = computed(() => galleryFolderId.value ?? currentId.value)
 const hasLeaf = computed(() => folders.value.some(folder => folder.depth === 3))
 const treeRows = computed(() => {
   const rows: CreativeFolder[] = []
@@ -65,9 +82,12 @@ const treeRows = computed(() => {
 })
 
 const images = ref<ImagePlacement[]>([])
+const creators = ref<ImageCreator[]>([])
+const creatorId = ref<number | null>(null)
 const total = ref(0)
 const page = ref(1)
-const pageSize = ref(20)
+const galleryPageSizes = [50, 100, 500, 1000]
+const pageSize = ref(galleryPageSizes[0])
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const selected = ref(new Set<number>())
 const selectedImages = computed(() => images.value.filter(image => selected.value.has(image.id)))
@@ -118,10 +138,10 @@ async function loadFolders() {
 
 async function loadGallery() {
   const request = ++galleryRequest
-  const folder = currentFolder.value
+  const folderId = galleryFolderId.value
   galleryError.value = ''
   selected.value.clear()
-  if (folder?.depth !== 3) {
+  if (folderId === null) {
     images.value = []
     total.value = 0
     galleryLoading.value = false
@@ -129,10 +149,15 @@ async function loadGallery() {
   }
   galleryLoading.value = true
   try {
-    const { data } = await props.api.get<{ items: ImagePlacement[]; total: number }>('/creative-materials/images', {
-      headers: headers.value, params: { folder_id: folder.id, page: page.value, page_size: pageSize.value },
+    const { data } = await props.api.get<{ items: ImagePlacement[]; total: number; creators?: ImageCreator[] }>('/creative-materials/images', {
+      headers: headers.value, params: { folder_id: folderId, page: page.value, page_size: pageSize.value, creator_id: creatorId.value },
     })
     if (disposed || request !== galleryRequest) return
+    creators.value = data.creators ?? []
+    if (creatorId.value !== null && !creators.value.some(creator => creator.id === creatorId.value)) {
+      creatorId.value = null
+      return
+    }
     total.value = data.total
     images.value = data.items
     if (page.value > pageCount.value) page.value = pageCount.value
@@ -146,17 +171,34 @@ async function loadGallery() {
   }
 }
 
-function browse(id: number | null) {
-  if (currentId.value !== id) {
-    images.value = []
-    total.value = 0
-    page.value = 1
-    notice.value = ''
-    currentId.value = id
-  }
+function expandFolderPath(id: number | null) {
   for (const folder of folderPath(foldersById.value, id)) {
     if (folder.depth < 3) expanded.value.add(folder.id)
   }
+}
+
+function browse(id: number | null, resetChild = false) {
+  if (currentId.value !== id || (resetChild && selectedChildId.value !== null)) {
+    page.value = 1
+    notice.value = ''
+    selected.value.clear()
+    selectedChildId.value = null
+    currentId.value = id
+  }
+  expandFolderPath(id)
+}
+
+function selectThirdLevelFolder(id: number) {
+  if (currentFolder.value?.depth !== 2 || foldersById.value.get(id)?.parent_id !== currentId.value) {
+    browse(id)
+    return
+  }
+  if (galleryFolderId.value !== id) {
+    page.value = 1
+    notice.value = ''
+  }
+  selectedChildId.value = id
+  expandFolderPath(id)
 }
 
 function changePageSize(size: number) {
@@ -330,7 +372,7 @@ function removeTransfer(item: CreativeImportItem) {
 function openDialog(action: Dialog) {
   name.value = action.kind === 'rename' ? action.folder.name : ''
   dialogPath.value = []
-  destinationIds.value = action.kind === 'import' && currentFolder.value?.depth === 3 ? [currentFolder.value.id] : []
+  destinationIds.value = action.kind === 'import' && galleryFolder.value ? [galleryFolder.value.id] : []
   dialogError.value = ''
   clearTransfers()
   copyResults.value = {}
@@ -340,15 +382,15 @@ function openDialog(action: Dialog) {
 }
 
 function openImageAction(kind: 'move-images' | 'copy-images', items: ImagePlacement[]) {
-  if (currentId.value === null || !items.length) return
-  openDialog({ kind, images: items, sourceId: currentId.value })
+  if (galleryFolderId.value === null || !items.length) return
+  openDialog({ kind, images: items, sourceId: galleryFolderId.value })
 }
 
 function closeDialog() {
   if (busy.value) return
-  if (dialog.value?.kind === 'import' && destinations.value.length && !destinations.value.includes(currentId.value ?? 0)
+  if (dialog.value?.kind === 'import' && destinations.value.length && !destinations.value.includes(galleryFolderId.value ?? 0)
     && (successfulImportCount.value || (showingImportResults.value && existingImportCount.value))) {
-    browse(destinations.value[0])
+    selectThirdLevelFolder(destinations.value[0])
   }
   dialog.value = null
   clearTransfers()
@@ -475,7 +517,7 @@ async function importFiles(items = pendingImports.value) {
     if (items.some(item => Object.values(item.destinations).some(result => result.error === '目标目录已不可用'))) {
       await loadFolders()
     }
-    if (currentId.value !== null && importRunTargets.includes(currentId.value)) await loadGallery()
+    if (galleryFolderId.value !== null && importRunTargets.includes(galleryFolderId.value)) await loadGallery()
   } finally {
     busy.value = false
   }
@@ -545,15 +587,14 @@ async function saveAction() {
     if (action.kind === 'create') {
       const { data } = await props.api.post<CreativeFolder>(endpoint, { name: name.value, parent_id: action.parent?.id ?? null }, config)
       await loadFolders()
-      if (foldersById.value.has(data.id)) browse(data.id)
+      if (foldersById.value.has(data.id)) selectThirdLevelFolder(data.id)
     } else if (action.kind === 'rename' || action.kind === 'move-folder') {
       const changes = action.kind === 'rename' ? { name: name.value } : { parent_id: targetId.value }
       await props.api.patch(`${endpoint}/${action.folder.id}`, changes, config)
       await loadFolders()
-      browse(action.folder.id)
+      selectThirdLevelFolder(action.folder.id)
     } else if (action.kind === 'delete-folder') {
       await props.api.delete(`${endpoint}/${action.folder.id}`, config)
-      browse(action.folder.parent_id)
       await loadFolders()
     } else if (action.kind === 'move-images') {
       const skipped = duplicateMoveCount.value + alreadyInTargetCount.value
@@ -589,7 +630,21 @@ onUnmounted(() => {
   disposed = true
   clearTransfers()
 })
-watch([currentId, page, pageSize], loadGallery)
+watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previousFolderId, previousCreator]) => {
+  if (folderId !== previousFolderId) {
+    creators.value = []
+    creatorId.value = null
+  }
+  if (folderId !== previousFolderId || creator !== previousCreator) {
+    images.value = []
+    total.value = 0
+    if (page.value !== 1 || creator !== creatorId.value) {
+      page.value = 1
+      return
+    }
+  }
+  void loadGallery()
+})
 </script>
 
 <template>
@@ -602,7 +657,10 @@ watch([currentId, page, pageSize], loadGallery)
           <button v-if="folderGroups.get(folder.id)?.length" type="button" class="branch-toggle" :aria-expanded="expanded.has(folder.id)"
             :aria-label="`${expanded.has(folder.id) ? '折叠' : '展开'}${folder.name}`" @click="toggleBranch(folder.id)">{{ expanded.has(folder.id) ? '▾' : '▸' }}</button>
           <span v-else class="branch-spacer"></span>
-          <button type="button" class="tree-folder" :title="folder.name" :aria-current="currentId === folder.id ? 'location' : undefined" @click="browse(folder.id)">{{ folder.name }}</button>
+          <button type="button" class="tree-folder" :title="folder.name"
+            :class="{ 'tree-folder-context': currentId === folder.id && selectedTreeFolderId !== folder.id, 'tree-folder-leaf': folder.depth === 3 }"
+            :aria-current="selectedTreeFolderId === folder.id ? 'location' : undefined"
+            @click="folder.depth === 3 ? selectThirdLevelFolder(folder.id) : browse(folder.id, true)">{{ folder.name }}</button>
         </li>
       </ul>
     </div>
@@ -613,7 +671,7 @@ watch([currentId, page, pageSize], loadGallery)
           <button type="button" :aria-current="currentId === null ? 'location' : undefined" @click="browse(null)">全部目录</button>
           <div v-for="folder in path" :key="folder.id" class="path-step">
             <span aria-hidden="true">/</span>
-            <button type="button" :aria-current="folder.id === currentId ? 'location' : undefined" @click="browse(folder.id)">{{ folder.name }}</button>
+            <button type="button" :aria-current="folder.id === currentId ? 'location' : undefined" @click="browse(folder.id, true)">{{ folder.name }}</button>
           </div>
         </div>
         <div class="library-actions">
@@ -627,70 +685,60 @@ watch([currentId, page, pageSize], loadGallery)
 
       <div v-if="folderError" class="library-feedback" role="alert">{{ folderError }} <button type="button" class="secondary" @click="loadFolders">重试</button></div>
       <p v-else-if="foldersLoading && !folders.length" class="library-empty" role="status">正在加载目录…</p>
-      <template v-else-if="currentFolder?.depth === 3">
+      <template v-else-if="galleryFolder">
+        <ul class="library-folders third-level-folders" role="list" aria-label="三级目录">
+          <li v-for="folder in thirdLevelFolders" :key="folder.id">
+            <button type="button" :aria-pressed="folder.id === galleryFolder.id" @click="selectThirdLevelFolder(folder.id)">
+              {{ folder.name }}
+            </button>
+          </li>
+        </ul>
         <div class="gallery-toolbar">
+          <label v-if="!galleryLoading && !galleryError && images.length" class="material-checkbox image-selection">
+            <input type="checkbox" aria-label="全选本页图片" :checked="allSelected"
+              :indeterminate="selected.size > 0 && !allSelected" @change="selectPage" /> 全选
+          </label>
           <span>共 {{ total }} 张图片</span>
           <template v-if="selected.size">
             <span>已选 {{ selected.size }} 张</span>
-            <button type="button" class="primary compact" @click="emit('createAi', selectedImages, currentFolder.id)">AI 创作</button>
+            <button type="button" class="primary compact" @click="emit('createAi', selectedImages, galleryFolder.id)">AI 创作</button>
             <template v-if="canManageSelection">
               <button type="button" class="secondary compact" @click="openImageAction('move-images', selectedImages)">批量移动</button>
               <button type="button" class="secondary compact" @click="openImageAction('copy-images', selectedImages)">批量复制</button>
               <button type="button" class="secondary compact danger" @click="openDialog({ kind: 'delete-images', ids: [...selected] })">批量删除</button>
             </template>
           </template>
+          <div class="gallery-controls">
+            <label>创建人
+              <select v-model="creatorId" :disabled="galleryLoading">
+                <option :value="null">全部</option>
+                <option v-for="creator in creators" :key="creator.id" :value="creator.id">{{ creator.name }}</option>
+              </select>
+            </label>
+            <CreativeActionMenu v-if="canManageFolders && currentFolder?.depth === 2" :key="galleryFolder.id"
+              label="三级目录操作" :actions="subfolderActions"
+              @select="openDialog({ kind: $event, folder: galleryFolder })" />
+          </div>
         </div>
         <p v-if="notice" class="library-notice" role="status">{{ notice }}</p>
         <div v-if="galleryError" class="library-feedback" role="alert">{{ galleryError }} <button type="button" class="secondary" @click="loadGallery">重试</button></div>
         <p v-else-if="galleryLoading" class="library-empty" role="status">正在加载图片…</p>
-        <p v-else-if="!images.length" class="library-empty">当前目录暂无图片。</p>
-        <div v-else class="creative-resource-table-wrap" role="region" aria-label="创作素材图片列表" tabindex="0">
-          <table class="creative-resource-table creative-materials-table">
-            <thead>
-              <tr>
-                <th scope="col">
-                  <label class="material-checkbox image-selection">
-                    <input type="checkbox" aria-label="全选本页图片" :disabled="!images.length"
-                      :checked="allSelected" :indeterminate="selected.size > 0 && !allSelected" @change="selectPage" /> 全选
-                  </label>
-                </th>
-                <th scope="col">缩略图</th>
-                <th scope="col">名称</th>
-                <th scope="col">创建时间</th>
-                <th scope="col">创建人</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="image in images" :key="image.id" :class="{ 'image-selected': selected.has(image.id) }">
-                <td>
-                  <label class="material-checkbox image-selection">
-                    <input type="checkbox" :checked="selected.has(image.id)" :aria-label="`选择 ${image.name}`" @change="selectImage(image.id, $event)" />
-                  </label>
-                </td>
-                <td>
-                  <button type="button" class="resource-table-thumbnail image-thumb" :aria-label="`预览 ${image.name}`" @click="emit('preview', image.image_url, image.name)">
-                    <img :src="imageUrl(image.image_url)" alt="" loading="lazy" />
-                  </button>
-                </td>
-                <td class="resource-name-cell">{{ image.name }}</td>
-                <td class="resource-time-cell">
-                  <time v-if="image.created_at != null" :datetime="new Date(image.created_at).toISOString()">{{ new Date(image.created_at).toLocaleString() }}</time>
-                  <span v-else>—</span>
-                </td>
-                <td>{{ image.created_by_name || '历史记录缺失' }}</td>
-                <td>
-                  <div v-if="image.can_manage" class="creative-resource-row-actions">
-                    <button type="button" :aria-label="`移动 ${image.name}`" @click="openImageAction('move-images', [image])">移动</button>
-                    <button type="button" class="danger" :aria-label="`删除 ${image.name}`" @click="openDialog({ kind: 'delete-images', ids: [image.id] })">删除</button>
-                  </div>
-                  <span v-else>—</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <CreativeResourcePagination :page-size="pageSize" :total="total" :page="page" :page-count="pageCount"
+        <p v-else-if="!images.length" class="library-empty">{{ creatorId === null ? '当前目录暂无图片。' : '当前创建人暂无图片。' }}</p>
+        <ul v-else class="gallery-grid" role="list" aria-label="创作素材图片">
+          <li v-for="image in images" :key="image.id" class="gallery-card" :class="{ 'image-selected': selected.has(image.id) }">
+            <label class="material-checkbox card-selection">
+              <input type="checkbox" :checked="selected.has(image.id)" :aria-label="`选择 ${image.name}`" @change="selectImage(image.id, $event)" />
+            </label>
+            <button type="button" class="card-preview" :aria-label="`预览 ${image.name}`" @click="emit('preview', image.image_url, image.name)">
+              <img :src="imageUrl(image.image_url)" alt="" loading="lazy" decoding="async" />
+            </button>
+            <div class="card-info">
+              <strong :title="image.name">{{ image.name }}</strong>
+              <small :title="image.created_by_name || undefined">{{ image.created_by_name || '历史记录缺失' }}</small>
+            </div>
+          </li>
+        </ul>
+        <CreativeResourcePagination :page-size="pageSize" :page-sizes="galleryPageSizes" :total="total" :page="page" :page-count="pageCount"
           :busy="galleryLoading || !!galleryError" aria-label="图片分页" @change-page="page = $event" @update:page-size="changePageSize" />
       </template>
       <template v-else>
@@ -761,7 +809,7 @@ watch([currentId, page, pageSize], loadGallery)
           </ul>
         </template>
         <template v-if="dialog.kind === 'import'">
-          <CreativeFolderMultiPicker v-if="!showingImportResults" v-model="destinationIds" :folders="folders" :current-id="currentId" :disabled="busy" />
+          <CreativeFolderMultiPicker v-if="!showingImportResults" v-model="destinationIds" :folders="folders" :current-id="galleryFolderId ?? currentId" :disabled="busy" />
           <p v-else-if="destinationIds.length === 1">目标目录 {{ folderLabel(destinationIds[0]) }}</p>
           <label v-if="!showingImportResults" class="library-file-field">选择图片 <small>JPG、PNG、WebP，单张最大 3 MB</small>
             <input type="file" accept="image/jpeg,image/png,image/webp" multiple :disabled="busy || readingFiles" @change="addFiles" />
@@ -850,8 +898,9 @@ watch([currentId, page, pageSize], loadGallery)
 .tree-root,.tree-folder { width:100%; padding:8px; border-radius:6px; }
 .tree-folder { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .tree-root:hover,.tree-folder:hover,.library-path button:hover { background:var(--erp-surface-subtle); }
-.tree-root[aria-current],.tree-folder[aria-current] { background:var(--erp-surface-subtle); color:var(--erp-text); font-weight:700; }
-.folder-tree,.library-folders,.library-transfers { list-style:none; padding:0; margin:0; }
+.tree-root[aria-current],.tree-folder[aria-current],.tree-folder-context { background:var(--erp-surface-subtle); color:var(--erp-text); font-weight:700; }
+.tree-folder-leaf[aria-current] { background:var(--erp-primary-soft); color:var(--erp-primary-hover); }
+.folder-tree,.library-folders,.gallery-grid,.library-transfers { list-style:none; padding:0; margin:0; }
 .folder-tree { max-height:65vh; overflow:auto; }
 .folder-tree li { display:flex; align-items:center; gap:2px; }
 .branch-toggle,.branch-spacer { flex:0 0 22px; padding:5px; text-align:center; }
@@ -870,18 +919,34 @@ watch([currentId, page, pageSize], loadGallery)
 .library-folders button { display:flex; align-items:center; gap:9px; width:100%; min-height:49px; padding:10px; text-align:left; border:1px solid var(--erp-border); border-radius:9px; background:#fff; color:var(--erp-text); cursor:pointer; }
 .library-folders button:hover { background:var(--erp-surface-subtle); border-color:var(--erp-control-border); }
 .library-folders button span:nth-child(2) { flex:1; overflow-wrap:anywhere; }
+.third-level-folders { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:14px; border-bottom:1px solid var(--erp-border); }
+.third-level-folders li { min-width:0; max-width:100%; }
+.third-level-folders button { display:block; min-height:36px; padding:7px 12px; overflow-wrap:anywhere; }
+.third-level-folders button[aria-pressed='true'] { border-color:var(--erp-primary); background:var(--erp-primary-soft); color:var(--erp-primary-hover); font-weight:700; }
 .folder-icon { position:relative; flex:0 0 20px; height:14px; margin-top:4px; border:1.5px solid var(--erp-primary); border-radius:3px; }
 .folder-icon::before { content:''; position:absolute; top:-5px; left:-1.5px; width:9px; height:4px; border:1.5px solid var(--erp-primary); border-bottom:0; border-radius:3px 3px 0 0; }
 .gallery-toolbar { gap:12px; margin:14px 0 10px; }
+.gallery-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; margin-inline-start:auto; }
+.gallery-controls label { display:flex; align-items:center; gap:6px; min-width:0; white-space:nowrap; }
+.gallery-controls select { width:auto; min-width:0; max-width:170px; min-height:40px; margin:0; padding:0 8px; font-size:13px; }
 .library-empty { margin:20px 0; padding:20px 12px; text-align:center; color:var(--erp-muted); background:var(--erp-surface-subtle); border-radius:9px; }
 .library-feedback,.danger,.transfer-error { color:var(--erp-danger,#ae262d); }
-.creative-materials-table { min-width:720px; }
-.creative-materials-table th:first-child { width:84px; }
-.creative-materials-table th:nth-child(2) { width:92px; }
-.creative-materials-table th:last-child { width:112px; }
-.image-selected { background:var(--erp-primary-soft); }
 .image-selection { justify-content:flex-start; gap:6px; }
-.image-thumb { width:50px; height:64px; cursor:zoom-in; }
+.gallery-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,104px),1fr)); gap:8px; }
+.gallery-card { position:relative; min-width:0; border:1px solid var(--erp-border); border-radius:10px; background:var(--erp-surface); }
+.gallery-card.image-selected { border-color:var(--erp-primary); background:var(--erp-primary-soft); }
+.card-preview { display:block; width:100%; aspect-ratio:1; padding:0; border-radius:9px 9px 0 0; overflow:hidden; background:var(--erp-surface-subtle); cursor:zoom-in; }
+.card-preview img { display:block; width:100%; height:100%; object-fit:contain; }
+.card-selection {
+  position:absolute; inset:8px auto auto 8px; display:grid; place-items:center; width:28px; height:28px;
+  border:1px solid var(--erp-control-border); border-radius:6px; background:var(--erp-surface); cursor:pointer;
+}
+.card-info { display:grid; gap:2px; padding:6px 8px; font-size:13px; }
+.card-info > strong,.card-info > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.card-info > small { color:var(--erp-muted); font-size:12px; }
+.card-preview:focus-visible,.third-level-folders button:focus-visible,.card-selection:focus-within {
+  outline:2px solid var(--erp-primary); outline-offset:2px;
+}
 .library-dialog { width:min(640px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }
 .library-file-field { margin-top:16px; }
 .library-dialog .move-check-feedback { margin:10px 0 0; }

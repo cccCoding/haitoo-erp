@@ -1,8 +1,9 @@
 <script setup lang="ts">
-defineProps<{ total: number; page: number; pageCount: number; busy?: boolean }>()
+withDefaults(defineProps<{ total: number; page: number; pageCount: number; busy?: boolean; pageSizes?: number[] }>(), {
+  pageSizes: () => [20, 50, 100, 500, 1000],
+})
 const pageSize = defineModel<number>('pageSize', { required: true })
 const emit = defineEmits<{ changePage: [page: number] }>()
-const pageSizes = [20, 50, 100, 500, 1000]
 </script>
 
 <template>

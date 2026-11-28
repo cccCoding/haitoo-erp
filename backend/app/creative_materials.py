@@ -1,5 +1,6 @@
 """Three-level company folders and image placements in creative resources."""
 
+from collections import Counter
 from typing import Annotated, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -198,18 +199,28 @@ def delete_folder(folder_id: int, user: User = Depends(company_employee), db: Se
 
 @router.get("/images")
 def list_images(folder_id: PositiveInt, page: int = Query(1, ge=1, le=100_000),
-                page_size: int = Query(48, ge=1, le=MAX_IMAGE_PAGE_SIZE), user: User = Depends(company_employee),
-                db: Session = Depends(get_db)):
+                page_size: int = Query(48, ge=1, le=MAX_IMAGE_PAGE_SIZE),
+                creator_id: Annotated[int | None, Query(ge=1)] = None,
+                user: User = Depends(company_employee), db: Session = Depends(get_db)):
     get_folder(db, user.company_id, folder_id, leaf=True)
-    filters = (CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.folder_id == folder_id)
-    total = db.scalar(select(func.count()).select_from(CreativeMaterialImage).where(*filters))
-    query = (select(CreativeMaterialImage, ImageFile.url, User.name)
-             .join(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id,
-                                   ImageFile.company_id == CreativeMaterialImage.company_id))
-             .outerjoin(User, and_(User.id == CreativeMaterialImage.created_by,
-                                  User.company_id == CreativeMaterialImage.company_id))
-             .where(*filters).order_by(CreativeMaterialImage.id.desc()).offset((page - 1) * page_size).limit(page_size))
-    return {"total": total, "items": [
+    gallery = (select(CreativeMaterialImage, ImageFile.url, User.name)
+               .select_from(CreativeMaterialImage)
+               .join(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id,
+                                     ImageFile.company_id == CreativeMaterialImage.company_id))
+               .outerjoin(User, and_(User.id == CreativeMaterialImage.created_by,
+                                    User.company_id == CreativeMaterialImage.company_id))
+               .where(CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.folder_id == folder_id))
+    creators = db.execute(gallery.with_only_columns(CreativeMaterialImage.created_by, User.name)
+                          .distinct().order_by(User.name, CreativeMaterialImage.created_by)).all()
+    creator_names = Counter(name for _, name in creators)
+    if creator_id is not None:
+        gallery = gallery.where(CreativeMaterialImage.created_by == creator_id)
+    total = db.scalar(gallery.with_only_columns(func.count(CreativeMaterialImage.id)))
+    query = gallery.order_by(CreativeMaterialImage.id.desc()).offset((page - 1) * page_size).limit(page_size)
+    return {"total": total, "creators": [
+        {"id": identity, "name": f"{name or '历史成员'} #{identity}" if not name or creator_names[name] > 1 else name}
+        for identity, name in creators
+    ], "items": [
         {"id": image.id, "name": image.name, "image_url": url, "created_by": image.created_by,
          "created_by_name": creator_name, "created_at": timestamp(image.created_at), "can_manage": can_manage_image(user, image)}
         for image, url, creator_name in db.execute(query)
