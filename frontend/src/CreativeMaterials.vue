@@ -211,9 +211,9 @@ function toggleBranch(id: number) {
   else expanded.value.add(id)
 }
 
-function selectImage(id: number, event: Event) {
-  if ((event.target as HTMLInputElement).checked) selected.value.add(id)
-  else selected.value.delete(id)
+function toggleImageSelection(id: number) {
+  if (selected.value.has(id)) selected.value.delete(id)
+  else selected.value.add(id)
 }
 
 function selectPage(event: Event) {
@@ -726,16 +726,23 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
         <p v-else-if="!images.length" class="library-empty">{{ creatorId === null ? '当前目录暂无图片。' : '当前创建人暂无图片。' }}</p>
         <ul v-else class="gallery-grid" role="list" aria-label="创作素材图片">
           <li v-for="image in images" :key="image.id" class="gallery-card" :class="{ 'image-selected': selected.has(image.id) }">
-            <label class="material-checkbox card-selection">
-              <input type="checkbox" :checked="selected.has(image.id)" :aria-label="`选择 ${image.name}`" @change="selectImage(image.id, $event)" />
-            </label>
-            <button type="button" class="card-preview" :aria-label="`预览 ${image.name}`" @click="emit('preview', image.image_url, image.name)">
-              <img :src="imageUrl(image.image_url)" alt="" loading="lazy" decoding="async" />
+            <button type="button" class="card-select" :aria-label="`选择 ${image.name}`" :aria-pressed="selected.has(image.id)"
+              @click="toggleImageSelection(image.id)">
+              <span class="card-image">
+                <img :src="imageUrl(image.image_url)" alt="" loading="lazy" decoding="async" />
+              </span>
+              <span class="card-info">
+                <strong :title="image.name">{{ image.name }}</strong>
+                <small :title="image.created_by_name || undefined">{{ image.created_by_name || '历史记录缺失' }}</small>
+              </span>
             </button>
-            <div class="card-info">
-              <strong :title="image.name">{{ image.name }}</strong>
-              <small :title="image.created_by_name || undefined">{{ image.created_by_name || '历史记录缺失' }}</small>
-            </div>
+            <button type="button" class="card-preview" title="查看大图" :aria-label="`查看 ${image.name} 大图`"
+              @click="emit('preview', image.image_url, image.name)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4" />
+              </svg>
+            </button>
           </li>
         </ul>
         <CreativeResourcePagination :page-size="pageSize" :page-sizes="galleryPageSizes" :total="total" :page="page" :page-count="pageCount"
@@ -932,19 +939,25 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
 .library-empty { margin:20px 0; padding:20px 12px; text-align:center; color:var(--erp-muted); background:var(--erp-surface-subtle); border-radius:9px; }
 .library-feedback,.danger,.transfer-error { color:var(--erp-danger,#ae262d); }
 .image-selection { justify-content:flex-start; gap:6px; }
-.gallery-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,104px),1fr)); gap:8px; }
+.gallery-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,88px),1fr)); gap:8px; }
 .gallery-card { position:relative; min-width:0; border:1px solid var(--erp-border); border-radius:10px; background:var(--erp-surface); }
+.gallery-card:hover { border-color:var(--erp-primary-border); }
 .gallery-card.image-selected { border-color:var(--erp-primary); background:var(--erp-primary-soft); }
-.card-preview { display:block; width:100%; aspect-ratio:1; padding:0; border-radius:9px 9px 0 0; overflow:hidden; background:var(--erp-surface-subtle); cursor:zoom-in; }
-.card-preview img { display:block; width:100%; height:100%; object-fit:contain; }
-.card-selection {
-  position:absolute; inset:8px auto auto 8px; display:grid; place-items:center; width:28px; height:28px;
-  border:1px solid var(--erp-control-border); border-radius:6px; background:var(--erp-surface); cursor:pointer;
+.card-select {
+  display:flex; flex-direction:column; width:100%; height:100%; padding:0; border:0; border-radius:9px;
+  background:transparent; color:inherit; text-align:start; cursor:pointer;
 }
-.card-info { display:grid; gap:2px; padding:6px 8px; font-size:13px; }
+.card-image { display:block; width:100%; aspect-ratio:1; border-radius:9px 9px 0 0; overflow:hidden; background:var(--erp-surface-subtle); }
+.card-image img { display:block; width:100%; height:100%; object-fit:contain; }
+.card-preview {
+  position:absolute; inset:6px 6px auto auto; display:grid; place-items:center; width:28px; height:28px; padding:0;
+  border:1px solid var(--erp-control-border); border-radius:6px; background:var(--erp-surface); color:var(--erp-text-secondary); cursor:zoom-in;
+}
+.card-preview:hover { background:var(--erp-primary-soft); color:var(--erp-primary-hover); }
+.card-info { display:grid; gap:2px; width:100%; padding:6px 8px; font-size:13px; }
 .card-info > strong,.card-info > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .card-info > small { color:var(--erp-muted); font-size:12px; }
-.card-preview:focus-visible,.third-level-folders button:focus-visible,.card-selection:focus-within {
+.card-preview:focus-visible,.third-level-folders button:focus-visible,.card-select:focus-visible {
   outline:2px solid var(--erp-primary); outline-offset:2px;
 }
 .library-dialog { width:min(640px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }
