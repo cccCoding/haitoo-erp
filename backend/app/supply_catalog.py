@@ -19,12 +19,12 @@ from .ai_providers import DEEPSEEK_TITLE_MODEL
 from .credentials import decrypt_secret, encrypt_secret
 from .database import get_db
 from .models import (Company, MaterialAsset, OperatorGroup, ProductTemplate, Role, SupplyAgent, SupplyAudit,
-                     SupplyJob, SupplyJobMaterial, SupplyStrategy, SupplyTemplateCount, SupplyUserExhaustedCount,
-                     TemplateGroup, TiktokCategoryCatalog, User)
+                     SupplyJob, SupplyJobMaterial, SupplyStrategy, SupplyTemplateCount, TemplateGroup,
+                     TiktokCategoryCatalog, User)
 from .security import current_user, hash_password
 from .tiktok_export import catalog_listing_options
 from .supply_accounts import add_calendar_months, as_utc_naive, supply_user_is_expired
-from .supply_quota import QUOTA_VERSION, SKU_USE_LIMIT, allocate_links, sku_use_counts
+from .supply_quota import INSUFFICIENT_MATERIALS, QUOTA_VERSION, SKU_USE_LIMIT, allocate_links, sku_use_counts
 from .supply_common import (ACTIVE_STATES, audit, cancel_user_jobs,
     digest, eligible_materials, is_manager, job_filename, job_payload,
     lock_company, now, require_admin, require_manager, sizes, template_snapshot,
@@ -364,19 +364,16 @@ def template_groups(user=Depends(supply_actor), db: Session = Depends(get_db)):
 
 @router.get("/templates")
 def templates(user=Depends(supply_actor), db: Session = Depends(get_db)):
-    query = select(ProductTemplate, SupplyTemplateCount.material_count, SupplyTemplateCount.updated_at,
-        SupplyUserExhaustedCount.exhausted_count).outerjoin(SupplyTemplateCount,
+    query = select(ProductTemplate, SupplyTemplateCount.material_count, SupplyTemplateCount.updated_at).outerjoin(
+        SupplyTemplateCount,
             (SupplyTemplateCount.company_id == ProductTemplate.company_id)
-            & (SupplyTemplateCount.template_id == ProductTemplate.id)).outerjoin(SupplyUserExhaustedCount,
-                (SupplyUserExhaustedCount.company_id == ProductTemplate.company_id)
-                & (SupplyUserExhaustedCount.template_id == ProductTemplate.id)
-                & (SupplyUserExhaustedCount.user_id == user.id)).where(ProductTemplate.company_id == user.company_id)
+            & (SupplyTemplateCount.template_id == ProductTemplate.id)).where(ProductTemplate.company_id == user.company_id)
     if not is_manager(user):
         query = query.where(ProductTemplate.supply_public.is_(True))
     groups = {group.id: group.name for group in db.scalars(select(TemplateGroup).where(
         or_(TemplateGroup.company_id == user.company_id, TemplateGroup.is_platform.is_(True)))).all()}
     items = []
-    for item, material_count, updated_at, exhausted_count in db.execute(query.order_by(ProductTemplate.id)).all():
+    for item, material_count, updated_at in db.execute(query.order_by(ProductTemplate.id)).all():
         snapshot = template_snapshot(item)
         items.append({"id": item.id, "name": item.name, "cover_url": item.cover_url,
             "group_id": item.group_id if item.group_id in groups else None, "group_name": groups.get(item.group_id),
@@ -384,7 +381,6 @@ def templates(user=Depends(supply_actor), db: Session = Depends(get_db)):
             "title_engine": "v2",
             "supply_fallback_title": item.supply_fallback_title if is_manager(user) else None,
             "sizes": sizes(snapshot), "material_count": material_count,
-            "my_available_count": max(0, material_count - (exhausted_count or 0)) if material_count is not None else None,
             "counts_updated_at": timestamp(updated_at)})
     return items
 
@@ -588,9 +584,10 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
     parameters.setdefault("infringement_filter", "include")
     parameters.setdefault("title_site", "MY")
     template, catalog, snapshot, rows = validate_strategy(db, user, parameters)
-    title_snapshot = supply_title_snapshot(db, user.company_id, snapshot, parameters['title_site'])
     version = template_version(snapshot)
     candidates = eligible_materials(db, user.company_id, template.id, version, parameters["infringement_filter"])
+    if not candidates:
+        raise HTTPException(400, "当前模板没有符合筛选条件的上架素材")
     from .supply_worker import style_sample
     seed = secrets.token_hex(16)
     used = sku_use_counts(db, user.company_id, user.id, [item["sku"] for item in candidates])
@@ -598,7 +595,11 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
         links = allocate_links(candidates, parameters["sku_count"], parameters["link_count"], seed, used,
                                sample=style_sample)
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        detail = str(exc)
+        if detail == INSUFFICIENT_MATERIALS:
+            detail = "当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材"
+        raise HTTPException(400, detail) from exc
+    title_snapshot = supply_title_snapshot(db, user.company_id, snapshot, parameters['title_site'])
     agent = db.get(SupplyAgent, actor.supply_agent_id) if actor.role == Role.SUPPLY_USER else None
     if actor.role == Role.SUPPLY_USER and (not agent or agent.company_id != actor.company_id):
         raise HTTPException(400, "货盘账号缺少有效代理，请联系公司管理员")

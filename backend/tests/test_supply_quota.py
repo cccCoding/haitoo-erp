@@ -5,6 +5,7 @@ import unittest
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations
+from unittest.mock import patch
 
 from sqlalchemy import select
 
@@ -110,6 +111,18 @@ class SupplyQuotaApiTests(SupplyFixture, unittest.TestCase):
         super().setUp()
         self.configure_supply_titles()
 
+    def assert_submission_rejected(self, strategy, key, detail):
+        with self.sessions() as db:
+            before = (db.query(SupplyJob).count(), db.query(SupplyAudit).count())
+        with patch('app.supply_catalog.supply_title_snapshot') as title_snapshot:
+            response = self.request('POST', '/supply/jobs', uid=4,
+                json={'strategy_id': strategy, 'idempotency_key': key})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()['detail'], detail)
+        title_snapshot.assert_not_called()
+        with self.sessions() as db:
+            self.assertEqual((db.query(SupplyJob).count(), db.query(SupplyAudit).count()), before)
+
     def history(self, *, uid=4, sku='SOURCE001', count=3, state='completed', successful=True,
                 company_id=1, material_id=1, link_index=0):
         with self.sessions() as db:
@@ -145,17 +158,23 @@ class SupplyQuotaApiTests(SupplyFixture, unittest.TestCase):
         # 20 个 SKU 原有 60 次容量，耗掉 12 次后不足一批 50 次。
         for index in range(1, 5):
             self.history(sku=f'SOURCE{index:03d}', material_id=index)
-        strategy = self.create_strategy()
-        with self.sessions() as db:
-            before_jobs, before_audits = db.query(SupplyJob).count(), db.query(SupplyAudit).count()
-        response = self.request('POST', '/supply/jobs', uid=4,
-            json={'strategy_id': strategy, 'idempotency_key': 'insufficient-quota'})
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn('减少链接数量或补充素材', response.json()['detail'])
-        with self.sessions() as db:
-            self.assertEqual(db.query(SupplyJob).count(), before_jobs)
-            self.assertEqual(db.query(SupplyAudit).count(), before_audits)
+        self.assert_submission_rejected(self.create_strategy(), 'insufficient-quota',
+            '当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材')
         self.assertIsInstance(self.submit(uid=7), int)
+
+    def test_submit_rejects_strategy_without_materials_matching_the_filter(self):
+        strategy = self.create_strategy(infringement_filter='only')
+        self.assert_submission_rejected(strategy, 'no-matching-materials',
+            '当前模板没有符合筛选条件的上架素材')
+
+    def test_submit_rejects_enough_sku_quota_that_cannot_form_distinct_image_groups(self):
+        # 20 个 SKU 有 60 次额度，但相同的图片无法组成每组 5 个不同素材。
+        strategy = self.create_strategy()
+        with self.sessions.begin() as db:
+            for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
+                asset.url, asset.image_file_id = 'https://img.example/1.png', None
+        self.assert_submission_rejected(strategy, 'duplicate-images',
+            '当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材')
 
     def test_sku_counts_survive_material_deletion_reimport_template_and_file_changes(self):
         self.history(uid=2, count=4)

@@ -663,10 +663,9 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
                     <img :src="imageUrl(item.cover_url)" :alt="item.name" loading="lazy"/>
                   </button>
                   <span v-else>暂无模板图片</span>
-                  <div class="supply-template-counts" :title="`统计更新：${supplyTime(item.counts_updated_at)}。包含侵权素材，我的可用为累计使用未满 3 次的素材条数。`">
+                  <div class="supply-template-counts" :title="item.counts_updated_at != null ? `统计更新于 ${supplyTime(item.counts_updated_at)}。包含侵权素材，生成时按策略筛选。` : undefined">
                     <template v-if="item.counts_updated_at != null">
-                      <span>素材总数 <strong>{{item.material_count}}</strong></span>
-                      <span>我的可用 <strong>{{item.my_available_count}}</strong></span>
+                      <span>上架素材数 <strong>{{item.material_count}}</strong></span>
                       <small v-if="templateClock - item.counts_updated_at > 600000">待更新</small>
                     </template>
                     <span v-else>统计中</span>

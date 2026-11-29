@@ -3,13 +3,11 @@ import logging
 import time
 from datetime import datetime
 
-from sqlalchemy import delete, func, insert, select, text
+from sqlalchemy import and_, delete, func, insert, select, text
 from sqlalchemy.orm import Session
 
 from .database import engine
-from .models import (Company, MaterialAsset, ProductTemplate, SupplyJob,
-                     SupplyJobMaterial, SupplyTemplateCount, SupplyUserExhaustedCount)
-from .supply_quota import SKU_USE_LIMIT
+from .models import Company, MaterialAsset, ProductTemplate, SupplyTemplateCount
 
 logger = logging.getLogger(__name__)
 REFRESH_SECONDS = 300
@@ -17,48 +15,20 @@ LOCK_NAME = "haitoo_supply_template_counts"
 
 
 def refresh_company(db, company_id):
-    """调用方提供同一读取快照和事务，两张汇总表一起替换。"""
+    """在调用方的事务内替换该公司的模板素材数量快照。"""
     started_at = datetime.utcnow()
-    # 生成快照会 strip SKU，历史额度也保存去空白后的 SKU。
-    if db.get_bind().dialect.name == "sqlite":
-        whitespace = (" \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
-                      "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-                      "\u2028\u2029\u202f\u205f\u3000")
-        sku = func.trim(MaterialAsset.sku, whitespace)
-    else:
-        sku = func.regexp_replace(MaterialAsset.sku, r"^\s+|\s+$", "")
-    eligible = select(MaterialAsset.template_id, sku.label("sku")).join(
-        ProductTemplate, ProductTemplate.id == MaterialAsset.template_id).where(
-            MaterialAsset.company_id == company_id, ProductTemplate.company_id == company_id,
+    totals = db.execute(select(ProductTemplate.id, func.count(MaterialAsset.id)).outerjoin(
+        MaterialAsset, and_(
+            MaterialAsset.template_id == ProductTemplate.id,
+            MaterialAsset.company_id == ProductTemplate.company_id,
             MaterialAsset.supply_listed.is_(True),
-            MaterialAsset.sku.regexp_match(r"\S"), MaterialAsset.url.regexp_match(r"\S")).subquery()
-    totals = db.execute(select(ProductTemplate.id, func.count(eligible.c.template_id)).outerjoin(
-        eligible, eligible.c.template_id == ProductTemplate.id).where(
-            ProductTemplate.company_id == company_id).group_by(ProductTemplate.id)).all()
+            MaterialAsset.sku.regexp_match(r"\S"), MaterialAsset.url.regexp_match(r"\S"),
+        )).where(ProductTemplate.company_id == company_id).group_by(ProductTemplate.id)).all()
 
-    # 与 sku_use_counts 一致，按最终成功链接去重，永久使用历史 SKU。
-    links = select(SupplyJob.user_id, SupplyJobMaterial.sku,
-        SupplyJobMaterial.job_id, SupplyJobMaterial.link_index).join(
-            SupplyJob, SupplyJob.id == SupplyJobMaterial.job_id).where(
-                SupplyJob.company_id == company_id, SupplyJobMaterial.company_id == company_id,
-                SupplyJob.state == "completed", SupplyJobMaterial.successful.is_(True),
-                SupplyJobMaterial.link_index >= 0).distinct().subquery()
-    exhausted = select(links.c.user_id, links.c.sku).group_by(
-        links.c.user_id, links.c.sku).having(func.count() >= SKU_USE_LIMIT).subquery()
-    counts = db.execute(select(exhausted.c.user_id, eligible.c.template_id, func.count()).join(
-        eligible, eligible.c.sku == exhausted.c.sku).group_by(
-            exhausted.c.user_id, eligible.c.template_id)).all()
-
-    for model in (SupplyUserExhaustedCount, SupplyTemplateCount):
-        db.execute(delete(model).where(model.company_id == company_id))
+    db.execute(delete(SupplyTemplateCount).where(SupplyTemplateCount.company_id == company_id))
     if totals:
         db.execute(insert(SupplyTemplateCount), [dict(company_id=company_id, template_id=template_id,
             material_count=count, updated_at=started_at) for template_id, count in totals])
-    # 分块写入，避免大公司账号较多时生成过大的单次请求。
-    for offset in range(0, len(counts), 1000):
-        db.execute(insert(SupplyUserExhaustedCount), [dict(company_id=company_id,
-            user_id=user_id, template_id=template_id, exhausted_count=count)
-            for user_id, template_id, count in counts[offset:offset + 1000]])
 
 
 def run_cycle(bind=engine):

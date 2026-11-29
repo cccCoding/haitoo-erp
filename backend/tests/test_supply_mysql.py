@@ -127,7 +127,7 @@ class SupplyMysqlTests(unittest.TestCase):
                     submit_job(JobInput(strategy_id=strategy_id, idempotency_key='quota-after-completion'),
                                db.get(User, self.user_ids[0]), db)
                 self.assertEqual(failure.exception.status_code, 400)
-                self.assertIn('剩余素材额度不足', failure.exception.detail)
+                self.assertIn('剩余素材不足以生成所需链接', failure.exception.detail)
 
     def test_statistics_with_large_snapshots_and_small_sort_buffer(self):
         from app.supply_catalog import statistics
