@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+from time import monotonic
 
 from sqlalchemy import delete, exists, func, or_, select, update
 
@@ -12,6 +13,8 @@ from app.supply_cutover import assert_supply_cutover_ready
 
 
 TERMINAL_STATES = ("completed", "failed", "cancelled")
+CANDIDATE_BATCH_SIZE = 10_000
+PROGRESS_INTERVAL = 5
 OBSOLETE_JOB_PATHS = ("$.candidates", "$.title_profile", "$.catalog_options", "$.seed", "$.template_version",
                       "$.expected_rows", "$.internal_usage")
 OBSOLETE_MATRIX_KEYS = {"candidates", "category_blob", "title_snapshot", "catalog_options", "template",
@@ -57,16 +60,59 @@ def _invalidate_old_previews(db, rows, *, apply):
     return len(identities)
 
 
-def _batches(session_factory, query, batch_size, *, apply, action):
+def _batches(session_factory, query, batch_size, *, apply, action, label):
+    operation = "清理" if apply else "预览"
+    print(f"正在{operation}{label}", flush=True)
     cursor = total = 0
+    checked = 0
+    last_report = monotonic()
     while True:
         with session_factory.begin() as db:
             rows = db.execute(query.where(query.selected_columns.id > cursor)
                               .order_by(query.selected_columns.id).limit(batch_size)).all()
             if not rows:
-                return total
+                break
             cursor = rows[-1].id
             total += action(db, rows, apply=apply)
+        checked += len(rows)
+        at = monotonic()
+        if at - last_report >= PROGRESS_INTERVAL:
+            print(f"{label}已检查 {checked:,} 条，{operation}范围 {total:,} 条", flush=True)
+            last_report = at
+    print(f"{label}{operation}完成：{total:,} 条", flush=True)
+    return total
+
+
+def _delete_candidate_links(session_factory, materials, candidate, total, batch_size):
+    if not total:
+        return 0
+    print(f"开始删除旧候选关联，每批最多扫描 {batch_size:,} 行", flush=True)
+    started = last_report = monotonic()
+    cursor = deleted = 0
+    while deleted < total:
+        # 先用主键划分扫描范围，只把批次上界传回客户端。
+        batch = (select(materials.c.id).where(materials.c.id > cursor)
+                 .order_by(materials.c.id).limit(batch_size).subquery())
+        with session_factory.begin() as db:
+            end = db.scalar(select(func.max(batch.c.id)))
+            if end is None:
+                break
+            removed = db.execute(delete(materials).where(
+                materials.c.id > cursor, materials.c.id <= end, *candidate)).rowcount
+        first_batch = cursor == 0
+        cursor = end
+        deleted += removed
+        at = monotonic()
+        if first_batch or deleted >= total or at - last_report >= PROGRESS_INTERVAL:
+            elapsed = at - started
+            rate = deleted / elapsed if elapsed > 0 else 0
+            eta = f"{max(total - deleted, 0) / rate:,.0f} 秒" if rate else "计算中"
+            print(f"旧候选关联已提交 {deleted:,}/{total:,} 条（{deleted / total:.1%}），"
+                  f"平均 {rate:,.0f} 条/秒，预计剩余 {eta}", flush=True)
+            last_report = at
+    if deleted != total:
+        raise RuntimeError(f"旧候选关联预计清理 {total:,} 条，实际已清理 {deleted:,} 条，请保持停写并核对")
+    return deleted
 
 
 def _usage_digest(db):
@@ -84,11 +130,12 @@ def _usage_digest(db):
     return db.scalar(select(func.count()).select_from(materials).where(materials.c.successful.is_(True))), checksum.digest()
 
 
-def cutover(session_factory, *, apply=False, batch_size=20):
+def cutover(session_factory, *, apply=False, batch_size=20, candidate_batch_size=CANDIDATE_BATCH_SIZE):
     jobs, materials = SupplyJob.__table__, SupplyJobMaterial.__table__
     terminal = jobs.c.state.in_(TERMINAL_STATES)
     candidate = (materials.c.successful.is_(False), materials.c.link_index == -1,
                  materials.c.job_id.in_(select(jobs.c.id).where(terminal)))
+    print("正在检查旧任务、成功素材 SKU 和待清理数量", flush=True)
     with session_factory() as db:
         assert_supply_cutover_ready(db.connection())
         missing_sku = db.scalar(select(materials.c.job_id).where(materials.c.successful.is_(True),
@@ -96,33 +143,32 @@ def cutover(session_factory, *, apply=False, batch_size=20):
         if missing_sku is not None:
             raise RuntimeError(f"货盘任务 #{missing_sku} 的成功素材缺少 SKU，请先修复历史回填")
         candidate_count = db.scalar(select(func.count()).select_from(materials).where(*candidate))
-        before = _usage_digest(db) if apply else None
-
-    print(f"待清理的旧候选关联：{candidate_count}", flush=True)
-
-    def delete_candidates(db, rows, *, apply):
-        return db.execute(delete(materials).where(materials.c.id.in_([row.id for row in rows]),
-                                                 *candidate)).rowcount
+        print(f"待清理的旧候选关联：{candidate_count}", flush=True)
+        if apply:
+            print("正在记录清理前的成功素材和 SKU 额度校验值", flush=True)
+            before = _usage_digest(db)
 
     counts = {
         "jobs": _batches(session_factory, select(jobs.c.id, jobs.c.checkpoint,
             or_(*(func.json_extract(jobs.c.snapshot, path).is_not(None) for path in OBSOLETE_JOB_PATHS))
             .label("snapshot_dirty")).where(terminal),
-                         batch_size, apply=apply, action=_cutover_cleanup_rows),
+                         batch_size, apply=apply, action=_cutover_cleanup_rows, label="货盘快照"),
         "matrix_runs": _batches(session_factory, select(MatrixRun.id, MatrixRun.frozen).where(
             MatrixRun.status.in_(("succeeded", "partial_success", "failed", "cancelled")),
             func.json_extract(MatrixRun.frozen, '$.strategies').is_not(None)),
-            batch_size, apply=apply, action=_clean_matrix_rows),
+            batch_size, apply=apply, action=_clean_matrix_rows, label="矩阵运行快照"),
         "matrix_previews": _batches(session_factory, select(MatrixPreview.id, MatrixPreview.payload).where(
             func.json_extract(MatrixPreview.payload, '$.strategies').is_not(None)),
-            batch_size, apply=apply, action=_invalidate_old_previews),
-        "candidate_links": _batches(session_factory, select(materials.c.id).where(*candidate),
-                                   1000, apply=True, action=delete_candidates) if apply else candidate_count,
+            batch_size, apply=apply, action=_invalidate_old_previews, label="矩阵旧预览"),
+        "candidate_links": _delete_candidate_links(session_factory, materials, candidate,
+            candidate_count, candidate_batch_size) if apply else candidate_count,
     }
     if apply:
+        print("正在核对清理后的成功素材和 SKU 额度", flush=True)
         with session_factory() as db:
             if _usage_digest(db) != before:
                 raise RuntimeError("成功素材行数或 SKU 额度统计发生变化，请保持停写并核对")
+        print("成功素材和 SKU 额度校验通过", flush=True)
     print(f"{'已清理' if apply else '待清理'}：货盘 {counts['jobs']}，矩阵运行 {counts['matrix_runs']}，"
           f"旧预览 {counts['matrix_previews']}，候选关联 {counts['candidate_links']}", flush=True)
     return counts
@@ -186,6 +232,8 @@ def main():
     parser.add_argument("--cutover", action="store_true", help="停写且旧任务结束后，清理实时取数发布前的旧数据")
     parser.add_argument("--apply", action="store_true", help="提交清理，默认只预览")
     parser.add_argument("--batch-size", type=positive_int, default=20, help="每个事务最多处理的任务数，默认 20")
+    parser.add_argument("--candidate-batch-size", type=positive_int, default=CANDIDATE_BATCH_SIZE,
+                        help="--cutover 每个候选关联删除批次最多扫描的行数，默认 10000")
     parser.add_argument("--max-jobs", type=positive_int, help="限制本次清理的任务数")
     args = parser.parse_args()
     if engine.dialect.name not in {"mysql", "mariadb"}:
@@ -195,7 +243,8 @@ def main():
 
     try:
         if args.cutover:
-            cutover(SessionLocal, apply=args.apply, batch_size=args.batch_size)
+            cutover(SessionLocal, apply=args.apply, batch_size=args.batch_size,
+                    candidate_batch_size=args.candidate_batch_size)
         else:
             cleanup(SessionLocal, apply=args.apply, batch_size=args.batch_size, max_jobs=args.max_jobs)
     except RuntimeError as exc:

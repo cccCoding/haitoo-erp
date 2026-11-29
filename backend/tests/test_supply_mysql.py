@@ -147,6 +147,8 @@ class SupplyMysqlTests(unittest.TestCase):
 
     def test_00_cutover_replays_legacy_history(self):
         from alembic import command
+        from contextlib import redirect_stdout
+        from io import StringIO
         from sqlalchemy import MetaData, Table
         from app.hub_v5.models import MatrixItem, MatrixPreview, MatrixRun
         from app.schema_version import alembic_config
@@ -174,7 +176,9 @@ class SupplyMysqlTests(unittest.TestCase):
                  "expires": now() + timedelta(days=1), "id": identity})
             connection.execute(text("""INSERT INTO supply_job_materials
                 (company_id,job_id,material_id,sku,version_hash,link_index,successful)
-                VALUES (:company,:job,1,'S1','a',-1,0), (:company,:job,1,'S1','a',0,1)"""),
+                VALUES (:company,:job,1,'S1','a',0,1), (:company,:job,2,'S2','a',0,0),
+                       (:company,:job,1,'S1','a',-1,0), (:company,:job+1000000,3,'S3','a',-1,0),
+                       (:company,:job,4,'S4','a',-1,0)"""),
                 {"company": self.company_id, "job": identity})
             payload = {"config": {"tasks": ["listing.catalog"]}, "strategies": {"MY": {
                 "strategy_id": 1, "name": "旧策略", "parameters": {"template_id": 1},
@@ -199,9 +203,13 @@ class SupplyMysqlTests(unittest.TestCase):
         with self.sessions.begin() as db:
             db.get(MatrixItem, item).result = {"listing": {"accepted": [0]}}
 
-        expected = {"jobs": 1, "matrix_runs": 1, "matrix_previews": 1, "candidate_links": 1}
+        expected = {"jobs": 1, "matrix_runs": 1, "matrix_previews": 1, "candidate_links": 2}
         self.assertEqual(cutover(self.sessions), expected)
-        self.assertEqual(cutover(self.sessions, apply=True, batch_size=1), expected)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cutover(self.sessions, apply=True, batch_size=1, candidate_batch_size=2), expected)
+        self.assertIn("旧候选关联已提交 0/2 条", output.getvalue())
+        self.assertIn("旧候选关联已提交 2/2 条（100.0%）", output.getvalue())
         self.assertTrue(all(value == 0 for value in cutover(self.sessions).values()))
         with self.engine.begin() as connection:
             command.upgrade(alembic_config(connection), "head")
@@ -213,6 +221,9 @@ class SupplyMysqlTests(unittest.TestCase):
             self.assertEqual(job.snapshot, {"strategy": {"name": "原策略", "link_count": 1}})
             self.assertEqual(job.checkpoint["links"], [{"index": 0}])
             self.assertEqual(sku_use_counts(db, self.company_id, self.user_ids[0], ["S1"]), {"S1": 1})
+            materials = db.execute(select(SupplyJobMaterial.sku, SupplyJobMaterial.successful).where(
+                SupplyJobMaterial.company_id == self.company_id).order_by(SupplyJobMaterial.id)).all()
+            self.assertEqual(materials, [("S1", True), ("S2", False), ("S3", False)])
             strategy = db.get(MatrixRun, run).frozen["strategies"]["MY"]
             self.assertEqual(set(strategy), {"strategy_id", "name", "parameters"})
             self.assertEqual(db.get(MatrixItem, item).result["listing"]["accepted"], [0])
