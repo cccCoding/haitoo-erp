@@ -11,7 +11,7 @@ from ..supply_files import read_supply_export
 from ..supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
 from . import permissions
 from .models import MatrixAllocation, MatrixItem, MatrixRun, MatrixEnvironment
-from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
+from .service import enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
 
 
 def combination_hash(template_id, materials):
@@ -52,16 +52,7 @@ def manual_confirmation(db,item,evidence):
     return bool(rejected)
 
 
-def enqueue(db, item, run):
-    guard(db, item.company_id); enabled(db, item.company_id, True)
-    owner = db.get(User, run.owner_id)
-    permissions.require_tasks(db,owner,run.frozen["config"]["tasks"])
-    if not user_can_run(owner, db.get(Company, run.company_id)): fail("任务所有者不可用", 403)
-    supply_agent = db.get(SupplyAgent, owner.supply_agent_id) if owner.role == Role.SUPPLY_USER and owner.supply_agent_id else None
-    if owner.role == Role.SUPPLY_USER and (not supply_agent or supply_agent.company_id != owner.company_id):
-        fail("货盘账号缺少有效代理，请联系公司管理员", 422)
-    if not item.shop_id: fail("请先关联本次执行环境")
-    if item.supply_job_id: return db.get(SupplyJob, item.supply_job_id)
+def enqueue(db, item, run, owner, supply_agent):
     if db.scalar(select(SupplyJob.id).where(SupplyJob.company_id == item.company_id, SupplyJob.user_id == run.owner_id, SupplyJob.state.in_(ACTIVE_STATES))):
         item.stage = "waiting_supply"
         return None
@@ -70,6 +61,7 @@ def enqueue(db, item, run):
     if earlier:
         item.stage = "waiting_supply"
         return None
+    db.refresh(run, ["frozen"])
     frozen = run.frozen["strategies"][profile_key(frozen_target(run, item))]
     params, candidates = copy.deepcopy(frozen["parameters"]), frozen["candidates"]
     params.setdefault("title_site", "MY")
@@ -125,24 +117,46 @@ def enqueue(db, item, run):
 
 
 def prepare(db, agent, item_id, payload):
-    item, attempt, run = checked_attempt(db, agent, item_id, payload)
-    if "listing.catalog" not in run.frozen["config"]["tasks"]: fail("任务不含自动上品")
+    item, attempt, run = checked_attempt(db, agent, item_id, payload, load_frozen=False)
+    company_id, tasks = db.execute(select(MatrixRun.company_id, MatrixRun.frozen["config"]["tasks"].label("tasks"))
+        .where(MatrixRun.id == run.id)).one()
+    owner = db.get(User, run.owner_id)
+    permissions.require_tasks(db, owner, tasks)
+    if "listing.catalog" not in tasks: fail("任务不含自动上品")
     if run.stop_requested: fail("任务已请求停止")
-    job = enqueue(db, item, run)
+    enabled(db, item.company_id, True)
+    if not user_can_run(owner, db.get(Company, company_id)): fail("任务所有者不可用", 403)
+    supply_agent = db.get(SupplyAgent, owner.supply_agent_id) if owner.role == Role.SUPPLY_USER and owner.supply_agent_id else None
+    if owner.role == Role.SUPPLY_USER and (not supply_agent or supply_agent.company_id != owner.company_id):
+        fail("货盘账号缺少有效代理，请联系公司管理员", 422)
+    if not item.shop_id: fail("请先关联本次执行环境")
+
+    if item.supply_job_id:
+        job = db.execute(select(SupplyJob.id, SupplyJob.state, SupplyJob.progress, SupplyJob.error)
+            .where(SupplyJob.id == item.supply_job_id)).one_or_none()
+    else:
+        job = enqueue(db, item, run, owner, supply_agent)
     if not job:
         db.commit(); return {"status": "waiting_supply"}
     if job.state != "completed":
         if job.state in {"failed", "cancelled"}: fail(job.error or "货盘生成失败", 422)
-        db.commit(); return {"status": job.state, "job_id": job.id, "progress": job.progress}
-    if not job.output_expires_at or job.output_expires_at <= utcnow(): fail("货盘文件已过期，请创建新运行", 410)
-    if job.output_size > 20 * 1024 * 1024: fail("货盘表格超过20MB", 413)
+        response = {"status": job.state, "job_id": job.id, "progress": job.progress}
+        db.commit()
+        return response
+
+    export = db.execute(select(SupplyJob.template_id, SupplyJob.output_sha256, SupplyJob.output_size,
+        SupplyJob.output_expires_at, SupplyJob.snapshot["template"]["name"].as_string().label("template_name"),
+        SupplyJob.snapshot["strategy"]["link_count"].as_integer().label("link_count"))
+        .where(SupplyJob.id == job.id)).one()
+    if not export.output_expires_at or export.output_expires_at <= utcnow(): fail("货盘文件已过期，请创建新运行", 410)
+    if export.output_size > 20 * 1024 * 1024: fail("货盘表格超过20MB", 413)
     if not item.upload_task_id:
         env = db.get(MatrixEnvironment, item.environment_id)
         task = HubUploadTask(company_id=item.company_id, created_by=run.owner_id, agent_id=agent.id, source_kind="supply",
             matrix_item_id=item.id, supply_job_id=job.id, environment_name=env.name, container_code=env.container_code,
-            template_id=job.template_id, template_name=job.snapshot["template"]["name"],
-            export_filename=f"TK矩阵_{item.id}.xlsx", export_sha256=job.output_sha256, export_size=job.output_size,
-            export_expires_at=job.output_expires_at, parameters={"source": "supply", "link_count": job.snapshot["strategy"]["link_count"]},
+            template_id=export.template_id, template_name=export.template_name,
+            export_filename=f"TK矩阵_{item.id}.xlsx", export_sha256=export.output_sha256, export_size=export.output_size,
+            export_expires_at=export.output_expires_at, parameters={"source": "supply", "link_count": export.link_count},
             status="running", stage="file_ready", claim_token=payload.claim_token, lease_expires_at=attempt.lease_until)
         db.add(task); db.flush()
         legacy_attempt = HubUploadAttempt(task_id=task.id, agent_id=agent.id, container_code=env.container_code, environment_name=env.name, number=1)
@@ -160,9 +174,10 @@ def prepare(db, agent, item_id, payload):
         db.add(legacy_attempt); db.flush(); task.attempt_id = legacy_attempt.id
     task.status, task.claim_token, task.lease_expires_at = "running", payload.claim_token, attempt.lease_until
     item.stage = "file_ready"
+    response = {"status": "ready", "filename": task.export_filename, "sha256": task.export_sha256, "size": task.export_size,
+        "expires_at": task.export_expires_at, "expected_count": export.link_count}
     db.commit()
-    return {"status": "ready", "filename": task.export_filename, "sha256": task.export_sha256, "size": task.export_size,
-        "expires_at": task.export_expires_at, "expected_count": job.snapshot["strategy"]["link_count"]}
+    return response
 
 
 def download(db, agent, item_id, payload):

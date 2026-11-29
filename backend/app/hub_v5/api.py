@@ -605,7 +605,7 @@ def renew(identity: int, payload: AttemptInput, agent=Depends(agent_auth), db=De
 
 @router.post("/agent/items/{identity}/events")
 def append_event(identity:int,payload:EventInput,agent=Depends(agent_auth),db=Depends(get_db)):
-    item,attempt,run=s.checked_attempt(db,agent,identity,payload)
+    item, _, _ = s.checked_attempt(db, agent, identity, payload, load_frozen=False)
     s.event(db,item,"progress",{"stage":payload.stage,"message":payload.message},payload.source_id)
     item.stage=payload.stage; db.commit(); return {"persisted":True}
 
@@ -624,8 +624,6 @@ def bind_environment_target(identity:int,payload:EnvironmentTargetInput,agent=De
 
 @router.post("/agent/items/{identity}/listing-preparations")
 def prepare(identity:int,payload:AttemptInput,agent=Depends(agent_auth),db=Depends(get_db)):
-    item,attempt,run=s.checked_attempt(db,agent,identity,payload)
-    permissions.require_tasks(db,db.get(User,agent.user_id),run.frozen["config"]["tasks"])
     return listing.prepare(db,agent,identity,payload)
 
 

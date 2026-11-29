@@ -1308,12 +1308,25 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}?item_id=999999").status_code,404)
 
     def test_progress_idempotency_keeps_server_item_attribution(self):
+        from sqlalchemy import event
+
         run,_=self.make_run();item,creds=self.claim(run)
         payload={**creds,'source_id':'same-event','stage':'collecting','message':'开始采集'}
-        for _ in range(2):
-            result=self.ar('POST',f'/agent/items/{item}/events',json=payload)
-            self.assertEqual(result.status_code,200,result.text)
-        self.assertEqual(self.ar('POST',f'/agent/items/{item}/events',json={**payload,'message':'变更内容'}).status_code,409)
+        run_columns = []
+
+        def capture(_conn, cursor, statement, _params, _context, _executemany):
+            if "FROM matrix_runs" in statement and cursor.description:
+                run_columns.append({column[0].removeprefix("matrix_runs_") for column in cursor.description})
+
+        event.listen(self.engine, "after_cursor_execute", capture)
+        try:
+            for _ in range(2):
+                result=self.ar('POST',f'/agent/items/{item}/events',json=payload)
+                self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(self.ar('POST',f'/agent/items/{item}/events',json={**payload,'message':'变更内容'}).status_code,409)
+        finally:
+            event.remove(self.engine, "after_cursor_execute", capture)
+        self.assertEqual(run_columns, [{"id", "owner_id", "stop_requested"}] * 3)
         events=self.request('GET',f"/hub-v5/runs/{run['id']}/events?item_id={item}").json()
         progress=[e for e in events if e['kind']=='progress']
         self.assertEqual(len(progress),1);self.assertEqual(progress[0]['item_id'],item)
@@ -1728,6 +1741,64 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             saved=db.scalar(select(MatrixPart).where(MatrixPart.kind=='collection',MatrixPart.parent_id==cid,MatrixPart.number==2)).payload[12]
             self.assertEqual(saved,product)
             self.assertEqual(db.get(MatrixCollection,cid).status,'committed')
+
+    def test_listing_preparation_reads_only_needed_columns_after_enqueue(self):
+        from sqlalchemy import event
+
+        run, _ = self.make_run(self.plan(listing=True))
+        item_id, credentials = self.claim(run)
+        self.bind(item_id, credentials)
+        path = f"/agent/items/{item_id}/listing-preparations"
+        first = self.ar("POST", path, json=credentials)
+        self.assertEqual(first.status_code, 200, first.text)
+        job_id = first.json()["job_id"]
+        progress = {"links_done": 3, "links_total": 10}
+        with self.sessions() as db:
+            job = db.get(SupplyJob, job_id)
+            job.state, job.progress = "running", progress
+            db.commit()
+
+        run_columns, job_columns = [], []
+
+        def capture(_conn, cursor, statement, _params, _context, _executemany):
+            if cursor.description and "FROM matrix_runs" in statement:
+                run_columns.append({column[0].removeprefix("matrix_runs_") for column in cursor.description})
+            if cursor.description and "FROM supply_jobs" in statement:
+                job_columns.append({column[0].removeprefix("supply_jobs_") for column in cursor.description})
+
+        event.listen(self.engine, "after_cursor_execute", capture)
+        try:
+            for _ in range(2):
+                poll = self.ar("POST", path, json=credentials)
+                self.assertEqual(poll.status_code, 200, poll.text)
+                self.assertEqual(poll.json(), {"status": "running", "job_id": job_id, "progress": progress})
+            self.assertEqual(job_columns, [{"id", "state", "progress", "error"}] * 2)
+
+            with self.sessions() as db:
+                job = db.get(SupplyJob, job_id)
+                job.state, job.output_size, job.output_sha256 = "completed", 100, "a" * 64
+                job.output_expires_at = s.utcnow() + timedelta(days=7)
+                template_name = job.snapshot["template"]["name"]
+                db.commit()
+            job_columns.clear()
+
+            ready = self.ar("POST", path, json=credentials)
+            self.assertEqual(ready.status_code, 200, ready.text)
+            self.assertEqual(ready.json()["expected_count"], 10)
+            self.assertEqual(ready.json()["sha256"], "a" * 64)
+            self.assertEqual(self.ar("POST", path, json=credentials).json(), ready.json())
+            self.assertEqual(job_columns, [
+                {"id", "state", "progress", "error"},
+                {"template_id", "output_sha256", "output_size", "output_expires_at", "template_name", "link_count"},
+            ] * 2)
+            self.assertEqual(run_columns, [{"id", "owner_id", "stop_requested"}, {"company_id", "tasks"}] * 4)
+        finally:
+            event.remove(self.engine, "after_cursor_execute", capture)
+
+        with self.sessions() as db:
+            tasks = db.scalars(select(HubUploadTask).where(HubUploadTask.matrix_item_id == item_id)).all()
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0].template_name, template_name)
 
     def test_listing_frozen_combinations_and_unknown_submission(self):
         plan=self.plan(listing=True);run,_=self.make_run(plan);item,creds=self.claim(run);self.bind(item,creds)
