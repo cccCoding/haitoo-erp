@@ -4,14 +4,14 @@ import copy
 import secrets
 import time
 from datetime import timedelta
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from ..models import SupplyJob, SupplyJobMaterial, SupplyAgent, User, Company, Role, HubUploadTask, HubUploadAttempt
 from ..supply_common import ACTIVE_STATES, digest, supply_title_snapshot, user_can_run
 from ..supply_files import read_supply_export
 from ..supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
 from . import permissions
 from .models import MatrixAllocation, MatrixItem, MatrixRun, MatrixEnvironment
-from .service import enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
+from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
 
 
 def combination_hash(template_id, materials):
@@ -52,7 +52,29 @@ def manual_confirmation(db,item,evidence):
     return bool(rejected)
 
 
-def enqueue(db, item, run, owner, supply_agent):
+def _supply_agent_for_item(db, item, owner, company_id):
+    if not user_can_run(owner, db.get(Company, company_id)):
+        fail("任务所有者不可用", 403)
+    supply_agent = db.get(SupplyAgent, owner.supply_agent_id) if owner.role == Role.SUPPLY_USER and owner.supply_agent_id else None
+    if owner.role == Role.SUPPLY_USER and (not supply_agent or supply_agent.company_id != owner.company_id):
+        fail("货盘账号缺少有效代理，请联系公司管理员", 422)
+    if not item.shop_id:
+        fail("请先关联本次执行环境")
+    return supply_agent
+
+
+def enqueue(db, item, run):
+    guard(db, item.company_id)
+    enabled(db, item.company_id, True)
+    owner = db.get(User, run.owner_id)
+    permissions.require_tasks(db, owner, run.frozen["config"]["tasks"])
+    supply_agent = _supply_agent_for_item(db, item, owner, run.company_id)
+    if item.supply_job_id:
+        return db.get(SupplyJob, item.supply_job_id)
+    return _enqueue_new_job(db, item, run, owner, supply_agent)
+
+
+def _enqueue_new_job(db, item, run, owner, supply_agent):
     if db.scalar(select(SupplyJob.id).where(SupplyJob.company_id == item.company_id, SupplyJob.user_id == run.owner_id, SupplyJob.state.in_(ACTIVE_STATES))):
         item.stage = "waiting_supply"
         return None
@@ -61,7 +83,8 @@ def enqueue(db, item, run, owner, supply_agent):
     if earlier:
         item.stage = "waiting_supply"
         return None
-    db.refresh(run, ["frozen"])
+    if "frozen" in inspect(run).unloaded:
+        db.refresh(run, ["frozen"])
     frozen = run.frozen["strategies"][profile_key(frozen_target(run, item))]
     params, candidates = copy.deepcopy(frozen["parameters"]), frozen["candidates"]
     params.setdefault("title_site", "MY")
@@ -125,17 +148,13 @@ def prepare(db, agent, item_id, payload):
     if "listing.catalog" not in tasks: fail("任务不含自动上品")
     if run.stop_requested: fail("任务已请求停止")
     enabled(db, item.company_id, True)
-    if not user_can_run(owner, db.get(Company, company_id)): fail("任务所有者不可用", 403)
-    supply_agent = db.get(SupplyAgent, owner.supply_agent_id) if owner.role == Role.SUPPLY_USER and owner.supply_agent_id else None
-    if owner.role == Role.SUPPLY_USER and (not supply_agent or supply_agent.company_id != owner.company_id):
-        fail("货盘账号缺少有效代理，请联系公司管理员", 422)
-    if not item.shop_id: fail("请先关联本次执行环境")
+    supply_agent = _supply_agent_for_item(db, item, owner, company_id)
 
     if item.supply_job_id:
         job = db.execute(select(SupplyJob.id, SupplyJob.state, SupplyJob.progress, SupplyJob.error)
             .where(SupplyJob.id == item.supply_job_id)).one_or_none()
     else:
-        job = enqueue(db, item, run, owner, supply_agent)
+        job = _enqueue_new_job(db, item, run, owner, supply_agent)
     if not job:
         db.commit(); return {"status": "waiting_supply"}
     if job.state != "completed":

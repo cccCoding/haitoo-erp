@@ -1800,6 +1800,33 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(len(tasks), 1)
             self.assertEqual(tasks[0].template_name, template_name)
 
+    def test_matrix_worker_enqueues_waiting_supply_after_active_job_finishes(self):
+        from app.hub_v5.worker import cycle
+
+        run, _ = self.make_run(self.plan(listing=True))
+        item_id, credentials = self.claim(run)
+        self.bind(item_id, credentials)
+        with self.sessions() as db:
+            active = SupplyJob(company_id=1, user_id=1, template_id=1, category_catalog_id=1,
+                idempotency_key="active-supply", request_hash="active", category_blob=b"", state="running")
+            db.add(active)
+            db.flush()
+            active_id = active.id
+            db.commit()
+
+        waiting = self.ar("POST", f"/agent/items/{item_id}/listing-preparations", json=credentials)
+        self.assertEqual(waiting.status_code, 200, waiting.text)
+        self.assertEqual(waiting.json(), {"status": "waiting_supply"})
+        with self.sessions() as db:
+            db.get(SupplyJob, active_id).state = "completed"
+            db.commit()
+
+        cycle(factory=self.sessions)
+        with self.sessions() as db:
+            item = db.get(MatrixItem, item_id)
+            self.assertEqual(item.stage, "generating_file")
+            self.assertEqual(db.get(SupplyJob, item.supply_job_id).state, "queued")
+
     def test_listing_frozen_combinations_and_unknown_submission(self):
         plan=self.plan(listing=True);run,_=self.make_run(plan);item,creds=self.claim(run);self.bind(item,creds)
         prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds);self.assertEqual(prep.status_code,200,prep.text)
