@@ -11,7 +11,7 @@ from collections import Counter
 from unittest.mock import AsyncMock, patch
 
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.ai_providers import ProviderError
 from app.credentials import encrypt_secret
@@ -298,6 +298,54 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             self.assertIsNone(db.get(SupplyJob, first).export_blob)
             self.assertIsNone(db.get(SupplyJob, second).export_blob)
         self.assertEqual(self.worker.claim_job(self.sessions, owner="worker-c")[0], third)
+
+    def test_worker_reads_large_job_fields_only_for_the_stage_that_needs_them(self):
+        identity, cancelled = self.make_job(), self.make_job(uid=7)
+        large_value = "x" * (512 * 1024)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            job.snapshot = {**job.snapshot, "projection_probe": large_value}
+            db.get(User, 7).is_active = False
+            db.get(SupplyJob, cancelled).export_blob = large_value.encode()
+            db.commit()
+
+        reads = []
+        large_columns = {"snapshot", "category_blob", "checkpoint", "export_blob"}
+
+        def capture(_conn, cursor, statement, _params, _context, _executemany):
+            if "\nFROM supply_jobs" in statement and cursor.description:
+                reads.append({column[0].removeprefix("supply_jobs_") for column in cursor.description})
+
+        event.listen(self.engine, "after_cursor_execute", capture)
+        try:
+            self.worker.cancel_ineligible_jobs(self.sessions)
+            lease = self.worker.claim_job(self.sessions, owner="projection-test")
+            self.assertIsNotNone(lease)
+            self.assertEqual(lease[0], identity)
+            extended_until = self.worker.now() + timedelta(seconds=60)
+            self.worker.mutate(*lease, lambda db, job: setattr(job, "lease_expires_at", extended_until), self.sessions)
+            self.assertIn({"id", "user_id", "lease_epoch"}, reads)
+            self.assertIn({"id", "user_id", "state", "lease_epoch", "lease_expires_at", "available_at"}, reads)
+            self.assertTrue(all(not columns & large_columns for columns in reads), reads)
+
+            reads.clear()
+            self.worker.checkpoint(*lease, lambda value, db, job: value.update(projection_probe=True), self.sessions)
+            self.assertEqual([columns & large_columns for columns in reads], [set(), {"checkpoint"}])
+
+            reads.clear()
+            asyncio.run(self.worker.run_job(*lease, session_factory=self.sessions))
+        finally:
+            event.remove(self.engine, "after_cursor_execute", capture)
+
+        self.assertEqual(sum("snapshot" in columns for columns in reads), 1)
+        self.assertEqual(sum("export_blob" in columns for columns in reads), 1)
+        self.assertEqual([columns for columns in reads if "category_blob" in columns], [{"category_blob"}])
+        self.assertIn({"state", "lease_epoch"}, reads)
+        self.assert_completed(identity)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, cancelled)
+            self.assertEqual(job.state, "cancelled")
+            self.assertIsNone(job.export_blob)
 
     def test_success_is_snapshot_based_with_unique_titles_and_deduplicated_images(self):
         identity = self.make_job()

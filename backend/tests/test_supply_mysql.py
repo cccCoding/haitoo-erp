@@ -102,7 +102,8 @@ class SupplyMysqlTests(unittest.TestCase):
 
         catalog = SimpleNamespace(id=1, template_blob=b'snapshot', template_type='tiktok_local')
         with patch('app.supply_catalog.validate_strategy', return_value=(SimpleNamespace(id=1), catalog, {}, 100)), \
-             patch('app.supply_catalog.supply_title_snapshot', return_value=(1, {})), \
+             patch('app.supply_catalog.supply_title_snapshot', return_value={
+                 'title_engine': 'v2', 'title_market_id': 1, 'title_profile': {}}), \
              patch('app.supply_catalog.eligible_materials', return_value=candidates), \
              patch('app.supply_catalog.catalog_listing_options', return_value={}):
             with ThreadPoolExecutor(max_workers=2) as pool:

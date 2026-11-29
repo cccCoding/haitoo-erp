@@ -18,7 +18,7 @@ from .title_markets import check_market, market_labels, localized_value
 from .title_warnings import visible_title_warnings
 from .config import get_settings
 from .credentials import decrypt_secret
-from .models import Company, Role, User, UserAIProviderCredential
+from .models import Company, Role, SupplyJob, User, UserAIProviderCredential
 from .title_models import (TitleAttributeCache, TitleEvidence, TitleKeyword, TitleMarket,
                            TitleRecord, TitleTask, TitleTemplateProfile)
 from . import supply_title_rules as supply_rules
@@ -596,9 +596,8 @@ def task_still_active(db, record):
         if not task or task.state == "cancelled":
             raise ProviderError("标题任务已取消")
     if record.snapshot.get("supply_job_id"):
-        from .models import SupplyJob
-        job = db.scalar(select(SupplyJob).where(SupplyJob.id == record.snapshot['supply_job_id'])
-            .with_for_update().execution_options(populate_existing=True))
+        job = db.execute(select(SupplyJob.state, SupplyJob.lease_epoch)
+            .where(SupplyJob.id == record.snapshot['supply_job_id']).with_for_update()).one_or_none()
         if not job or job.state != "running" or job.lease_epoch != record.snapshot.get("supply_epoch"):
             raise ProviderError("货盘任务已取消或执行权已变化")
 
@@ -622,8 +621,8 @@ async def generate_record(db, record_id, api_key=None):
             if record.task_id:
                 shared = db.get(TitleTask, record.task_id).snapshot['profile']
             else:
-                from .models import SupplyJob
-                shared = db.get(SupplyJob, snapshot['supply_job_id']).snapshot['title_profile']
+                shared = db.execute(select(SupplyJob.snapshot['title_profile'])
+                    .where(SupplyJob.id == snapshot['supply_job_id'])).scalar_one()
             snapshot = {**copy.deepcopy(shared), **snapshot}
         task_still_active(db, record)
         db.commit()

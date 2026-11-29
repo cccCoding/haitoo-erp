@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import aliased
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import aliased, load_only
 
 from .config import get_settings
 from .supply_title_rules import MINIMUM, MAXIMUM, TARGET_MINIMUM, TARGET_MAXIMUM
@@ -29,6 +29,8 @@ from .tiktok_export import build_workbook
 
 logger = logging.getLogger(__name__)
 RETRY_DELAYS = (2, 5, 15)
+LEASE_COLUMNS = (SupplyJob.company_id, SupplyJob.user_id, SupplyJob.state,
+                 SupplyJob.lease_epoch, SupplyJob.lease_owner, SupplyJob.lease_expires_at)
 
 
 class LostLease(Exception):
@@ -120,7 +122,10 @@ def claim_job(session_factory=SessionLocal, owner=None):
     for job_id, company_id in candidates:
         with session_factory() as db:
             company = db.scalar(select(Company).where(Company.id == company_id).with_for_update())
-            job = db.scalar(select(SupplyJob).where(SupplyJob.id == job_id).with_for_update())
+            job = db.scalar(select(SupplyJob).options(
+                load_only(SupplyJob.user_id, SupplyJob.state, SupplyJob.lease_epoch,
+                          SupplyJob.lease_expires_at, SupplyJob.available_at, raiseload=True)
+            ).where(SupplyJob.id == job_id).with_for_update())
             if not job or job.state not in ACTIVE_STATES or (
                 job.lease_expires_at and job.lease_expires_at > now()) or (job.available_at and job.available_at > now()):
                 continue
@@ -145,14 +150,15 @@ def claim_job(session_factory=SessionLocal, owner=None):
     return None
 
 
-def mutate(job_id, epoch, owner, callback, session_factory=SessionLocal):
+def mutate(job_id, epoch, owner, callback, session_factory=SessionLocal, *, columns=()):
     with session_factory() as db:
         company_id = db.scalar(select(SupplyJob.company_id).where(SupplyJob.id == job_id))
         if company_id is None:
             raise LostLease()
         db.rollback()
         company = db.scalar(select(Company).where(Company.id == company_id).with_for_update())
-        job = db.scalar(select(SupplyJob).where(SupplyJob.id == job_id).with_for_update())
+        job = db.scalar(select(SupplyJob).options(load_only(*LEASE_COLUMNS, *columns, raiseload=True))
+            .where(SupplyJob.id == job_id).with_for_update())
         if not job or job.state != "running" or job.lease_epoch != epoch or job.lease_owner != owner or (
                 not job.lease_expires_at or job.lease_expires_at <= now()):
             raise LostLease()
@@ -174,7 +180,7 @@ def checkpoint(job_id, epoch, owner, change, session_factory=SessionLocal, stage
         if stage:
             job.stage = stage
         return copy.deepcopy(value)
-    return mutate(job_id, epoch, owner, apply, session_factory)
+    return mutate(job_id, epoch, owner, apply, session_factory, columns=(SupplyJob.checkpoint,))
 
 
 async def request_title(api_key, template, requirements):
@@ -203,15 +209,17 @@ async def request_market_title(job_id, epoch, index, first_image, session_factor
     from .title_markets import market_labels
     from .supply_common import validate_title_fallback
     with session_factory() as db:
-        job = db.get(SupplyJob, job_id)
-        market = db.get(TitleMarket, job.snapshot['title_market_id'])
-        profile = copy.deepcopy(job.snapshot['title_profile'])
+        user_id, market_id, profile, quota_version = db.execute(select(
+            SupplyJob.user_id, SupplyJob.snapshot['title_market_id'].as_integer(),
+            SupplyJob.snapshot['title_profile'], SupplyJob.checkpoint['quota_version'].as_integer(),
+        ).where(SupplyJob.id == job_id)).one()
+        market = db.get(TitleMarket, market_id)
         profile.update(supply_job_id=job_id, supply_epoch=epoch)
         request_key = ['supply', job_id, index]
-        if (job.checkpoint or {}).get('quota_version'):
+        if quota_version:
             # 旧任务重新选图后不能复用旧首图的标题记录；同版本重试仍保持幂等。
-            request_key.extend(['sku-quota', job.checkpoint['quota_version']])
-        record = create_record(db, market, job.user_id, profile, first_image,
+            request_key.extend(['sku-quota', quota_version])
+        record = create_record(db, market, user_id, profile, first_image,
             request_key, supply=True)
         # 执行 epoch 是权限检查，不改变已固定的商品、词库或策略。
         record.snapshot = {**record.snapshot, 'supply_epoch': epoch}
@@ -294,7 +302,8 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 job.stage = "titles"
             return {"snapshot": copy.deepcopy(job.snapshot), "company_id": job.company_id,
                 "export_blob": job.export_blob}
-        data = mutate(job_id, epoch, owner, prepare, session_factory)
+        data = mutate(job_id, epoch, owner, prepare, session_factory,
+                      columns=(SupplyJob.snapshot, SupplyJob.checkpoint, SupplyJob.export_blob))
         snap, company_id = data["snapshot"], data["company_id"]
         strategy, template = snap["strategy"], snap["template"]
 
@@ -337,7 +346,8 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 raise ValueError("最终数据超过 4,994 行")
             with session_factory() as db:
                 resolve_export_images(db, company_id, products)
-                category_blob = bytes(db.get(SupplyJob, job_id).category_blob)
+                category_blob = bytes(db.execute(select(SupplyJob.category_blob)
+                    .where(SupplyJob.id == job_id)).scalar_one())
             content = await asyncio.to_thread(build_workbook, template=SimpleNamespace(**template),
                 category=strategy["category_name"], cod=strategy["cod"], attributes=strategy["attributes"],
                 products=products, template_bytes=category_blob, template_type=snap["catalog_type"],
@@ -352,7 +362,7 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
             job.upload_attempts += 1
             job.stage = "upload"
             return job.upload_attempts
-        attempt = mutate(job_id, epoch, owner, upload_budget, session_factory)
+        attempt = mutate(job_id, epoch, owner, upload_budget, session_factory, columns=(SupplyJob.upload_attempts,))
         try:
             uploaded = await asyncio.to_thread(upload_supply_export, company_id, job_id, epoch,
                 f"TikTok货盘_{job_id}.xlsx", content)
@@ -374,6 +384,7 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
             used = sku_use_counts(db, company_id, job.user_id,
                 [item["sku"] for link in job.checkpoint["links"] for item in link["materials"]])
             validate_link_quota(job.checkpoint["links"], used)
+            candidate_versions = {candidate["version_hash"] for candidate in snap["candidates"]}
             for link in job.checkpoint["links"]:
                 if link.get('generation_id'):
                     from .title_models import TitleRecord
@@ -386,16 +397,16 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 for item in link["materials"]:
                     db.add(SupplyJobMaterial(company_id=company_id, job_id=job_id,
                         material_id=item["id"], sku=item["sku"], version_hash=item["version_hash"],
-                        source="replacement" if item["version_hash"] not in {candidate["version_hash"] for candidate in snap["candidates"]} else "snapshot",
+                        source="replacement" if item["version_hash"] not in candidate_versions else "snapshot",
                         link_index=link["index"], successful=True))
-            job.snapshot = {key: value for key, value in job.snapshot.items() if key != "candidates"}
+            job.snapshot = {key: value for key, value in snap.items() if key != "candidates"}
             job.output_key, job.output_sha256, job.output_size = uploaded["key"], uploaded["sha256"], uploaded["size"]
             job.output_expires_at = now() + timedelta(days=settings.supply_file_retention_days)
             job.state, job.stage, job.completed_at, job.error = "completed", "completed", now(), None
             job.export_blob = None
             job.lease_owner, job.lease_expires_at = None, None
             job.progress = {**(job.progress or {}), "links_done": strategy["link_count"], "links_total": strategy["link_count"]}
-        mutate(job_id, epoch, owner, complete, session_factory)
+        mutate(job_id, epoch, owner, complete, session_factory, columns=(SupplyJob.checkpoint, SupplyJob.progress))
         uploaded_key = None
     except LostLease:
         logger.info("货盘执行停止 | job=%s epoch=%s", job_id, epoch)
@@ -423,7 +434,8 @@ def cancel_ineligible_jobs(session_factory=SessionLocal):
     for company_id in companies:
         with session_factory() as db:
             company = db.scalar(select(Company).where(Company.id == company_id).with_for_update())
-            jobs = db.scalars(select(SupplyJob).where(SupplyJob.company_id == company_id,
+            jobs = db.scalars(select(SupplyJob).options(load_only(SupplyJob.user_id, SupplyJob.lease_epoch, raiseload=True))
+                .where(SupplyJob.company_id == company_id,
                 SupplyJob.state.in_(ACTIVE_STATES)).with_for_update()).all()
             for job in jobs:
                 if not user_can_run(db.get(User, job.user_id), company):
@@ -443,7 +455,7 @@ def cleanup_exports(session_factory=SessionLocal):
             logger.warning("货盘过期文件清理失败 | job=%s", job_id)
             continue
         with session_factory() as db:
-            job = db.get(SupplyJob, job_id)
+            job = db.get(SupplyJob, job_id, options=(load_only(SupplyJob.output_key, raiseload=True),))
             if job and job.output_key == key:
                 job.output_deleted_at = now()
                 db.commit()
