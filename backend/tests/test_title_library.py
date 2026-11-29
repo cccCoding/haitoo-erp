@@ -2190,12 +2190,13 @@ class TitleLibraryTests(SupplyFixture, unittest.TestCase):
             self.assertEqual(task.lease_owner, owner)
         self.assertIsNone(claim_task(self.sessions))
 
-    def test_supply_new_jobs_use_library_snapshot_and_require_confirmed_facts(self):
+    def test_supply_reads_library_at_execution_and_requires_confirmed_facts(self):
         from app.models import SupplyJob
         self.enable(); self.profile(fallback_title=None, fallback_approved=False)
         self.request('PUT', '/templates/1', json={'title_template': 'Place product category first'})
         strategy = self.create_strategy(title_requirements='Emphasize confirmed sleeves')
         identity = self.submit(strategy)
+        self.prepare_supply(identity)
         with self.sessions() as db:
             snap = db.get(SupplyJob, identity).snapshot
             self.assertEqual(snap['title_engine'], 'v2')
@@ -2208,10 +2209,9 @@ class TitleLibraryTests(SupplyFixture, unittest.TestCase):
         self.request('POST', f'/supply/jobs/{identity}/cancel', uid=4, json={})
         category = self.dictionary_items('category')[0]
         self.request('PATCH', f"/title-dictionaries/{category['id']}", json={'enabled': False})
-        response = self.request('POST', '/supply/jobs', uid=4,
-            json={'strategy_id': strategy, 'idempotency_key': 'disabled-library-category'})
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertEqual(response.json()['detail'], '请联系管理员完善马来西亚站点该模板的词库配置')
+        pending = self.submit(strategy, key='disabled-library-category')
+        with self.assertRaisesRegex(HTTPException, '请联系管理员完善马来西亚站点该模板的词库配置'):
+            self.prepare_supply(pending)
         template = next(row for row in self.request('GET', '/supply/templates').json() if row['id'] == 1)
         self.assertEqual(template['title_engine'], 'v2')
 
@@ -2220,6 +2220,7 @@ class TitleLibraryTests(SupplyFixture, unittest.TestCase):
         from app.supply_worker import claim_job, run_job
         self.enable(); self.profile()
         identity = self.submit(key='new-malay-fallback')
+        self.prepare_supply(identity)
         # 模拟未包含兜底语言字段的历史词库快照，保留兼容验证。
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)

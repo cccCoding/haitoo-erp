@@ -1,5 +1,4 @@
 """矩阵目录、方案与执行状态；所有写事务先取公司协调锁。"""
-import base64
 import copy
 import hashlib
 import hmac
@@ -11,8 +10,7 @@ from fastapi import HTTPException
 from .. import hub
 from ..security import validate_supply_user_access
 from ..models import Company, User, Role, HubAgent, HubUploadTask, HubRuntimeLock, SupplyStrategy, SupplyJob, TiktokCategoryCatalog
-from ..supply_common import digest, validate_strategy, eligible_materials, supply_title_snapshot, template_version
-from ..tiktok_export import catalog_listing_options
+from ..supply_common import digest, validate_strategy, supply_title_snapshot
 from .models import *
 from . import permissions
 from .schemas import COLLECTION_REPORTS_CAPABILITY, ORDERS_TASK, REPORTS_TASK, SETTLEMENT_TASK
@@ -405,19 +403,14 @@ def require_strategy_profile(key, catalog, parameters):
         fail(f'自动上品仅支持马来西亚{shop_label}类目库的策略', 422)
 
 
-def freeze_strategy(db, actor, strategy_id, key='MY'):
+def preview_strategy(db, actor, strategy_id, key='MY'):
     strategy = owned(db, SupplyStrategy, strategy_id, actor, "user_id")
     parameters = copy.deepcopy(strategy.parameters)
     parameters.setdefault("title_site", "MY")
     template, catalog, snapshot, rows = validate_strategy(db, actor, parameters)
     require_strategy_profile(key, catalog, parameters)
-    title_snapshot = supply_title_snapshot(db, actor.company_id, snapshot, parameters["title_site"])
-    version = template_version(snapshot)
-    candidates = eligible_materials(db, actor.company_id, template.id, version, parameters.get("infringement_filter", "include"))
-    if len(candidates) > 20000: fail("单站点候选素材超过20000条，请缩小公开货盘模板范围", 422)
-    return {"strategy_id": strategy.id, "name": strategy.name, "parameters": parameters, "template": snapshot, "template_version": version,
-        "title_snapshot": title_snapshot,
-        "catalog_type": catalog.template_type, "catalog_site": catalog.site, "catalog_options": copy.deepcopy(catalog_listing_options(catalog)), "category_blob": base64.b64encode(catalog.template_blob).decode(), "candidates": candidates, "expected_rows": rows}
+    supply_title_snapshot(db, actor.company_id, snapshot, parameters["title_site"])
+    return {"strategy_id": strategy.id, "name": strategy.name, "parameters": parameters}
 
 
 def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, manual_agent_id=None, commit=True):
@@ -471,12 +464,16 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
             enabled(db, actor.company_id, listing=True)
             sid = config.get("strategies", {}).get(key)
             if not sid: errors.append(f"{env.name}：缺少马来西亚{SHOP_TYPES[env.shop_type]}货盘策略")
-            elif key not in strategies: strategies[key] = freeze_strategy(db, actor, sid, key)
+            elif key not in strategies: strategies[key] = preview_strategy(db, actor, sid, key)
         summaries.append({"id": env.id, "name": env.name, "site": site, "shop_type": env.shop_type, "revision": env.revision,
             "container_code": env.container_code, "hub_identity": env.hub_identity,
             "strategy_name": strategies[key]['name'] if key in strategies else None})
     raw = secrets.token_urlsafe(32)
-    frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation.name if operation else "临时执行", "agent_id": agent_id, "strategies": strategies, "errors": errors,
+    strategy_refs = {key: {"strategy_id": value["strategy_id"], "name": value["name"],
+        "parameters": {field: value["parameters"][field]
+                       for field in ("template_id", "category_catalog_id", "link_count")}}
+        for key, value in strategies.items()}
+    frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation.name if operation else "临时执行", "agent_id": agent_id, "strategies": strategy_refs, "errors": errors,
         "executor": {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}}
     row = MatrixPreview(company_id=actor.company_id, owner_id=actor.id, plan_id=plan.id if plan else None, revision=revision,
         token_hash=digest(raw), payload=frozen, expires_at=utcnow() + timedelta(minutes=5))
@@ -758,8 +755,8 @@ def claim(db, agent, item_id):
     if not retransmit and "listing.catalog" in tasks:
         enabled(db, agent.company_id, True)
         strategy = run.frozen.get('strategies', {}).get(key)
-        if not strategy or strategy.get('catalog_site') != target['site'] or strategy.get('catalog_type') != CATALOG_TYPES[key]:
-            reject_queued(db, item, '冻结的货盘策略与店铺类型不匹配，请重新预览')
+        if not strategy or not strategy.get('strategy_id'):
+            reject_queued(db, item, '缺少该店铺类型的货盘策略，请重新预览')
     if db.scalar(select(MatrixItem.id).where(MatrixItem.agent_id == agent.id, MatrixItem.status == "running")) or db.scalar(select(HubUploadTask.id).where(HubUploadTask.agent_id == agent.id, HubUploadTask.status == "running")):
         fail("设备正在执行其他任务")
     from .attention import active as active_checks
@@ -803,9 +800,6 @@ def reject_queued(db, item, message):
 
 def cancel_queued(db, item, message):
     item.status, item.stage, item.error = 'cancelled', 'cancelled', message
-    for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id,
-            MatrixAllocation.state.in_(('reserved', 'prepared')))):
-        row.state = 'released'
     if item.upload_task_id and item.submission == 'not_started':
         task = db.get(HubUploadTask, item.upload_task_id)
         if task and task.status == 'queued':
@@ -936,8 +930,6 @@ def report(db, agent, item_id, payload):
             task.claim_token, task.lease_expires_at = None, None
             hub.finish_attempt(db, task, task.status)
     if requested != "awaiting_attention": release_guard(db, item)
-    if item.submission == "not_started" and requested in {"failed", "cancelled"}:
-        for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state.in_(["reserved", "prepared"]))): row.state = "released"
     event(db, item, "item.result", {"status": requested, "message": message, "stage": final_stage})
     recompute(db, run); db.commit()
     return item_view(item)

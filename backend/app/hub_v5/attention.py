@@ -10,7 +10,7 @@ from ..models import HubAgent, HubUploadTask, User, SupplyJob
 from ..supply_common import digest
 from . import service as s, permissions, flash_sales as flash, listing
 from .models import (MatrixAttentionCheck as Check, MatrixItem, MatrixRun, MatrixEnvironment,
-                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixAllocation, MatrixCollection, MatrixShop)
+                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixCollection, MatrixShop)
 
 CAPABILITY = 'attention.check'
 EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
@@ -96,7 +96,7 @@ def context(db, actor, item, run, row):
         checked = usable and state == 'completed' and result.get('outcome') not in {'unknown', 'waiting_login'}
         manually_checked = decision.get('action') in {'not-executed', 'terminated'} and not (usable and state == 'completed' and result.get('outcome') in {'unknown', 'waiting_login'})
         if row and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): can_continue = False
-        if can_continue and (checked or manually_checked) and not (item.result.get('listing', {}).get('accepted') and item.submission != 'confirmed'): actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
+        if can_continue and (checked or manually_checked) and not (listing.has_accepted(item) and item.submission != 'confirmed'): actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
         if safe: actions.append({'action': 'end', 'label': '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
     manual = []
     if editable and not pending:
@@ -107,7 +107,7 @@ def context(db, actor, item, run, row):
                 manual.append({'action': 'terminated', 'label': '旧活动已结束，尚未创建新活动'})
         elif item.upload_task_id and item.submission in {'request_sent', 'unknown'}:
             manual = [{'action': 'completed', 'label': '已提交'}]
-            if not item.result.get('listing', {}).get('accepted') and not db.scalar(select(MatrixAllocation.id).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state == 'confirmed')):
+            if not listing.has_accepted(item):
                 manual.append({'action': 'not-executed', 'label': '确认未提交'})
     return {'revision': version, 'state': state, 'check_id': check.id if usable else None,
             'problem': ('本项已完成' if row and row.stage == 'published' or not row and item.status == 'succeeded' else row.error if row and row.error else item.error or '执行中断，需要检查当前结果'),
@@ -314,10 +314,10 @@ def decide(db, actor, item_id, payload):
     if action == 'continue':
         if flash.has_unresolved(db, item.id) and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): s.fail('请先处理同环境其他结果未知的活动')
         if item.submission not in {'confirmed', 'request_sent', 'unknown'} and item.upload_task_id:
-            listing.reserve_retry(db, item)
+            listing.require_retryable_file(db, item)
             task = db.get(HubUploadTask, item.upload_task_id)
             hub.require_file(task)
-            item.submission = 'not_started'
+            listing.reset_for_retry(item)
             task.status, task.stage = 'queued', 'queued'
             task.claim_token = task.lease_expires_at = None
         device = db.get(MatrixDevice, item.agent_id)
@@ -332,7 +332,6 @@ def decide(db, actor, item_id, payload):
         s.release_guard(db, item)
     elif action == 'end' and not row:
         item.status, item.stage = 'cancelled', 'cancelled'
-        for allocation in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state.in_(['reserved','prepared']))): allocation.state = 'released'
         if item.upload_task_id:
             task = db.get(HubUploadTask, item.upload_task_id)
             if task.status != 'completed':

@@ -1,7 +1,7 @@
 """货盘每账号、每 SKU 的终身额度与整批容量分配。"""
 import copy
 import random
-from collections import Counter, deque
+from collections import deque
 
 from sqlalchemy import func, select
 
@@ -9,7 +9,6 @@ from .models import SupplyJob, SupplyJobMaterial
 from .config import get_settings
 
 SKU_USE_LIMIT = get_settings().sku_use_limit
-QUOTA_VERSION = 1
 INSUFFICIENT_MATERIALS = f"同一账号每个 SKU 累计最多使用 {SKU_USE_LIMIT} 次，当前筛选条件下剩余素材额度不足，请减少链接数量或补充素材"
 
 
@@ -26,12 +25,6 @@ def sku_use_counts(db, company_id, user_id, skus):
                 SupplyJobMaterial.sku.in_(skus[offset:offset + 400])).distinct().subquery()
         result.update(db.execute(select(links.c.sku, func.count()).group_by(links.c.sku)).all())
     return result
-
-
-def validate_link_quota(links, used):
-    counts = Counter(item["sku"] for link in links for item in link["materials"])
-    if any(used.get(sku, 0) + count > SKU_USE_LIMIT for sku, count in counts.items()):
-        raise ValueError(INSUFFICIENT_MATERIALS)
 
 
 def allocate_links(candidates, sku_count, link_count, seed, used, *, sample):

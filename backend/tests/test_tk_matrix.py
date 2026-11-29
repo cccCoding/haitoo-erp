@@ -10,13 +10,12 @@ from uuid import uuid4
 from unittest.mock import patch
 from sqlalchemy import select
 from tests.test_supply_catalog import SupplyFixture
-from app.models import HubAgent,HubRuntimeLock,HubUploadTask,SupplyJob,SupplyJobMaterial,Role,User,TiktokCategoryCatalog
+from app.models import HubAgent,HubRuntimeLock,HubUploadTask,MaterialAsset,MaterialStyle,SupplyJob,SupplyJobMaterial,SupplyStrategy,Role,User,TiktokCategoryCatalog
 from app.tiktok_export import TEMPLATE_PATH,parse_listing_options
 from app.hub_v5.models import *
 from app.hub_v5.api import router
 from app.hub_v5.releases import router as release_router
 from app.hub_v5 import service as s
-from app.hub_v5.listing import combination_hash
 from app.supply_common import digest
 
 
@@ -872,10 +871,15 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with self.sessions() as db:
             self.assertIsNotNone(db.get(MatrixItem,item).shop_id)
             job = db.get(SupplyJob, db.get(MatrixItem, item).supply_job_id)
-            frozen = db.get(MatrixRun, run['id']).frozen['strategies']['MY']['title_snapshot']
+            self.assertNotIn('title_snapshot', db.get(MatrixRun, run['id']).frozen['strategies']['MY'])
+            self.assertNotIn('title_profile', job.snapshot)
+            identity = job.id
+        self.prepare_supply(identity)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
             self.assertEqual(job.snapshot['title_engine'], 'v2')
-            self.assertEqual(job.snapshot['title_profile'], frozen['title_profile'])
-            self.assertEqual(job.snapshot['title_market_id'], frozen['title_market_id'])
+            self.assertEqual(job.snapshot['title_profile']['fallback_title'],
+                             'Gaun Wanita Bercorak Bunga dengan Lengan Panjang')
 
     def test_listing_preview_requires_title_library_profile(self):
         from app.title_models import TitleTemplateProfile
@@ -888,24 +892,24 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertIn('完善马来西亚站点该模板的词库配置', response.json()['detail'])
 
-    def test_listing_prepare_resolves_title_profile_for_pre_upgrade_run(self):
+    def test_worker_checks_shop_type_again_when_strategy_changes_after_preview(self):
+        import asyncio
+        from app.supply_worker import claim_job, run_job
+
         run, _ = self.make_run(self.plan(listing=True))
-        with self.sessions() as db:
-            row = db.get(MatrixRun, run['id'])
-            frozen = copy.deepcopy(row.frozen)
-            strategy = frozen['strategies']['MY']
-            del strategy['title_snapshot']
-            del strategy['parameters']['title_site']
-            row.frozen = frozen
-            db.commit()
         item, credentials = self.claim(run)
         self.bind(item, credentials)
         response = self.ar('POST', f'/agent/items/{item}/listing-preparations', json=credentials)
         self.assertEqual(response.status_code, 200, response.text)
+        identity = response.json()["job_id"]
+        with self.sessions.begin() as db:
+            strategy = db.get(SupplyStrategy, db.get(SupplyJob, identity).strategy_id)
+            strategy.parameters = {**strategy.parameters, "category_catalog_id": 3}
+        asyncio.run(run_job(*claim_job(self.sessions), session_factory=self.sessions))
         with self.sessions() as db:
-            job = db.get(SupplyJob, db.get(MatrixItem, item).supply_job_id)
-            self.assertEqual(job.snapshot['title_engine'], 'v2')
-            self.assertEqual(job.snapshot['title_profile']['site'], 'MY')
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.state, "failed")
+            self.assertIn("马来西亚跨境", job.error)
 
     def test_only_my_strategy_is_accepted_in_matrix_operations(self):
         strategy=self.create_strategy(uid=1)
@@ -968,7 +972,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/listing-preparations',json=credentials).status_code,200)
         with self.sessions() as db:
             self.assertEqual(db.get(MatrixRun,run['id']).frozen['strategies']['MY:local']['strategy_id'],local_strategy)
-            self.assertEqual(db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id).snapshot['catalog_type'],'tiktok_local')
+            self.assertEqual(db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id).snapshot['matrix_profile'],'MY:local')
 
     def test_type_change_preserves_original_shop_and_blocks_stale_or_running_items(self):
         original,_=self.make_run()
@@ -1032,7 +1036,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                     self.assertIn('马来西亚跨境',response.text)
                 with self.sessions() as db:
                     with self.assertRaisesRegex(Exception,'马来西亚跨境'):
-                        s.freeze_strategy(db,db.get(User,1),strategy)
+                        s.preview_strategy(db,db.get(User,1),strategy)
 
     def test_listing_rejects_other_catalog_sites_after_site_is_changed(self):
         strategy = self.create_strategy(uid=1)
@@ -1049,9 +1053,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertIn('马来西亚跨境', response.text)
         with self.sessions() as db:
             with self.assertRaisesRegex(Exception, '马来西亚跨境'):
-                s.freeze_strategy(db, db.get(User, 1), strategy)
+                s.preview_strategy(db, db.get(User, 1), strategy)
 
-    def test_direct_manual_checks_tasks_and_freezes_listing_strategy(self):
+    def test_direct_manual_checks_tasks_and_saves_listing_reference(self):
         self.assertEqual(self.request('POST','/hub-v5/manual/preview',json={'tasks':[],'environment_ids':[self.env]}).status_code,422)
         missing=self.request('POST','/hub-v5/manual/preview',json={'tasks':['listing.catalog'],'environment_ids':[self.env]})
         self.assertEqual(missing.status_code,200,missing.text)
@@ -1065,7 +1069,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             run=db.get(MatrixRun,result.json()['items'][0]['id'])
             self.assertEqual(run.frozen['config']['tasks'],['listing.catalog','shop.collect'])
             self.assertEqual(run.frozen['strategies']['MY']['strategy_id'],strategy)
-            self.assertEqual(run.frozen['strategies']['MY']['catalog_type'],'tiktok_cross_border')
+            reference = run.frozen['strategies']['MY']
+            self.assertEqual(set(reference), {'strategy_id', 'name', 'parameters'})
+            self.assertEqual(set(reference['parameters']), {'template_id', 'category_catalog_id', 'link_count'})
         self.assertEqual(self.request('POST','/hub-v5/manual/preview',uid=2,json={'tasks':['shop.collect'],'environment_ids':[self.env]}).status_code,422)
 
     def test_all_filtered_manual_execution_rejects_partial_device_scope(self):
@@ -1742,6 +1748,17 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(saved,product)
             self.assertEqual(db.get(MatrixCollection,cid).status,'committed')
 
+    def finish_listing_fixture(self, db, item_id, *, key="stub", size=100, days=7):
+        from app.supply_worker import prepare_job
+
+        job = db.get(SupplyJob, db.get(MatrixItem, item_id).supply_job_id)
+        prepare_job(db, job)
+        job.state = "completed"
+        job.output_key, job.output_size, job.output_sha256 = key, size, "a" * 64
+        job.output_expires_at = s.utcnow() + timedelta(days=days)
+        db.commit()
+        return job
+
     def test_listing_preparation_reads_only_needed_columns_after_enqueue(self):
         from sqlalchemy import event
 
@@ -1775,11 +1792,8 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(job_columns, [{"id", "state", "progress", "error"}] * 2)
 
             with self.sessions() as db:
-                job = db.get(SupplyJob, job_id)
-                job.state, job.output_size, job.output_sha256 = "completed", 100, "a" * 64
-                job.output_expires_at = s.utcnow() + timedelta(days=7)
+                job = self.finish_listing_fixture(db, item_id)
                 template_name = job.snapshot["template"]["name"]
-                db.commit()
             job_columns.clear()
 
             ready = self.ar("POST", path, json=credentials)
@@ -1808,7 +1822,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.bind(item_id, credentials)
         with self.sessions() as db:
             active = SupplyJob(company_id=1, user_id=1, template_id=1, category_catalog_id=1,
-                idempotency_key="active-supply", request_hash="active", category_blob=b"", state="running")
+                idempotency_key="active-supply", request_hash="active", state="running")
             db.add(active)
             db.flush()
             active_id = active.id
@@ -1827,49 +1841,49 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(item.stage, "generating_file")
             self.assertEqual(db.get(SupplyJob, item.supply_job_id).state, "queued")
 
-    def test_listing_frozen_combinations_and_unknown_submission(self):
+    def test_listing_enqueues_reference_and_keeps_unknown_submission_guard(self):
         plan=self.plan(listing=True);run,_=self.make_run(plan);item,creds=self.claim(run);self.bind(item,creds)
-        prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds);self.assertEqual(prep.status_code,200,prep.text)
+        prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
+        self.assertEqual(prep.status_code,200,prep.text)
         with self.sessions() as db:
-            row=db.get(MatrixItem,item);job=db.get(SupplyJob,row.supply_job_id)
-            signatures=[combination_hash(job.template_id,l['materials']) for l in job.checkpoint['links']]
-            self.assertEqual(len(set(signatures)),10)
-            self.assertEqual(len(db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item)).all()),10)
-            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=datetime.utcnow()+timedelta(days=7);db.commit()
-        prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds);self.assertEqual(prep.status_code,200,prep.text)
+            job=db.get(SupplyJob,prep.json()['job_id'])
+            self.assertEqual(job.checkpoint, {})
+            self.assertNotIn('candidates', job.snapshot)
+            self.assertEqual(db.query(SupplyJobMaterial).count(), 0)
+            self.finish_listing_fixture(db, item)
+        prep=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
+        self.assertEqual(prep.status_code,200,prep.text)
         self.assertEqual(prep.json()['expected_count'],10)
-        intent=self.ar('POST',f'/agent/items/{item}/submission',json=creds);self.assertEqual(intent.status_code,200,intent.text)
+        intent=self.ar('POST',f'/agent/items/{item}/submission',json=creds)
+        self.assertEqual(intent.status_code,200,intent.text)
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/submission',json=creds).status_code,409)
         result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'回执丢失'})
         self.assertEqual(result.json()['status'],'awaiting_attention')
         self.assertEqual(result.json()['error'],'回执丢失')
         with self.sessions() as db:
             self.assertEqual(db.scalar(select(HubRuntimeLock)).matrix_item_id,item)
-            self.assertFalse(any(a.state=='released' for a in db.scalars(select(MatrixAllocation))))
+        response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry'})
+        self.assertEqual(response.status_code,409,response.text)
 
-    def test_retry_reacquires_original_combinations_or_rejects_conflict(self):
+    def test_retry_uses_valid_original_file_when_submission_never_started(self):
         run,_=self.make_run(self.plan(listing=True));item,creds=self.claim(run);self.bind(item,creds)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
-            row=db.get(MatrixItem,item);job=db.get(SupplyJob,row.supply_job_id)
-            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=datetime.utcnow()+timedelta(days=7);db.commit()
+            job_id=self.finish_listing_fixture(db, item).id
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'尚未提交'})
-        with self.sessions() as db:
-            allocations=db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item)).all()
-            self.assertTrue(all(a.state=='released' for a in allocations))
-            allocations[-1].item_id=999;allocations[-1].state='reserved';db.commit()
-        response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry','evidence':'已核对明确尚未提交'})
-        self.assertEqual(response.status_code,409,response.text)
-        with self.sessions() as db:
-            allocations=db.scalars(select(MatrixAllocation).where(MatrixAllocation.shop_id==1)).all()
-            self.assertEqual(sum(a.state=='prepared' for a in allocations),0)
-            for a in allocations:
-                if a.item_id==999:a.state='released'
-            db.commit()
-        response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry','evidence':'已核对明确尚未提交'})
+        with self.sessions.begin() as db:
+            db.get(SupplyJob,job_id).output_expires_at = s.utcnow() - timedelta(seconds=1)
+        path=f'/hub-v5/run-items/{item}/resolve'
+        self.assertEqual(self.request('POST',path,json={'action':'retry'}).status_code,410)
+        with self.sessions.begin() as db:
+            db.get(SupplyJob,job_id).output_expires_at = s.utcnow() + timedelta(days=1)
+        response=self.request('POST',path,json={'action':'retry'})
         self.assertEqual(response.status_code,200,response.text)
-        with self.sessions() as db:self.assertTrue(all(a.item_id==item and a.state=='prepared' for a in db.scalars(select(MatrixAllocation))))
+        with self.sessions() as db:
+            row=db.get(MatrixItem,item)
+            self.assertEqual(row.supply_job_id,job_id)
+            self.assertEqual(db.get(HubUploadTask,row.upload_task_id).export_sha256,'a'*64)
 
     def test_manual_resolution_does_not_require_evidence(self):
         run,_=self.make_run();item,creds=self.claim(run)
@@ -1893,8 +1907,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         run,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']));item,creds=self.claim(run);self.bind(item,creds)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
-            job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
-            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=datetime.utcnow()+timedelta(days=7);db.commit()
+            self.finish_listing_fixture(db, item)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         self.ar('POST',f'/agent/items/{item}/submission',json=creds)
         path=f'/agent/items/{item}/listing-result'
@@ -1914,33 +1927,55 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(row.status,'partial_success')
             self.assertEqual(row.result['listing']['accepted_count'],6)
             self.assertEqual(row.result['listing']['imported_count'],10)
-            self.assertTrue(all(a.state=='unknown' for a in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item))))
             self.assertEqual(db.get(HubUploadTask,row.upload_task_id).status,'completed')
         response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry'})
         self.assertEqual(response.status_code,409,response.text)
 
-    def test_manual_confirmation_preserves_known_rejections_and_their_new_owner(self):
+    def test_final_incremental_listing_receipt_can_be_replayed(self):
+        run, _ = self.make_run(self.plan(listing=True, tasks=['listing.catalog']))
+        item, creds = self.claim(run)
+        self.bind(item, creds)
+        base = f'/agent/items/{item}'
+        self.ar('POST', base + '/listing-preparations', json=creds)
+        with self.sessions() as db:
+            self.finish_listing_fixture(db, item)
+        self.ar('POST', base + '/listing-preparations', json=creds)
+        self.assertEqual(self.ar('POST', base + '/submission', json=creds).status_code, 200)
+        path = base + '/listing-result'
+        first = {**creds, 'accepted': [0], 'rejected': [1], 'receipt': '首批回执'}
+        final = {**creds, 'accepted': list(range(2, 10)), 'rejected': [], 'receipt': '剩余商品回执'}
+        response = self.ar('POST', path, json=first)
+        self.assertEqual(response.json(), {'status': 'unknown', 'partial': True})
+        for _ in range(2):
+            response = self.ar('POST', path, json=final)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {'status': 'confirmed', 'partial': True})
+        response = self.ar('POST', path, json={**final, 'rejected': [0]})
+        self.assertEqual(response.status_code, 409, response.text)
+        with self.sessions() as db:
+            row = db.get(MatrixItem, item)
+            self.assertEqual(row.result['listing']['accepted'], [0, *range(2, 10)])
+            self.assertEqual(row.result['listing']['rejected'], [1])
+            events = db.scalars(select(MatrixEvent).where(MatrixEvent.run_id == run['id'],
+                MatrixEvent.kind == 'listing.result')).all()
+            self.assertEqual(len(events), 2)
+
+    def test_manual_confirmation_preserves_known_rejections(self):
         run,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']));item,creds=self.claim(run);self.bind(item,creds)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
-            job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
-            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=datetime.utcnow()+timedelta(days=7);db.commit()
+            self.finish_listing_fixture(db, item)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         self.ar('POST',f'/agent/items/{item}/submission',json=creds)
         response=self.ar('POST',f'/agent/items/{item}/listing-result',json={**creds,'accepted':[0],'rejected':[1],'receipt':'部分明确受理，其余未知'})
         self.assertEqual(response.status_code,200,response.text)
         self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed'})
-        with self.sessions() as db:
-            rejected=next(a for a in db.scalars(select(MatrixAllocation)) if a.payload['index']==1)
-            rid=rejected.id;rejected.item_id=999;rejected.state='reserved';db.commit()
         response=self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'confirm-submitted'})
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['status'],'partial_success')
         self.assertEqual(response.json()['result']['listing']['rejected'],[1])
         self.assertEqual(response.json()['result']['listing']['receipt'],'人工核对确认提交')
-        with self.sessions() as db:
-            self.assertEqual((db.get(MatrixAllocation,rid).item_id,db.get(MatrixAllocation,rid).state),(999,'reserved'))
-            self.assertEqual(sum(a.state=='confirmed' for a in db.scalars(select(MatrixAllocation))),9)
+        self.assertEqual(response.json()['result']['listing']['accepted'], [0, *range(2, 10)])
 
     def test_admin_cannot_borrow_another_owner_strategy(self):
         strategy=self.create_strategy(uid=2)
@@ -2018,16 +2053,16 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertTrue(self.ar('POST',f'/agent/items/{item}/renew',json=creds).json()['stop_requested'])
         self.assertEqual(self.request('GET',f"/hub-v5/runs/{run['id']}").json()['items'][0]['status'],'running')
 
-    def test_real_supply_workbook_uses_reserved_groups(self):
+    def test_real_supply_workbook_reads_live_materials_and_quota(self):
         import asyncio
         from collections import Counter
         from io import BytesIO
         from openpyxl import load_workbook
         from app.supply_worker import claim_job,run_job
-        from app.supply_quota import QUOTA_VERSION, sku_use_counts
+        from app.supply_quota import sku_use_counts
         with self.sessions() as db:
             history = SupplyJob(company_id=1, user_id=1, template_id=1, category_catalog_id=1,
-                category_blob=b'old', idempotency_key='history', request_hash='x', state='completed')
+                idempotency_key='history', request_hash='x', state='completed')
             db.add(history);db.flush()
             for identity, count in ((1, 3), (2, 2)):
                 db.add_all(SupplyJobMaterial(company_id=1, job_id=history.id, material_id=identity,
@@ -2038,12 +2073,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
             prepared = db.get(SupplyJob, db.get(MatrixItem, item).supply_job_id)
-            self.assertEqual(prepared.checkpoint['quota_version'], QUOTA_VERSION)
-            planned = copy.deepcopy(prepared.checkpoint['links'])
-            counts = Counter(m['sku'] for link in planned for m in link['materials'])
-            self.assertEqual(counts['SOURCE001'], 0)
-            self.assertLessEqual(counts['SOURCE002'], 1)
-            self.assertLessEqual(max(counts.values()), 3)
+            self.assertEqual(prepared.checkpoint, {})
+            db.get(MaterialAsset, 3).supply_listed = False
+            db.commit()
         claimed=claim_job(self.sessions)
         files={}
         def upload(company,job,epoch,filename,content):
@@ -2053,10 +2085,10 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with self.sessions() as db:
             job=db.get(SupplyJob,claimed[0]);self.assertEqual(job.state,'completed',job.error)
             self.assertTrue(all(link['generation_id'] for link in job.checkpoint['links']))
-            reserved={a.combination_hash for a in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==item))}
-            self.assertEqual(reserved,{combination_hash(job.template_id,l['materials']) for l in job.checkpoint['links']})
-            self.assertEqual([link['materials'] for link in planned],
-                             [link['materials'] for link in job.checkpoint['links']])
+            counts = Counter(m['sku'] for link in job.checkpoint['links'] for m in link['materials'])
+            self.assertEqual(counts['SOURCE001'], 0)
+            self.assertLessEqual(counts['SOURCE002'], 1)
+            self.assertEqual(counts['SOURCE003'], 0)
             self.assertLessEqual(max(sku_use_counts(db, 1, 1, counts).values()), 3)
         book=load_workbook(BytesIO(files['content']),read_only=True)
         self.assertGreater(len(book.sheetnames),0)
@@ -2071,14 +2103,39 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         result=self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'})
         self.assertEqual(result.status_code,200,result.text)
 
-    def test_listing_rejects_insufficient_quota_without_reserving_combinations(self):
-        plan=self.plan(listing=True);run,_=self.make_run(plan);item,creds=self.claim(run);self.bind(item,creds)
-        with patch('app.hub_v5.listing.sku_use_counts', return_value={f'SOURCE{i:03d}': 3 for i in range(1, 21)}):
-            response=self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
-        self.assertEqual(response.status_code,422,response.text)
+    def test_matrix_allows_duplicate_combinations_in_one_file(self):
+        run, _ = self.make_run(self.plan(listing=True))
+        item, credentials = self.claim(run)
+        self.bind(item, credentials)
+        with self.sessions.begin() as db:
+            for group in range(4):
+                db.add(MaterialStyle(id=group + 1, company_id=1, template_id=1, created_by=1,
+                    source_white_image_id=group + 1, name=f"风格{group}"))
+            for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
+                asset.style_id = (asset.id - 1) // 5 + 1
+        response = self.ar("POST", f"/agent/items/{item}/listing-preparations", json=credentials)
+        self.assertEqual(response.status_code, 200, response.text)
+        identity = response.json()["job_id"]
+        self.prepare_supply(identity)
         with self.sessions() as db:
-            self.assertIsNone(db.get(MatrixItem,item).supply_job_id)
-            self.assertEqual(list(db.scalars(select(MatrixAllocation))), [])
+            links = db.get(SupplyJob, identity).checkpoint["links"]
+            groups = [frozenset(asset["sku"] for asset in link["materials"]) for link in links]
+            self.assertEqual(len(groups), 10)
+            self.assertTrue(all(len(group) == 5 for group in groups))
+            self.assertLess(len(set(groups)), len(groups))
+
+    def test_listing_reports_worker_quota_failure(self):
+        import asyncio
+        from app.supply_worker import claim_job, run_job
+
+        run,_=self.make_run(self.plan(listing=True));item,creds=self.claim(run);self.bind(item,creds)
+        path=f'/agent/items/{item}/listing-preparations'
+        self.assertEqual(self.ar('POST',path,json=creds).status_code,200)
+        with patch('app.supply_worker.sku_use_counts', return_value={f'SOURCE{i:03d}': 3 for i in range(1, 21)}):
+            asyncio.run(run_job(*claim_job(self.sessions),session_factory=self.sessions))
+        response=self.ar('POST',path,json=creds)
+        self.assertEqual(response.status_code,422,response.text)
+        self.assertIn('SKU 额度不足',response.text)
 
     def test_schedule_single_fire_and_offline_missed(self):
         from app.hub_v5.worker import schedule_plan
@@ -2194,7 +2251,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
             job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
-            job.state='completed';job.output_size=10;job.output_sha256='a'*64;job.output_key='test';job.output_expires_at=datetime.utcnow()+timedelta(days=1);db.commit()
+            self.finish_listing_fixture(db, item, key='test', size=10, days=1)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'尚未导入'}).status_code,200)
         with self.sessions() as db:self.assertEqual(db.get(HubUploadTask,db.get(MatrixItem,item).upload_task_id).status,'failed')
@@ -2406,7 +2463,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with self.sessions() as db:
             job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
             self.assertEqual((job.user_id,job.agent_id,job.agent_name),(4,1,'原代理'))
-            self.assertFalse(job.snapshot['internal_usage'])
+            self.assertEqual(job.snapshot['matrix_profile'], 'MY')
         revoke=self.request('PUT','/supply/users/4/matrix',json={'enabled':False,'expected_revision':1})
         self.assertEqual(revoke.status_code,200,revoke.text)
         self.assertEqual(self.request('GET','/hub-v5/environments',uid=4).status_code,403)
@@ -2642,7 +2699,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             db.add(task);db.flush()
             row=db.get(MatrixItem,item);row.upload_task_id=task.id;row.submission='unknown';row.status='awaiting_attention'
             record=db.get(MatrixRun,run['id']);record.status='awaiting_attention';record.frozen={**record.frozen,'config':{'tasks':['listing.catalog']}}
-            db.add(MatrixAllocation(company_id=1,shop_id=shop,combination_hash='f'*64,item_id=item,state='unknown',payload={}))
             db.commit();task_id=task.id
         self.assertEqual(self.request('PUT','/hub-v5/admin/members/2',json={'enabled':False,'expected_revision':1}).status_code,200)
         path=f'/hub-v5/run-items/{item}/resolve'
@@ -2663,7 +2719,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(db.get(HubUploadTask,task_id).status,'cancelled')
             self.assertEqual(db.get(HubUploadTask,task_id).resolved_by,2)
             self.assertEqual(db.get(MatrixItem,item).submission,'not_started')
-            self.assertEqual(db.scalar(select(MatrixAllocation.state).where(MatrixAllocation.item_id==item)),'released')
             self.assertIsNone(db.scalar(select(HubRuntimeLock).where(HubRuntimeLock.company_id==1)).matrix_item_id)
 
     def test_claim_and_scheduler_recheck_matrix_grant(self):
@@ -2791,7 +2846,7 @@ class MatrixMigrationSQLTests(unittest.TestCase):
                     ('legacy-env', 42, None, 0))
                 tables = inspect(connection).get_table_names()
                 self.assertIn('design_groups', tables)
-                self.assertIn('matrix_allocations', tables)
+                self.assertNotIn('matrix_allocations', tables)
                 self.assertIn('connector_releases', tables)
                 self.assertIn('matrix_flash_activities', tables)
                 self.assertIn('matrix_flash_renewals', tables)
@@ -2866,19 +2921,24 @@ class MatrixMemberMigrationTests(unittest.TestCase):
     def test_existing_connector_users_are_preserved_and_new_members_remain_ungranted(self):
         from alembic import command
         from sqlalchemy import create_engine, text
-        from sqlalchemy.orm import Session
-        from app.models import Company
         from app.schema_version import alembic_config
         engine=create_engine('sqlite://')
         try:
             with engine.begin() as connection:
                 config=alembic_config(connection);command.upgrade(config,'20261106_70')
-                with Session(bind=connection) as db:
-                    db.add(Company(id=1,name='迁移公司'))
-                    for uid,role in ((1,Role.COMPANY_ADMIN),(2,Role.MEMBER),(3,Role.MEMBER),(4,Role.DESIGNER)):
-                        db.add(User(id=uid,company_id=1,name=f'成员{uid}',email=f'migration{uid}@test.invalid',password_hash='unused',role=role))
-                    for uid in (2,4):db.add(HubAgent(id=uid,company_id=1,user_id=uid,name=f'旧电脑{uid}',platform='macos',is_active=True,token_hash=str(uid)*64))
-                    db.commit()
+                connection.execute(text("INSERT INTO companies (id,name,is_active,created_at) "
+                                        "VALUES (1,'迁移公司',1,CURRENT_TIMESTAMP)"))
+                for uid, role in ((1, Role.COMPANY_ADMIN), (2, Role.MEMBER), (3, Role.MEMBER), (4, Role.DESIGNER)):
+                    connection.execute(text("INSERT INTO users (id,company_id,name,email,password_hash,role,"
+                                            "token_version,is_active,created_at) "
+                                            "VALUES (:uid,1,:name,:email,'unused',:role,0,1,CURRENT_TIMESTAMP)"),
+                                       {"uid": uid, "name": f"成员{uid}", "email": f"migration{uid}@test.invalid",
+                                        "role": role.name})
+                for uid in (2, 4):
+                    connection.execute(text("INSERT INTO hub_agents (id,company_id,user_id,name,platform,is_active,"
+                                            "token_hash,created_at) "
+                                            "VALUES (:uid,1,:uid,:name,'macos',1,:token,CURRENT_TIMESTAMP)"),
+                                       {"uid": uid, "name": f"旧电脑{uid}", "token": str(uid) * 64})
                 command.upgrade(config,'head')
                 rows=connection.execute(text('SELECT user_id,enabled,collect_enabled,listing_enabled,view_scope FROM matrix_member_permissions')).all()
                 self.assertEqual([tuple(row) for row in rows],[(2,1,1,1,'own')])

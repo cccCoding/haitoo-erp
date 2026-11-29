@@ -14,7 +14,7 @@ class SupplyStatisticsTests(SupplyFixture, unittest.TestCase):
                 material_id=1, successful=True, agent_id=1, agent_name="原代理", completed_at=None):
         job = SupplyJob(id=identity, company_id=company_id, user_id=user_id,
             agent_id=agent_id, agent_name=agent_name, template_id=1, category_catalog_id=1,
-            idempotency_key=f"statistics-{identity}", request_hash="a" * 64, category_blob=b"large-template",
+            idempotency_key=f"statistics-{identity}", request_hash="a" * 64,
             snapshot={"user_name": f"历史用户{user_id}", "strategy": {"link_count": links}},
             state=state, completed_at=completed_at or datetime(2026, 10, 17, 10))
         db.add(job)

@@ -28,7 +28,7 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
                     agent_name="历史代理" if owner == 7 else None,
                     idempotency_key=f"matrix-item-{matrix_keys[identity]}" if identity in matrix_keys
                         else f"list-regression-{identity}", request_hash="a" * 64,
-                    snapshot=snapshot, category_blob=b"c" * 262144,
+                    snapshot=snapshot,
                     checkpoint={"links": [{"description": "y" * 262144}]},
                     export_blob=b"e" * 262144, state="completed", stage="completed",
                     progress={"links_done": 10, "links_total": 10},

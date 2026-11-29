@@ -617,6 +617,7 @@ async def generate_record(db, record_id, api_key=None):
     try:
         market = db.get(TitleMarket, record.market_id)
         snapshot = copy.deepcopy(record.snapshot)
+        task_still_active(db, record)
         if 'keywords' not in snapshot:
             if record.task_id:
                 shared = db.get(TitleTask, record.task_id).snapshot['profile']
@@ -624,7 +625,6 @@ async def generate_record(db, record_id, api_key=None):
                 shared = db.execute(select(SupplyJob.snapshot['title_profile'])
                     .where(SupplyJob.id == snapshot['supply_job_id'])).scalar_one()
             snapshot = {**copy.deepcopy(shared), **snapshot}
-        task_still_active(db, record)
         db.commit()
         if record.title:
             return record_payload(record)

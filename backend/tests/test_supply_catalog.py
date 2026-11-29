@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.credentials import decrypt_secret, encrypt_secret
 from app.models import (Company, MaterialAsset, OperatorGroup, ProductDraft, ProductTemplate, Role, SupplyAgent, SupplyAudit,
-                        SupplyJob, SupplyStrategy, TemplateGroup, TiktokCategoryCatalog, User)
+                        SupplyJob, SupplyJobMaterial, SupplyStrategy, TemplateGroup, TiktokCategoryCatalog, User)
 from app.security import create_access_token, hash_password
 from app.supply_accounts import add_calendar_months
 from app.supply_catalog import router
@@ -115,6 +115,12 @@ class SupplyFixture:
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["id"]
 
+    def prepare_supply(self, identity):
+        from app.supply_worker import prepare_job
+
+        with self.sessions.begin() as db:
+            prepare_job(db, db.get(SupplyJob, identity))
+
     def submit(self, strategy=None, uid=4, key="submit-request-01"):
         if strategy is None:
             strategy = self.create_strategy(uid)
@@ -182,7 +188,7 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(unquote(response.headers["content-disposition"]), f"attachment; filename*=UTF-8''{filename}")
 
-    def test_bothplatforms_strategy_defaults_and_snapshot_keep_insurance(self):
+    def test_bothplatforms_strategy_defaults_apply_at_execution(self):
         from app.tiktok_export import parse_listing_options
 
         content = (Path(__file__).parent / "fixtures/tiktok/indonesia/bothplatforms_menswear_20261026.xlsx").read_bytes()
@@ -204,10 +210,11 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
                         strategy.parameters = {key: value for key, value in strategy.parameters.items() if key != "shipping_insurance"}
                         db.commit()
                 job_id = self.submit(strategy_id, key=f"insurance-{insurance}-request")
+                self.prepare_supply(job_id)
                 with self.sessions() as db:
                     snapshot = db.get(SupplyJob, job_id).snapshot
                     self.assertEqual(snapshot["strategy"]["shipping_insurance"], insurance or "Optional")
-                    self.assertEqual(snapshot["catalog_options"]["shipping_insurance_options"], ["Optional", "Mandatory"])
+                    self.assertNotIn("catalog_options", snapshot)
                 self.request("POST", f"/supply/jobs/{job_id}/cancel", uid=4)
         response = self.request("POST", "/supply/strategies", uid=4,
             json=self.strategy_input(**extra, shipping_insurance="Invalid") if "shipping_insurance" not in extra
@@ -225,7 +232,7 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
             self.assertTrue(items[1]["is_infringing"])
             self.assertFalse(items[2]["is_infringing"])
 
-    def test_infringement_modes_filter_snapshot_and_report_insufficient_materials(self):
+    def test_infringement_modes_filter_live_candidates(self):
         self.add_more_materials()
         with self.sessions() as db:
             for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.id <= 20)):
@@ -233,11 +240,14 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
             db.commit()
         for mode, expected in (("exclude", set(range(21, 41))), ("include", set(range(1, 41))), ("only", set(range(1, 21)))):
             identity = self.submit(self.create_strategy(infringement_filter=mode), key=f"mode-{mode}-request")
+            self.prepare_supply(identity)
             with self.sessions() as db:
-                snap = db.get(SupplyJob, identity).snapshot
-                self.assertEqual(snap["strategy"]["infringement_filter"], mode)
-                self.assertEqual({item["id"] for item in snap["candidates"]}, expected)
-                self.assertTrue(all(item["is_infringing"] == (item["id"] <= 20) for item in snap["candidates"]))
+                job = db.get(SupplyJob, identity)
+                self.assertEqual(job.snapshot["strategy"]["infringement_filter"], mode)
+                self.assertNotIn("candidates", job.snapshot)
+                selected = [item for link in job.checkpoint["links"] for item in link["materials"]]
+                self.assertTrue({item["id"] for item in selected} <= expected)
+                self.assertTrue(all(item["is_infringing"] == (item["id"] <= 20) for item in selected))
             self.request("POST", f"/supply/jobs/{identity}/cancel", uid=4)
         with self.sessions() as db:
             for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.id <= 16)):
@@ -246,8 +256,9 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         strategy = self.create_strategy(infringement_filter="only")
         response = self.request("POST", "/supply/jobs", uid=4,
             json={"strategy_id": strategy, "idempotency_key": "insufficient-only"})
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn("当前筛选条件", response.json()["detail"])
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.assertRaisesRegex(ValueError, "SKU 额度不足"):
+            self.prepare_supply(response.json()["id"])
         self.assertEqual(self.request("POST", "/supply/strategies", uid=4,
             json=self.strategy_input(infringement_filter="bad")).status_code, 422)
 
@@ -262,10 +273,11 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         rows = self.request("GET", "/supply/strategies", uid=4).json()
         self.assertEqual(rows[0]["infringement_filter"], "include")
         job_id = self.submit(identity)
+        self.prepare_supply(job_id)
         with self.sessions() as db:
             snap = db.get(SupplyJob, job_id).snapshot
             self.assertEqual(snap["strategy"]["infringement_filter"], "include")
-            self.assertIn(1, [item["id"] for item in snap["candidates"]])
+            self.assertNotIn("candidates", snap)
         edited = self.request("PATCH", f"/supply/strategies/{identity}", uid=4, json=self.strategy_input())
         self.assertEqual(edited.json()["infringement_filter"], "include")
         # 已有显式设置也不能被旧客户端省略字段的更新覆盖。
@@ -814,12 +826,14 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         with self.sessions() as db:
             self.assertEqual(db.query(SupplyJob).count(), 1)
 
-    def test_submission_snapshot_survives_normal_unlisting_unpublishing_and_catalog_deletion(self):
+    def test_submission_stores_only_summary_and_defers_asset_checks(self):
         identity = self.submit()
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
             original_snapshot = copy.deepcopy(job.snapshot)
-            original_blob = bytes(job.category_blob)
+            self.assertEqual(job.checkpoint, {})
+            self.assertEqual(set(job.snapshot), {"strategy", "user_name"})
+            self.assertEqual(db.query(SupplyJobMaterial).count(), 0)
         self.assertEqual(self.request("PATCH", "/supply/materials/1", json={"supply_listed": False}).status_code, 200)
         self.assertEqual(self.request("PATCH", "/supply/templates/1", json={"supply_public": False}).status_code, 200)
         with self.sessions() as db:
@@ -829,7 +843,8 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
             job = db.get(SupplyJob, identity)
             self.assertEqual(job.state, "queued")
             self.assertEqual(job.snapshot, original_snapshot)
-            self.assertEqual(job.category_blob, original_blob)
+        with self.assertRaisesRegex(HTTPException, "请选择本公司已公开的产品模板"):
+            self.prepare_supply(identity)
         self.assertEqual(self.request("GET", f"/supply/jobs/{identity}", uid=4).status_code, 200)
         self.image_mock.assert_not_called()
 

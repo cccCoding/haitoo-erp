@@ -200,14 +200,12 @@ class AttentionChecksTests(FlashSaleTests):
         with self.sessions() as db:self.assertEqual(db.get(MatrixDevice,1).capabilities['attention.check'],['MY'])
 
     def attention_listing_setup(self):
-        from app.models import SupplyJob
         run,_=self.make_run(self.plan(listing=True))
         item,creds=self.claim(run)
         self.bind(item,creds)
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
         with self.sessions() as db:
-            job=db.get(SupplyJob,db.get(MatrixItem,item).supply_job_id)
-            job.state='completed';job.output_size=100;job.output_sha256='a'*64;job.output_key='stub';job.output_expires_at=s.utcnow()+timedelta(days=7)
+            self.finish_listing_fixture(db, item)
             db.get(MatrixDevice,1).capabilities={'shop.collect':['MY'],'listing.catalog':['MY'],'attention.check':['MY']}
             db.commit()
         self.ar('POST',f'/agent/items/{item}/listing-preparations',json=creds)
@@ -240,6 +238,38 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertNotIn('not-executed',[a['action'] for a in info['manual_actions']])
         self.assertEqual(self.attention_decide(item,info,'completed').status_code,200)
         with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).result['attention_decisions']['item']['source'],'manual')
+
+    def test_attention_listing_retry_uses_only_the_new_submission_receipt(self):
+        item = self.attention_listing_setup()
+        info = self.attention_start(item)
+        creds = self.attention_claim(info['check_id'])
+        response = self.ar('POST', f"/agent/attention-checks/{info['check_id']}/report", json={
+            **creds, 'outcome': 'unknown', 'file_sha256': 'a' * 64,
+            'listing_receipt': {'accepted': [], 'rejected': [0], 'receipt': '第一轮部分回执'},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        path = f'/hub-v5/run-items/{item}/attention'
+        response = self.attention_decide(item, self.request('GET', path).json(), 'not-executed')
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self.attention_decide(item, response.json(), 'continue')
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.sessions() as db:
+            row = db.get(MatrixItem, item)
+            run_id = row.run_id
+            self.assertNotIn('listing', row.result)
+        _, creds = self.claim(self.request('GET', f'/hub-v5/runs/{run_id}').json())
+        self.bind(item, creds)
+        agent_path = f'/agent/items/{item}'
+        response = self.ar('POST', agent_path + '/listing-preparations', json=creds)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['sha256'], 'a' * 64)
+        response = self.ar('POST', agent_path + '/submission', json=creds)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self.ar('POST', agent_path + '/listing-result', json={
+            **creds, 'accepted': list(range(10)), 'rejected': [], 'receipt': '第二轮全部接受',
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {'status': 'confirmed', 'partial': False})
 
     def test_attention_manual_flash_link_fills_only_unique_match(self):
         from app.hub_v5 import flash_sales as flash

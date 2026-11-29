@@ -271,16 +271,6 @@ class MatrixCommand(TenantRow, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
 
 
-class MatrixAllocation(TenantRow, Base):
-    __tablename__ = "matrix_allocations"
-    __table_args__ = (UniqueConstraint("shop_id", "combination_hash", name="uq_matrix_shop_combination"),)
-    shop_id: Mapped[int] = mapped_column(Integer)
-    combination_hash: Mapped[str] = mapped_column(String(64))
-    item_id: Mapped[int] = mapped_column(Integer, index=True)
-    state: Mapped[str] = mapped_column(String(24), default="reserved")
-    payload: Mapped[dict] = mapped_column(JSON)
-
-
 class MatrixCollection(TenantRow, Base):
     __tablename__ = "matrix_collections"
     __table_args__ = (UniqueConstraint("item_id", "content_hash", name="uq_matrix_collection"),)

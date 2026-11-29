@@ -15,7 +15,6 @@ from app.credentials import encrypt_secret
 from app.models import Company, ProductTemplate, SupplyJob, SupplyStrategy
 from app.supply_worker import claim_job, request_market_title, run_job
 from app.supply_common import validate_title_fallback
-from app.supply_quota import QUOTA_VERSION
 from app.title_api import router as title_router
 from app.title_models import TitleKeyword, TitleRecord, TitleTemplateProfile
 from app.title_service import get_market, profile_snapshot
@@ -81,6 +80,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
 
     def test_unretained_attributes_visible_only_to_managers_in_job_detail(self):
         identity = self.submit(self.create_strategy())
+        self.prepare_supply(identity)
         missing = [{'tag': '结构设计', 'value': '长袖', 'reason': '模型未返回该属性'}]
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
@@ -114,6 +114,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
         response = self.request('PATCH', f'/supply/strategies/{identity}', uid=4, json=self.strategy_input())
         self.assertEqual(response.json()['title_site'], 'ID')
         job_id = self.submit(identity)
+        self.prepare_supply(job_id)
         with self.sessions() as db:
             snap = db.get(SupplyJob, job_id).snapshot
             self.assertEqual((snap['title_profile']['site'], snap['title_profile']['language']), ('ID', 'id'))
@@ -124,6 +125,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
             db.commit()
         self.assertEqual(self.request('GET', '/supply/strategies', uid=4).json()[0]['title_site'], 'MY')
         job_id = self.submit(identity, key='legacy-default-MY')
+        self.prepare_supply(job_id)
         with self.sessions() as db:
             snap = db.get(SupplyJob, job_id).snapshot
             self.assertEqual(snap['strategy']['title_site'], 'MY')
@@ -131,6 +133,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
 
     def test_title_diagnostics_follow_job_permissions_and_isolate_records(self):
         identity = self.submit(self.create_strategy())
+        self.prepare_supply(identity)
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
             market_id = job.snapshot['title_market_id']
@@ -169,33 +172,29 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
         for uid in (5, 7):
             self.assertEqual(self.request('GET', f'/supply/jobs/{identity}/title-diagnostics', uid=uid).status_code, 404)
 
-    def test_missing_market_profile_and_required_facts_block_submission(self):
+    def test_missing_market_profile_and_required_facts_fail_after_submission(self):
         strategy = self.create_strategy(title_site='ID')
-        for field in ('gender', 'age_group', 'category'):
-            with self.sessions() as db:
+        for field in ('gender', 'age_group', 'category', 'profile', 'market'):
+            with self.sessions.begin() as db:
                 profile = self.profile(db, 'ID')
-                original = getattr(profile, field)
-                setattr(profile, field, '' if field == 'category' else None)
-                db.commit()
-            response = self.request('POST', '/supply/jobs', uid=4,
-                json={'strategy_id': strategy, 'idempotency_key': f'missing-{field}'})
-            self.assertEqual(response.status_code, 400, response.text)
-            self.assertEqual(response.json()['detail'], '请联系管理员完善印尼站点该模板的词库配置')
-            with self.sessions() as db:
-                setattr(self.profile(db, 'ID'), field, original)
-                db.commit()
-        with self.sessions() as db:
-            db.delete(self.profile(db, 'ID'))
-            db.commit()
-        response = self.request('POST', '/supply/jobs', uid=4,
-            json={'strategy_id': strategy, 'idempotency_key': 'missing-profile'})
-        self.assertEqual(response.status_code, 400, response.text)
-        with self.sessions() as db:
-            db.delete(get_market(db, 1, site='ID', language='id'))
-            db.commit()
-        response = self.request('POST', '/supply/jobs', uid=4,
-            json={'strategy_id': strategy, 'idempotency_key': 'missing-market'})
-        self.assertEqual(response.status_code, 400, response.text)
+                if field == 'profile':
+                    db.delete(profile)
+                elif field == 'market':
+                    db.delete(get_market(db, 1, site='ID', language='id'))
+                else:
+                    original = getattr(profile, field)
+                    setattr(profile, field, '' if field == 'category' else None)
+            identity = self.submit(strategy, key=f'missing-{field}')
+            claimed = claim_job(self.sessions)
+            self.assertEqual(claimed[0], identity)
+            asyncio.run(run_job(*claimed, session_factory=self.sessions))
+            with self.sessions.begin() as db:
+                job = db.get(SupplyJob, identity)
+                self.assertEqual(job.state, 'failed')
+                self.assertEqual(job.error, '请联系管理员完善印尼站点该模板的词库配置')
+                if field not in ('profile', 'market'):
+                    setattr(self.profile(db, 'ID'), field, original)
+        self.assertEqual(self.exports, [])
 
     def test_unset_localized_fallbacks_export_english(self):
         for site in ('MY', 'ID'):
@@ -224,7 +223,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(len({link['title'] for link in links}), 10)
         self.assertTrue(all(link['title'].endswith(f' - L{index + 1:02d}') for index, link in enumerate(links)))
 
-    def test_unapproved_localized_fallback_is_available_and_configuration_is_frozen_on_submit(self):
+    def test_unapproved_localized_fallback_is_available_and_configuration_is_retained_after_first_selection(self):
         for site, title in (('MY', 'Gaun Wanita Dewasa Lengan Panjang'), ('ID', 'Daster Wanita Dewasa Lengan Panjang')):
             with self.subTest(site=site):
                 with self.sessions() as db:
@@ -233,6 +232,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
                     db.commit()
                 strategy = self.create_strategy(title_site=site, title_requirements='Keep confirmed facts')
                 identity = self.submit(strategy, key=f'localized-fallback-{site}')
+                self.prepare_supply(identity)
                 with self.sessions() as db:
                     original = copy.deepcopy(db.get(SupplyJob, identity).snapshot)
                     profile = self.profile(db, site)
@@ -248,7 +248,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
                 self.assertTrue(all(link['title'].startswith(title) for link in links))
                 self.assertTrue(all('英文兜底' not in link['title_warnings'][0] for link in links))
                 self.assert_exported_titles(links)
-                original.pop('candidates')
+                original.pop('title_profile')
                 with self.sessions() as db:
                     self.assertEqual(db.get(SupplyJob, identity).snapshot, original)
                     records = db.scalars(select(TitleRecord).where(TitleRecord.snapshot['supply_job_id'].as_integer() == identity)).all()
@@ -305,6 +305,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
             self.profile(db).fallback_title = title
             db.commit()
         identity = self.submit()
+        self.prepare_supply(identity)
         with self.sessions() as db:
             profile = db.get(SupplyJob, identity).snapshot['title_profile']
             self.assertEqual(profile['fallback_title'], title)
@@ -337,6 +338,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
                     return {'title': f'{core} Wanita Dewasa Lengan Panjang'}
 
                 identity = self.submit(self.create_strategy(title_site=site, title_requirements='Use confirmed sleeves'), key=f'generate-{site}')
+                self.prepare_supply(identity)
                 with self.sessions() as db:
                     word = db.get(TitleKeyword, word_id)
                     word.phrase, word.status = 'Changed after submission', 'disabled'
@@ -431,6 +433,7 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
     def test_reclaimed_job_reuses_checkpoint_and_uncheckpointed_title_without_duplicate_records(self):
         identity = self.submit()
         claimed = claim_job(self.sessions)
+        self.prepare_supply(identity)
         with self.sessions() as db:
             links = copy.deepcopy(db.get(SupplyJob, identity).checkpoint['links'])
         generated = []
@@ -443,8 +446,12 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
                         generation_id=result['generation_id'], title_warnings=result['warnings'])
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
-            job.checkpoint = {'links': links, 'quota_version': QUOTA_VERSION}
+            job.checkpoint = {'links': links}
             job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
+            pending = db.get(TitleRecord, generated[1]['generation_id'])
+            pending.title = None
+            pending.lease_owner = "interrupted-worker"
+            pending.lease_expires_at = datetime.utcnow() + timedelta(minutes=6)
             self.assertTrue(all(record.adopted_at is None for record in db.scalars(select(TitleRecord))))
             db.commit()
         with patch('app.title_service.ask_json', new=AsyncMock()) as model:
@@ -457,30 +464,10 @@ class SupplyTitleTests(SupplyFixture, unittest.TestCase):
             self.assertEqual(len(records), 10)
             self.assertTrue(all(record.adopted_at for record in records))
 
-    def test_legacy_reallocation_generates_new_title_records_and_keeps_old_history(self):
-        identity = self.submit()
-        claimed = claim_job(self.sessions)
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            group = job.snapshot['candidates'][:5]
-            job.checkpoint = {'links': [{'index': index, 'materials': group, 'title': None}
-                                       for index in range(10)]}
-            db.commit()
-        old = asyncio.run(request_market_title(identity, claimed[1], 0, group[0]['url'], self.sessions))
-        with self.sessions() as db:
-            db.get(SupplyJob, identity).lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
-            db.commit()
-        links = self.finish(identity)
-        self.assertNotIn(old['generation_id'], [link['generation_id'] for link in links])
-        with self.sessions() as db:
-            self.assertIsNone(db.get(TitleRecord, old['generation_id']).adopted_at)
-            records = db.scalars(select(TitleRecord)).all()
-            self.assertEqual(len(records), 11)
-            self.assertEqual(sum(record.adopted_at is not None for record in records), 10)
-
     def test_cancelled_or_reclaimed_execution_never_uses_fallback(self):
         for action in ('cancel', 'reclaim'):
             identity = self.submit(key=f'execution-{action}')
+            self.prepare_supply(identity)
             claimed = claim_job(self.sessions)
 
             async def lose_execution(*args, **kwargs):

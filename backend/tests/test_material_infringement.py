@@ -6,34 +6,37 @@ from sqlalchemy import create_engine, event, inspect, select, text
 
 from app import main
 from app.image_files import file_ticket
-from app.models import MaterialAsset, PodTask, ProductTemplate, TaskStatus, User
+from app.models import MaterialAsset, PodTask, ProductTemplate, SupplyJob, TaskStatus, User
 from app.schema_version import alembic_config
 from tests.image_file_helpers import index_urls
 from tests.test_supply_catalog import SupplyFixture
 
 
 class MaterialInfringementTests(SupplyFixture, unittest.TestCase):
-    def test_library_flag_updates_are_visible_in_supply_and_new_job_candidates(self):
+    def test_library_flag_updates_are_visible_in_supply_and_job_selection(self):
         def supply_flags():
             response = self.request("GET", "/supply/materials", uid=1)
             self.assertEqual(response.status_code, 200, response.text)
             return {row["id"]: row["is_infringing"] for row in response.json()["items"]}
         self.assertFalse(supply_flags()[1])
         response = self.request("PATCH", "/material-assets/infringement", uid=2,
-            json={"material_asset_ids": [1, 2, 3, 4, 5], "is_infringing": True})
+            json={"material_asset_ids": list(range(1, 19)), "is_infringing": True})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertTrue(all(supply_flags()[identity] for identity in range(1, 6)))
+        self.assertTrue(all(supply_flags()[identity] for identity in range(1, 19)))
         job_id = self.submit(self.create_strategy(infringement_filter="only"))
         response = self.request("PATCH", "/material-assets/1/infringement", uid=2,
             json={"is_infringing": False})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse(supply_flags()[1])
         self.assertTrue(supply_flags()[2])
+        self.configure_supply_titles()
+        self.prepare_supply(job_id)
         with self.sessions() as db:
-            from app.models import SupplyJob
-            candidates = db.get(SupplyJob, job_id).snapshot["candidates"]
-            self.assertEqual({item["id"] for item in candidates}, set(range(1, 6)))
-            self.assertTrue(all(item["is_infringing"] for item in candidates))
+            job = db.get(SupplyJob, job_id)
+            self.assertNotIn("candidates", job.snapshot)
+            selected = [item for link in job.checkpoint["links"] for item in link["materials"]]
+            self.assertEqual({item["id"] for item in selected}, set(range(2, 19)))
+            self.assertTrue(all(item["is_infringing"] for item in selected))
 
     def setUp(self):
         super().setUp()

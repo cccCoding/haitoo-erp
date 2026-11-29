@@ -393,7 +393,9 @@ class MatrixRuntime:
                             if not tiktok.allowed(page.url,site,**profile_args):
                                 raise RuntimeError('当前页面不属于目标站点入口，尚未导入')
                             if adapter is tiktok:await upload_ready()
-                            atomic(journal_path,{**journal,'submission':'intent_recorded','file_sha256':file['sha256']})
+                            journal.pop('listing_receipt', None)
+                            journal.update(submission='intent_recorded', file_sha256=file['sha256'])
+                            atomic(journal_path, journal)
                             await self.progress('submission_pending','目标环境已就绪，正在保存提交意图，准备向平台导入商品')
                             await self.client.post(self.path('submission'),json=self.credentials());submitted=True
                         # 只给插件受控页面和提交回调，不分发服务器令牌。
@@ -412,7 +414,8 @@ class MatrixRuntime:
                             and result.get('imported_count') == file['expected_count']
                             and not result.get('accepted') and not result.get('rejected'))
                         if not result or not count_receipt and set(result.get('accepted',[]))|set(result.get('rejected',[]))!=set(range(file['expected_count'])):raise RuntimeError('平台回执无法核对全部商品，提交结果未知')
-                        atomic(journal_path,{**journal,'listing_receipt':result,'file_sha256':file['sha256']})
+                        journal.update(listing_receipt=result, file_sha256=file['sha256'])
+                        atomic(journal_path, journal)
                         response=await self.client.post(self.path('listing-result'),json={**self.credentials(),**result})
                         listing_confirmed=response['status']=='confirmed'
                         if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')

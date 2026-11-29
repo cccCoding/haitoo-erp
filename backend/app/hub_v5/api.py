@@ -689,7 +689,7 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
         item.status="succeeded" if not has_rejections and ("shop.collect" not in run.frozen["config"]["tasks"] or item.collection_status=="committed") else "partial_success"
     elif payload.action=="confirm-not-submitted":
         if not item.upload_task_id or item.submission not in {"request_sent","unknown"}:s.fail("仅结果未知的上品可以核对为未提交")
-        if item.result.get("listing",{}).get("accepted") or db.scalar(select(MatrixAllocation.id).where(MatrixAllocation.item_id==identity,MatrixAllocation.state=="confirmed")):
+        if listing.has_accepted(item):
             s.fail("已有商品确认提交，不能将整份文件确认为未提交")
         task=db.get(HubUploadTask,item.upload_task_id)
         if not task:s.fail("原上品记录不存在")
@@ -698,17 +698,16 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
         hub.finish_attempt(db,task,'cancelled')
         item.status,item.stage,item.submission="cancelled","manually_not_submitted","not_started"
         item.result={**item.result,"manual_not_submitted":payload.evidence}
-        for allocation in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id==identity,MatrixAllocation.state!="confirmed")):allocation.state="released"
     elif payload.action in {"retry","retransmit"}:
         if run.owner_id!=actor.id:s.fail("仅任务所有者可重新执行",403)
         if run.stop_requested:s.fail("该运行已停止，请创建新运行")
         permissions.require_tasks(db,actor,run.frozen["config"]["tasks"])
         if payload.action=="retry" and item.submission=="confirmed":s.fail("上品已确认完成，禁止重新导入；可重传原采集包或新建纯采集运行")
-        if payload.action=="retry":listing.reserve_retry(db,item)
+        if payload.action=="retry":listing.require_retryable_file(db, item)
         if payload.action=="retry" and item.upload_task_id:
             task=db.get(HubUploadTask,item.upload_task_id);hub.require_file(task)
-            item.submission="not_started"; task.status,task.stage,task.claim_token,task.lease_expires_at="queued","queued",None,None
-            item.result={k:v for k,v in item.result.items() if k not in {"retransmit_only", "listing"}}
+            listing.reset_for_retry(item)
+            task.status,task.stage,task.claim_token,task.lease_expires_at="queued","queued",None,None
         if payload.action=="retransmit":
             if not db.scalar(select(MatrixCollection.id).where(MatrixCollection.item_id==identity)):s.fail("没有持久化采集包")
             item.result={**item.result,"retransmit_only":True}
@@ -716,7 +715,6 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
     else:
         if item.submission in {"request_sent","unknown"}:s.fail("提交结果未知，须先核对已提交或未提交")
         item.status,item.stage="cancelled","cancelled"
-        for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == identity, MatrixAllocation.state.in_(["reserved", "prepared"]))): row.state = "released"
     s.release_guard(db,item)
     s.audit(db,actor,"item."+payload.action,identity,{"evidence":payload.evidence})
     s.event(db,item,"manual.resolve",{"action":payload.action,"evidence":payload.evidence})

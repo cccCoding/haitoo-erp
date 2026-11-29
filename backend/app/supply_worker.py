@@ -18,12 +18,11 @@ from .config import get_settings
 from .supply_title_rules import MINIMUM, MAXIMUM, TARGET_MINIMUM, TARGET_MAXIMUM
 from .ai_providers import DEEPSEEK_TITLE_MODEL, ProviderError, validate_generated_title
 from .database import SessionLocal
-from .models import Company, ProductTemplate, SupplyJob, SupplyJobMaterial, User
-from .supply_common import (ACTIVE_STATES, digest, eligible_materials,
-    lock_company, normalize_title, now, sizes, supply_title_snapshot, template_snapshot,
-    template_version, user_can_run)
+from .models import Company, SupplyJob, SupplyJobMaterial, SupplyStrategy, TiktokCategoryCatalog, User
+from .supply_common import (ACTIVE_STATES, clear_title_profile, eligible_materials,
+    normalize_title, now, sizes, supply_title_snapshot, template_version, user_can_run, validate_strategy)
 from .supply_files import delete_supply_export, list_supply_exports, upload_supply_export
-from .supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts, validate_link_quota
+from .supply_quota import INSUFFICIENT_MATERIALS, allocate_links, sku_use_counts
 from .image_files import resolve_export_images
 from .tiktok_export import build_workbook
 
@@ -102,6 +101,7 @@ def _cancel(job, message):
     job.state, job.stage, job.error, job.completed_at = "cancelled", "cancelled", message, now()
     job.lease_owner, job.lease_expires_at = None, None
     job.export_blob = None
+    clear_title_profile(job)
     job.lease_epoch += 1
 
 
@@ -209,20 +209,23 @@ async def request_market_title(job_id, epoch, index, first_image, session_factor
     from .title_markets import market_labels
     from .supply_common import validate_title_fallback
     with session_factory() as db:
-        user_id, market_id, profile, quota_version = db.execute(select(
+        job = db.execute(select(
             SupplyJob.user_id, SupplyJob.snapshot['title_market_id'].as_integer(),
-            SupplyJob.snapshot['title_profile'], SupplyJob.checkpoint['quota_version'].as_integer(),
-        ).where(SupplyJob.id == job_id)).one()
+            SupplyJob.snapshot['title_profile'], SupplyJob.lease_epoch,
+        ).where(SupplyJob.id == job_id, SupplyJob.state == "running",
+                SupplyJob.lease_expires_at > now()).with_for_update()).one_or_none()
+        if not job or job.lease_epoch != epoch:
+            raise LostLease()
+        user_id, market_id, profile, _ = job
         market = db.get(TitleMarket, market_id)
         profile.update(supply_job_id=job_id, supply_epoch=epoch)
-        request_key = ['supply', job_id, index]
-        if quota_version:
-            # 旧任务重新选图后不能复用旧首图的标题记录；同版本重试仍保持幂等。
-            request_key.extend(['sku-quota', quota_version])
         record = create_record(db, market, user_id, profile, first_image,
-            request_key, supply=True)
-        # 执行 epoch 是权限检查，不改变已固定的商品、词库或策略。
-        record.snapshot = {**record.snapshot, 'supply_epoch': epoch}
+            ['supply', job_id, index], supply=True)
+        if record.snapshot.get('supply_epoch') != epoch:
+            # 新执行者沿用同一条标题记录，释放上一轮已失效的标题租约。
+            db.refresh(record, with_for_update=True)
+            record.snapshot = {**record.snapshot, 'supply_epoch': epoch}
+            record.lease_owner = record.lease_expires_at = None
         db.commit()
         try:
             result = await generate_record(db, record.id)
@@ -251,6 +254,47 @@ async def request_market_title(job_id, epoch, index, first_image, session_factor
         return {**result, 'generation_id': record.id}
 
 
+def prepare_job(db, job):
+    if not job.checkpoint.get("links"):
+        strategy = db.get(SupplyStrategy, job.strategy_id) if job.strategy_id else None
+        if not strategy or strategy.company_id != job.company_id or strategy.user_id != job.user_id:
+            raise ValueError("货盘策略已删除或不可用，请重新提交")
+        parameters = copy.deepcopy(strategy.parameters)
+        parameters["name"] = strategy.name
+        parameters.pop("title_requirements", None)
+        parameters.setdefault("infringement_filter", "include")
+        parameters.setdefault("title_site", "MY")
+        template, catalog, template_data, _ = validate_strategy(db, db.get(User, job.user_id), parameters)
+        matrix_profile = job.snapshot.get("matrix_profile")
+        if matrix_profile:
+            from .hub_v5.service import require_strategy_profile
+            require_strategy_profile(matrix_profile, catalog, parameters)
+        candidates = eligible_materials(db, job.company_id, template.id, template_version(template_data),
+                                        parameters["infringement_filter"])
+        if not candidates:
+            raise ValueError("当前模板没有符合筛选条件的上架素材")
+        if matrix_profile and len(candidates) > 20000:
+            raise ValueError("单站点候选素材超过20000条，请缩小公开货盘模板范围")
+        used = sku_use_counts(db, job.company_id, job.user_id, [item["sku"] for item in candidates])
+        try:
+            links = allocate_links(candidates, parameters["sku_count"], parameters["link_count"],
+                                   str(job.id), used, sample=style_sample)
+        except ValueError as exc:
+            if str(exc) == INSUFFICIENT_MATERIALS:
+                raise ValueError("手头剩余素材的 SKU 额度不足以生成所需链接，请减少链接数量或补充素材") from exc
+            raise
+        title_context = supply_title_snapshot(db, job.company_id, template_data, parameters["title_site"])
+        job.snapshot = {**job.snapshot, **title_context, "strategy": parameters,
+                        "template": template_data, "catalog_type": catalog.template_type}
+        job.checkpoint = {"links": links}
+        job.template_id, job.category_catalog_id = template.id, catalog.id
+        job.progress = {"links_done": 0, "links_total": len(links)}
+        job.stage = "titles"
+    return {"strategy": job.snapshot["strategy"], "template": job.snapshot["template"],
+            "catalog_type": job.snapshot["catalog_type"], "catalog_id": job.category_catalog_id,
+            "company_id": job.company_id, "export_blob": job.export_blob}
+
+
 async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
     settings = get_settings()
     dead = asyncio.Event()
@@ -274,38 +318,11 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
 
     beat = asyncio.create_task(heartbeat())
     try:
-        def prepare(db, job):
-            upgrade_titles = job.snapshot.get('title_engine') != 'v2'
-            if upgrade_titles:
-                snapshot = job.snapshot
-                title_site = snapshot["strategy"].get("title_site", "MY")
-                job.snapshot = {**snapshot, **supply_title_snapshot(db, job.company_id, snapshot["template"], title_site)}
-            if (job.checkpoint or {}).get("quota_version") != QUOTA_VERSION:
-                # 旧检查点可能在单批次内已经超限；旧标题、Excel 均与旧选图绑定。
-                snapshot = job.snapshot
-                used = sku_use_counts(db, job.company_id, job.user_id,
-                                      [item["sku"] for item in snapshot["candidates"]])
-                links = allocate_links(snapshot["candidates"], snapshot["strategy"]["sku_count"],
-                    snapshot["strategy"]["link_count"], snapshot["seed"], used, sample=style_sample)
-                job.checkpoint = {"links": links, "quota_version": QUOTA_VERSION}
-            elif upgrade_titles:
-                # 保留已经分配的素材（包括矩阵预占），重新生成词库标题与 Excel。
-                links = [{key: value for key, value in link.items()
-                          if key not in ('title', 'title_source', 'title_warnings', 'generation_id')}
-                         for link in job.checkpoint["links"]]
-                job.checkpoint = {"links": links, "quota_version": QUOTA_VERSION}
-            else:
-                links = None
-            if links is not None:
-                job.export_blob, job.upload_attempts = None, 0
-                job.progress = {"links_done": 0, "links_total": len(links)}
-                job.stage = "titles"
-            return {"snapshot": copy.deepcopy(job.snapshot), "company_id": job.company_id,
-                "export_blob": job.export_blob}
-        data = mutate(job_id, epoch, owner, prepare, session_factory,
-                      columns=(SupplyJob.snapshot, SupplyJob.checkpoint, SupplyJob.export_blob))
-        snap, company_id = data["snapshot"], data["company_id"]
-        strategy, template = snap["strategy"], snap["template"]
+        data = mutate(job_id, epoch, owner, prepare_job, session_factory,
+                      columns=(SupplyJob.strategy_id, SupplyJob.snapshot, SupplyJob.checkpoint,
+                               SupplyJob.category_catalog_id, SupplyJob.export_blob))
+        strategy, template = data["strategy"], data["template"]
+        company_id = data["company_id"]
 
         if not data["export_blob"]:
             async def generate(index):
@@ -346,11 +363,13 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 raise ValueError("最终数据超过 4,994 行")
             with session_factory() as db:
                 resolve_export_images(db, company_id, products)
-                category_blob = bytes(db.execute(select(SupplyJob.category_blob)
-                    .where(SupplyJob.id == job_id)).scalar_one())
+                category_blob = db.scalar(select(TiktokCategoryCatalog.template_blob).where(
+                    TiktokCategoryCatalog.id == data["catalog_id"], TiktokCategoryCatalog.company_id == company_id))
+                if not category_blob:
+                    raise ValueError("任务使用的类目模板已删除或不可用，请重新提交")
             content = await asyncio.to_thread(build_workbook, template=SimpleNamespace(**template),
                 category=strategy["category_name"], cod=strategy["cod"], attributes=strategy["attributes"],
-                products=products, template_bytes=category_blob, template_type=snap["catalog_type"],
+                products=products, template_bytes=bytes(category_blob), template_type=data["catalog_type"],
                 shipping_insurance=strategy.get("shipping_insurance"))
             mutate(job_id, epoch, owner, lambda db, job: setattr(job, "export_blob", content), session_factory)
         else:
@@ -372,6 +391,7 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 if attempt >= 4:
                     job.state, job.stage, job.error, job.completed_at = "failed", "failed", "R2 上传失败，重试次数已用尽", now()
                     job.export_blob = None
+                    clear_title_profile(job)
                 else:
                     job.state, job.stage = "retry_wait", "upload"
                     job.available_at = now() + timedelta(seconds=RETRY_DELAYS[attempt - 1])
@@ -381,10 +401,6 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
             return
 
         def complete(db, job):
-            used = sku_use_counts(db, company_id, job.user_id,
-                [item["sku"] for link in job.checkpoint["links"] for item in link["materials"]])
-            validate_link_quota(job.checkpoint["links"], used)
-            candidate_versions = {candidate["version_hash"] for candidate in snap["candidates"]}
             for link in job.checkpoint["links"]:
                 if link.get('generation_id'):
                     from .title_models import TitleRecord
@@ -397,9 +413,9 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 for item in link["materials"]:
                     db.add(SupplyJobMaterial(company_id=company_id, job_id=job_id,
                         material_id=item["id"], sku=item["sku"], version_hash=item["version_hash"],
-                        source="replacement" if item["version_hash"] not in candidate_versions else "snapshot",
+                        source="live",
                         link_index=link["index"], successful=True))
-            job.snapshot = {key: value for key, value in snap.items() if key != "candidates"}
+            clear_title_profile(job)
             job.output_key, job.output_sha256, job.output_size = uploaded["key"], uploaded["sha256"], uploaded["size"]
             job.output_expires_at = now() + timedelta(days=settings.supply_file_retention_days)
             job.state, job.stage, job.completed_at, job.error = "completed", "completed", now(), None
@@ -414,7 +430,13 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
         logger.warning("货盘任务失败 | job=%s error_type=%s", job_id, type(exc).__name__)
         def fail(db, job):
             job.state, job.stage, job.completed_at = "failed", "failed", now()
-            job.error = str(exc)[:500] if isinstance(exc, (ValueError, HTTPException)) else "生成失败，请联系管理员或重新提交"
+            if isinstance(exc, HTTPException):
+                job.error = str(exc.detail)[:500]
+            elif isinstance(exc, ValueError):
+                job.error = str(exc)[:500]
+            else:
+                job.error = "生成失败，请联系管理员或重新提交"
+            clear_title_profile(job)
             job.lease_owner, job.lease_expires_at, job.export_blob = None, None, None
         with suppress(LostLease):
             mutate(job_id, epoch, owner, fail, session_factory)

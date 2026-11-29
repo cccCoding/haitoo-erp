@@ -15,12 +15,11 @@ from sqlalchemy import event, select
 
 from app.ai_providers import ProviderError
 from app.credentials import encrypt_secret
-from app.models import (Company, MaterialAsset, MaterialStyle, ProductTemplate, SupplyJob,
-                        SupplyJobMaterial, TiktokCategoryCatalog, User, UserTemplateWhiteImage)
-from app.supply_common import (digest, eligible_materials, normalize_title,
-                              supply_title_snapshot, template_snapshot, template_version)
-from app.supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
-from app.title_models import TitleRecord, TitleTemplateProfile
+from app.models import (Company, MaterialAsset, MaterialStyle, SupplyJob,
+                        SupplyJobMaterial, SupplyStrategy, TiktokCategoryCatalog, User, UserTemplateWhiteImage)
+from app.supply_common import normalize_title
+from app.supply_quota import sku_use_counts
+from app.title_models import TitleRecord
 if __package__:
     from .test_supply_catalog import SupplyFixture
 else:
@@ -131,13 +130,14 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
                 job_id = self.make_job(uid=4 if insurance is None else 7)
                 with self.sessions() as db:
                     job = db.get(SupplyJob, job_id)
-                    snapshot = copy.deepcopy(job.snapshot)
-                    snapshot["strategy"].update(category_name=options["categories"][0]["name"], attributes={"product_property/100198": "Embroidery"})
+                    strategy = db.get(SupplyStrategy, job.strategy_id)
+                    parameters = {**strategy.parameters, "category_name": options["categories"][0]["name"],
+                                  "attributes": {"product_property/100198": "Embroidery"}}
                     if insurance is not None:
-                        snapshot["strategy"]["shipping_insurance"] = insurance
+                        parameters["shipping_insurance"] = insurance
                     else:
-                        snapshot["strategy"].pop("shipping_insurance", None)
-                    job.snapshot = snapshot
+                        parameters.pop("shipping_insurance", None)
+                    strategy.parameters = parameters
                     db.commit()
                 self.run_job(job_id)
                 self.assert_completed(job_id)
@@ -145,7 +145,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
                 self.assertEqual(len(rows), 100)
                 self.assertEqual({row["shipping_insurance"] for row in rows}, {insurance or "Optional"})
 
-    def test_each_generated_link_obeys_snapshot_filter_after_flags_change(self):
+    def test_each_generated_link_uses_current_filter_flags(self):
         self.add_more_materials()
         for mode, uid in (("exclude", 4), ("include", 7), ("only", 2)):
             with self.sessions() as db:
@@ -154,7 +154,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
                 db.commit()
             identity = self.submit(self.create_strategy(uid=uid, infringement_filter=mode), uid=uid,
                                    key=f"filter-{mode}-job")
-            # 提交后反转标记，执行仍须使用原候选和标记快照。
+            # 排队期间反转侵权标记，执行时使用当前结果。
             with self.sessions() as db:
                 for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
                     asset.is_infringing = not asset.is_infringing
@@ -164,7 +164,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             for link in checkpoint["links"]:
                 self.assertEqual(len(link["materials"]), 5)
                 for item in link["materials"]:
-                    self.assertEqual(item["is_infringing"], item["id"] <= 20)
+                    self.assertEqual(item["is_infringing"], item["id"] > 20)
                     if mode != "include":
                         self.assertEqual(item["is_infringing"], mode == "only")
 
@@ -212,28 +212,18 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
                 asset.style_id = 1 if asset.id <= 10 else 2
             db.commit()
 
-    def make_job(self, uid=4, *, candidates=None, link_count=10, key=None):
-        with self.sessions() as db:
-            template = template_snapshot(db.get(ProductTemplate, 1))
-            version = template_version(template)
-            parameters = self.strategy_input(link_count=link_count)
-            parameters.update(stock=999, cod="Y", title_requirements="")
-            source = eligible_materials(db, 1, 1, version) if candidates is None else candidates
-            catalog = db.get(TiktokCategoryCatalog, 1)
-            title_snapshot = supply_title_snapshot(db, 1, template, "MY")
-            job = SupplyJob(company_id=1, user_id=uid, agent_id=1, agent_name="原代理", template_id=1,
-                category_catalog_id=1, idempotency_key=key or f"job-{random.random()}", request_hash="a" * 64,
-                category_blob=catalog.template_blob,
-                snapshot={"strategy": parameters, "template": template, "template_version": version,
-                    **title_snapshot,
-                    "catalog_options": copy.deepcopy(catalog.parsed_options), "catalog_type": catalog.template_type,
-                    "candidates": copy.deepcopy(source), "seed": "fixed-seed", "user_name": "用户", "internal_usage": False,
-                    "expected_rows": 5 * link_count * 2})
+    def make_job(self, uid=4, *, link_count=10):
+        with self.sessions.begin() as db:
+            parameters = self.strategy_input(link_count=link_count, stock=999, cod="Y")
+            strategy = SupplyStrategy(company_id=1, user_id=uid, name=parameters["name"], parameters=parameters)
+            db.add(strategy)
+            db.flush()
+            job = SupplyJob(company_id=1, user_id=uid, strategy_id=strategy.id, agent_id=1,
+                agent_name="原代理", template_id=1, category_catalog_id=1,
+                idempotency_key=f"job-{random.random()}", request_hash="a" * 64,
+                snapshot={"strategy": {"name": strategy.name}, "user_name": "用户"})
             db.add(job)
             db.flush()
-            db.add_all(SupplyJobMaterial(company_id=1, job_id=job.id, material_id=item["id"],
-                version_hash=item["version_hash"], link_index=-1) for item in source)
-            db.commit()
             return job.id
 
     def run_job(self, identity):
@@ -247,6 +237,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             job = db.get(SupplyJob, identity)
             self.assertEqual(job.state, "completed", job.error)
             self.assertNotIn("candidates", job.snapshot)
+            self.assertNotIn("title_profile", job.snapshot)
             self.assertIsNone(job.export_blob)
             self.assertEqual(job.output_size, len(self.contents[-1]))
             self.assertIsNone(job.lease_owner)
@@ -339,7 +330,7 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
 
         self.assertEqual(sum("snapshot" in columns for columns in reads), 1)
         self.assertEqual(sum("export_blob" in columns for columns in reads), 1)
-        self.assertEqual([columns for columns in reads if "category_blob" in columns], [{"category_blob"}])
+        self.assertTrue(all("category_blob" not in columns for columns in reads))
         self.assertIn({"state", "lease_epoch"}, reads)
         self.assert_completed(identity)
         with self.sessions() as db:
@@ -347,223 +338,57 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             self.assertEqual(job.state, "cancelled")
             self.assertIsNone(job.export_blob)
 
-    def test_success_is_snapshot_based_with_unique_titles_and_deduplicated_images(self):
+    def test_execution_reads_updated_strategy_and_excludes_unlisted_material(self):
         identity = self.make_job()
-        with self.sessions() as db:
-            db.get(ProductTemplate, 1).supply_public = False
-            db.get(ProductTemplate, 1).sku_specifications = {"size": {"options": ["XL"]}}
-            for material in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
-                material.supply_listed = False
-            db.delete(db.get(TiktokCategoryCatalog, 1))
-            db.commit()
-        completed_at = datetime.utcnow()
-        with patch("app.supply_worker.now", return_value=completed_at):
-            self.run_job(identity)
-        state = self.assert_completed(identity)
-        with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, identity).output_expires_at, completed_at + timedelta(days=7))
-        self.assertEqual(self.title.call_count, 10)
-        urls = [call.args[0] for call in self.image.call_args_list]
-        self.assertEqual(len(urls), len(set(urls)))
-        self.image.assert_not_called()
-        rows = self.export_rows()
-        self.assertEqual(len({normalize_title(row["product_name"]) for row in rows}), 10)
-        self.assertEqual({row["product_name"] for row in rows}, {
-            f"{self.title.return_value} - L{index:02d}" for index in range(1, 11)})
-        self.assertTrue(all(row["seller_sku"].endswith(("-S", "-M")) for row in rows))
-        self.assertTrue(all(25 <= len(link["title"]) <= 255 for link in state["links"]))
-
-    def test_export_keeps_each_link_in_snapshot_style_after_style_and_source_changes(self):
-        self.assign_styles()
-        identity = self.submit()
-        with self.sessions() as db:
-            original = copy.deepcopy(db.get(SupplyJob, identity).snapshot['candidates'])
-            self.assertEqual({item['style_id'] for item in original}, {1, 2})
-            for item in original:
-                self.assertEqual(item['version_hash'], digest({key: value for key, value in item.items()
-                                                              if key != 'version_hash'}))
-            # 提交后改风格、删除来源白底图、下架素材，仍然只使用原快照。
-            for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
-                asset.style_id = 2 if asset.id <= 10 else None
-            for white in db.scalars(select(UserTemplateWhiteImage)):
-                white.deleted_at = datetime.utcnow()
-            db.commit()
-            current = eligible_materials(db, 1, 1, original[0]['template_version'])
-            self.assertNotEqual(original[0]['version_hash'], current[0]['version_hash'])
-            for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
-                asset.supply_listed = False
-            db.commit()
+        with self.sessions.begin() as db:
+            job = db.get(SupplyJob, identity)
+            strategy = db.get(SupplyStrategy, job.strategy_id)
+            strategy.parameters = {**strategy.parameters, "price": "29.99"}
+            db.get(MaterialAsset, 1).supply_listed = False
         self.run_job(identity)
         state = self.assert_completed(identity)
-        snapshot_styles = {item['sku']: item['style_id'] for item in original}
-        rows = self.export_rows()
-        for link in state['links']:
-            self.assertEqual(len({item['style_id'] for item in link['materials']}), 1)
-            exported = [row for row in rows if row['product_name'] == link['title']]
-            self.assertEqual(len(exported), 10)
-            self.assertEqual({row['seller_sku'].rsplit('-', 1)[0] for row in exported},
-                             {item['sku'] for item in link['materials']})
-            self.assertEqual(len({snapshot_styles[row['seller_sku'].rsplit('-', 1)[0]] for row in exported}), 1)
-            self.assertEqual({row['property_1_image'] for row in exported},
-                             {item['url'] for item in link['materials']})
-        self.assertLess(len({item['id'] for link in state['links'] for item in link['materials']}), 50)
-
-    def test_legacy_snapshot_uses_snapshot_styles_and_respects_new_quota(self):
-        self.assign_styles()
-        with self.sessions() as db:
-            candidates = eligible_materials(db, 1, 1, template_version(template_snapshot(db.get(ProductTemplate, 1))))
-        for item in candidates:
-            item.pop('style_id')
-            item['version_hash'] = digest({key: value for key, value in item.items() if key != 'version_hash'})
-        identity = self.make_job(candidates=candidates)
-        self.run_job(identity)
-        state = self.assert_completed(identity)
-        expected = allocate_links(candidates, 5, 10, 'fixed-seed', {}, sample=self.worker.distinct_sample)
-        self.assertEqual([link['materials'] for link in state['links']],
-                         [link['materials'] for link in expected])
-        self.assertLessEqual(max(Counter(item['sku'] for link in state['links']
-                                        for item in link['materials']).values()), 3)
+        self.assertNotIn(1, {item["id"] for link in state["links"] for item in link["materials"]})
+        self.assertEqual({str(row["price"]) for row in self.export_rows()}, {"29.99"})
 
     def test_existing_link_checkpoint_is_exported_without_resampling(self):
         self.assign_styles()
         identity = self.submit()
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            links = copy.deepcopy(job.checkpoint['links'])
-            self.assertEqual(job.checkpoint['quota_version'], QUOTA_VERSION)
-        with patch.object(self.worker, 'style_sample', side_effect=AssertionError('不应重新选图')):
+        self.prepare_supply(identity)
+        with self.sessions.begin() as db:
+            links = copy.deepcopy(db.get(SupplyJob, identity).checkpoint["links"])
+            for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
+                asset.style_id = None
+                asset.supply_listed = False
+        with patch.object(self.worker, "eligible_materials", side_effect=AssertionError("不应重新选图")):
             self.run_job(identity)
         state = self.assert_completed(identity)
-        self.assertEqual([link['materials'] for link in state['links']],
-                         [link['materials'] for link in links])
+        self.assertEqual([link["materials"] for link in state["links"]], [link["materials"] for link in links])
 
-    def test_legacy_checkpoint_discards_old_titles_and_excel_and_replans(self):
-        identity = self.make_job()
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            group = job.snapshot['candidates'][:5]
-            job.checkpoint = {'links': [{'index': index, 'materials': group, 'title': 'Old title',
-                'generation_id': 99999} for index in range(10)], 'title_attempts': {'0': 4}}
-            job.export_blob, job.upload_attempts = b'old invalid workbook', 3
-            db.commit()
-        self.run_job(identity)
-        state = self.assert_completed(identity)
-        self.assertEqual(state['quota_version'], QUOTA_VERSION)
-        self.assertNotIn('title_attempts', state)
-        self.assertTrue(all(link['generation_id'] != 99999 for link in state['links']))
-        self.assertEqual(self.title.call_count, 10)
-        self.assertLessEqual(max(Counter(item['sku'] for link in state['links']
-                                        for item in link['materials']).values()), 3)
-        with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, identity).upload_attempts, 1)
-
-    def test_pending_v1_replaces_titles_and_workbook_but_preserves_reserved_links(self):
-        identity = self.make_job()
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            job.snapshot = {**job.snapshot, 'title_engine': 'v1', 'title_profile': None, 'title_market_id': None}
-            links = allocate_links(job.snapshot['candidates'], 5, 10, 'reserved-links', {},
-                                   sample=self.worker.style_sample)
-            for link in links:
-                link['combination_hash'] = f"reservation-{link['index']}"
-            job.checkpoint = {'quota_version': QUOTA_VERSION, 'title_attempts': {'0': 1},
-                'links': [{**link, 'title': '8T Old title', 'title_source': 'ai'} for link in links]}
-            job.export_blob, job.upload_attempts = b'old workbook', 2
-            db.commit()
-
-        with patch.object(self.worker, 'style_sample', side_effect=AssertionError('已预占的组合须保留')), \
-             patch.object(self.worker, 'request_title', new_callable=AsyncMock) as old_engine:
+    def test_missing_sources_fail_without_upload_or_usage(self):
+        for source, expected in ((SupplyStrategy, "货盘策略已删除"), (TiktokCategoryCatalog, "类目模板已删除")):
+            identity = self.make_job()
+            if source is TiktokCategoryCatalog:
+                self.prepare_supply(identity)
+            with self.sessions.begin() as db:
+                job = db.get(SupplyJob, identity)
+                db.delete(db.get(source, job.strategy_id if source is SupplyStrategy else job.category_catalog_id))
             self.run_job(identity)
-            old_engine.assert_not_awaited()
-
-        state = self.assert_completed(identity)
-        self.assertNotIn('title_attempts', state)
-        self.assertEqual(self.title.await_count, 10)
-        for old_link, updated_link in zip(links, state['links'], strict=True):
-            self.assertEqual(updated_link['materials'], old_link['materials'])
-            self.assertEqual(updated_link['combination_hash'], old_link['combination_hash'])
-            self.assertTrue(updated_link['generation_id'])
-            self.assertTrue(updated_link['title'].startswith(self.title.return_value))
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            self.assertEqual(job.snapshot['title_engine'], 'v2')
-            self.assertEqual(job.upload_attempts, 1)
-
-    def test_pending_v1_missing_title_configuration_fails_before_generating_or_uploading(self):
-        identity = self.make_job()
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            job.snapshot = {**job.snapshot, 'title_engine': 'v1', 'title_profile': None, 'title_market_id': None}
-            db.delete(db.scalar(select(TitleTemplateProfile)))
-            db.commit()
-
-        self.run_job(identity)
-        self.title.assert_not_awaited()
-        self.upload.assert_not_called()
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            self.assertEqual(job.state, 'failed')
-            self.assertIn('完善马来西亚站点该模板的词库配置', job.error)
-
-    def test_legacy_job_with_insufficient_quota_fails_without_upload_or_usage(self):
-        with self.sessions() as db:
-            candidates = eligible_materials(db, 1, 1, 'version')[:5]
-        identity = self.make_job(candidates=candidates)
-        self.run_job(identity)
-        with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            self.assertEqual(job.state, 'failed')
-            self.assertIn('剩余素材额度不足', job.error)
-            self.assertEqual(db.query(SupplyJobMaterial).filter_by(job_id=identity, successful=True).count(), 0)
-        self.upload.assert_not_called()
-        self.title.assert_not_called()
-
-    def test_completion_rechecks_quota_and_cleans_uncommitted_export(self):
-        identity = self.submit()
-        upload = self.upload.side_effect
-
-        def consume_before_completion(company, job_id, epoch, filename, content):
-            result = upload(company, job_id, epoch, filename, content)
             with self.sessions() as db:
-                item = db.get(SupplyJob, identity).checkpoint['links'][0]['materials'][0]
-                history = SupplyJob(company_id=1, user_id=4, idempotency_key='external-history',
-                    request_hash='x', template_id=1, category_catalog_id=1, category_blob=b'x', state='completed')
-                db.add(history); db.flush()
-                db.add_all(SupplyJobMaterial(company_id=1, job_id=history.id, material_id=item['id'],
-                    sku=item['sku'], version_hash=item['version_hash'], link_index=i, successful=True)
-                    for i in range(3))
-                db.commit()
-            return result
+                job = db.get(SupplyJob, identity)
+                self.assertEqual(job.state, "failed")
+                self.assertIn(expected, job.error)
+                self.assertNotIn("title_profile", job.snapshot)
+                self.assertEqual(db.query(SupplyJobMaterial).filter_by(job_id=identity).count(), 0)
+        self.upload.assert_not_called()
 
-        self.upload.side_effect = consume_before_completion
-        self.run_job(identity)
+    def test_completion_only_counts_quota_at_first_selection(self):
+        identity = self.submit()
+        with patch.object(self.worker, "sku_use_counts", wraps=sku_use_counts) as counts:
+            self.run_job(identity)
+        self.assert_completed(identity)
+        counts.assert_called_once()
         with self.sessions() as db:
-            job = db.get(SupplyJob, identity)
-            self.assertEqual(job.state, 'failed')
-            self.assertIn('剩余素材额度不足', job.error)
-            self.assertIsNone(job.output_key)
-            self.assertEqual(db.query(SupplyJobMaterial).filter_by(job_id=identity, successful=True).count(), 0)
-        self.delete.assert_called_once()
-
-    def test_success_consumes_three_uses_then_blocks_only_the_same_account(self):
-        with self.sessions() as db:
-            candidates = eligible_materials(db, 1, 1, 'version')[:5]
-        first = self.make_job(candidates=candidates, link_count=3)
-        self.run_job(first)
-        with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, first).state, 'completed')
-            self.assertEqual(sku_use_counts(db, 1, 4, [item['sku'] for item in candidates]),
-                             {item['sku']: 3 for item in candidates})
-        blocked = self.make_job(candidates=candidates, link_count=1)
-        self.run_job(blocked)
-        with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, blocked).state, 'failed')
-        other = self.make_job(uid=7, candidates=candidates, link_count=1)
-        self.run_job(other)
-        with self.sessions() as db:
-            self.assertEqual(db.get(SupplyJob, other).state, 'completed')
-            self.assertEqual(sku_use_counts(db, 1, 7, [item['sku'] for item in candidates]),
-                             {item['sku']: 1 for item in candidates})
+            self.assertEqual(db.query(SupplyJobMaterial).filter_by(job_id=identity).count(), 50)
 
     def test_title_failure_has_durable_four_call_budget_then_fallback(self):
         identity = self.make_job()
@@ -598,15 +423,17 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
             job = db.get(SupplyJob, identity)
             self.assertEqual(job.state, "retry_wait", job.error)
             snapshot = copy.deepcopy(job.snapshot)
-            self.assertTrue(snapshot.pop("candidates"))
+            self.assertNotIn("candidates", snapshot)
+            self.assertTrue(snapshot.pop("title_profile"))
             self.assertIsNotNone(job.export_blob)
             self.assertEqual(job.upload_attempts, 1)
             first_bytes = bytes(job.export_blob)
             first_links = copy.deepcopy(job.checkpoint['links'])
             job.available_at = datetime.utcnow() - timedelta(seconds=1)
+            db.delete(db.get(TiktokCategoryCatalog, job.category_catalog_id))
             db.commit()
         self.upload.side_effect = upload
-        with patch.object(self.worker, 'style_sample', side_effect=AssertionError('重试不能重新选图')):
+        with patch.object(self.worker, 'sku_use_counts', side_effect=AssertionError('重试不能重新查额度')):
             self.run_job(identity)
         state = self.assert_completed(identity)
         self.assertEqual(state['links'], first_links)

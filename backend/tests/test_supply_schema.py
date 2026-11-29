@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from alembic import command
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -47,16 +47,18 @@ class SupplySchemaTests(unittest.TestCase):
                 VALUES (1, 1, 1, 'existing-request', 'hash', 1, 1, '{}', :category, '{}', '{}',
                         :export, 'completed', 'completed', 3, 'existing-file', CURRENT_TIMESTAMP)"""),
                 {"category": b"category snapshot", "export": b"pending export"})
-            expected = tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, category_blob, export_blob, output_key FROM supply_jobs")).one())
+            expected = tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, export_blob, output_key FROM supply_jobs")).one())
             command.upgrade(config, "head")
+            self.assertNotIn("category_blob", {column["name"] for column in inspect(connection).get_columns("supply_jobs")})
+            self.assertNotIn("matrix_allocations", inspect(connection).get_table_names())
             self.assertNotIn("download_revoked", {column["name"] for column in inspect(connection).get_columns("supply_jobs")})
-            self.assertEqual(tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, category_blob, export_blob, output_key FROM supply_jobs")).one()), expected)
+            self.assertEqual(tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, export_blob, output_key FROM supply_jobs")).one()), expected)
             command.downgrade(config, "20261014_37")
             column = next(column for column in inspect(connection).get_columns("supply_jobs") if column["name"] == "download_revoked")
             self.assertFalse(column["nullable"])
             self.assertEqual(connection.scalar(text("SELECT download_revoked FROM supply_jobs WHERE id=1")), 0)
             command.upgrade(config, "head")
-            self.assertEqual(tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, category_blob, export_blob, output_key FROM supply_jobs")).one()), expected)
+            self.assertEqual(tuple(connection.execute(text("SELECT id, state, stage, lease_epoch, export_blob, output_key FROM supply_jobs")).one()), expected)
 
     def test_listing_history_upgrade_recovers_past_publications_and_preserves_never_listed(self):
         with self.engine.begin() as connection:
@@ -81,6 +83,54 @@ class SupplySchemaTests(unittest.TestCase):
             command.downgrade(config, "20261016_38")
             self.assertNotIn("supply_listed_at", {column["name"] for column in inspect(connection).get_columns("material_assets")})
             self.assertEqual(connection.scalar(text("SELECT count(*) FROM material_assets")), 4)
+
+    def test_live_supply_migration_requires_terminal_tasks_and_matrix_evidence(self):
+        from sqlalchemy import MetaData, Table
+        from app.models import MatrixItem, MatrixRun
+
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261127_92")
+            jobs = Table("supply_jobs", MetaData(), autoload_with=connection)
+            allocations = Table("matrix_allocations", MetaData(), autoload_with=connection)
+            connection.execute(jobs.insert().values(id=1, company_id=1, user_id=1, template_id=1,
+                category_catalog_id=1, idempotency_key="old", request_hash="old", category_blob=b"old",
+                state="retry_wait", snapshot={}, checkpoint={}, progress={}, created_at=text("CURRENT_TIMESTAMP")))
+            with self.assertRaisesRegex(RuntimeError, "未结束的货盘"):
+                command.upgrade(config, "head")
+            connection.execute(jobs.update().values(state="completed"))
+            connection.execute(MatrixRun.__table__.insert().values(id=1, company_id=1, owner_id=1,
+                agent_id=1, plan_revision=1, idempotency_key="old-matrix", request_hash="old", frozen={},
+                status="failed"))
+            items = MatrixItem.__table__
+            connection.execute(items.insert().values(id=1, company_id=1, run_id=1, environment_id=1,
+                agent_id=1, submission="unknown", status="failed", result={}))
+            with self.assertRaisesRegex(RuntimeError, "平台结果未知"):
+                command.upgrade(config, "head")
+            connection.execute(items.update().values(submission="not_started"))
+            connection.execute(allocations.insert().values(id=1, company_id=1, item_id=1, shop_id=1,
+                combination_hash="old", state="confirmed", payload={"index": 0}))
+            with self.assertRaisesRegex(RuntimeError, "已确认组合 #1 缺少对应回执"):
+                command.upgrade(config, "head")
+            for result in ({}, {"listing": None}, {"listing": {"accepted_count": 1}},
+                           {"listing": {"accepted_count": 0, "imported_count": 10}},
+                           {"listing": {"accepted_count": 11, "imported_count": 10}},
+                           {"listing": {"accepted_count": 10, "imported_count": 10, "rejected": [1]}}):
+                with self.subTest(result=result):
+                    connection.execute(items.update().values(submission="confirmed", result=result))
+                    with self.assertRaisesRegex(RuntimeError, "已确认组合 #1 缺少对应回执"):
+                        command.upgrade(config, "head")
+                    self.assertTrue(inspect(connection).has_table("matrix_allocations"))
+            connection.execute(items.update().values(result={"listing": {"accepted": [0]}}))
+            connection.execute(items.insert().values(id=2, company_id=1, run_id=1, environment_id=2,
+                agent_id=1, submission="confirmed", status="partial_success",
+                result={"listing": {"accepted_count": 1, "imported_count": 10}}))
+            connection.execute(allocations.insert().values(id=2, company_id=1, item_id=2, shop_id=2,
+                combination_hash="counted", state="confirmed", payload={"index": 0}))
+            command.upgrade(config, "head")
+            self.assertFalse(inspect(connection).has_table("matrix_allocations"))
+            self.assertEqual(connection.scalars(select(items.c.submission).order_by(items.c.id)).all(),
+                             ["confirmed", "confirmed"])
 
     def test_downgrade_disables_external_accounts_and_retains_internal_users(self):
         with self.engine.begin() as connection:
@@ -113,7 +163,7 @@ class SupplySchemaTests(unittest.TestCase):
         Base.metadata.create_all(self.engine)
         with sessionmaker(bind=self.engine)() as db:
             arguments = dict(company_id=1, user_id=1, idempotency_key="request", request_hash="a" * 64,
-                             template_id=1, category_catalog_id=1, category_blob=b"snapshot")
+                             template_id=1, category_catalog_id=1)
             db.add(SupplyJob(**arguments))
             db.commit()
             db.add(SupplyJob(**arguments))

@@ -1,7 +1,6 @@
 """公司公开货盘 API。素材公开不涉及图片搬运或自动探测。"""
 import copy
 import re
-import secrets
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Literal
@@ -24,12 +23,11 @@ from .models import (Company, MaterialAsset, OperatorGroup, ProductTemplate, Rol
 from .security import current_user, hash_password
 from .tiktok_export import catalog_listing_options
 from .supply_accounts import add_calendar_months, as_utc_naive, supply_user_is_expired
-from .supply_quota import INSUFFICIENT_MATERIALS, QUOTA_VERSION, SKU_USE_LIMIT, allocate_links, sku_use_counts
-from .supply_common import (ACTIVE_STATES, audit, cancel_user_jobs,
-    digest, eligible_materials, is_manager, job_filename, job_payload,
+from .supply_quota import SKU_USE_LIMIT, sku_use_counts
+from .supply_common import (ACTIVE_STATES, audit, cancel_user_jobs, clear_title_profile,
+    digest, is_manager, job_filename, job_payload,
     lock_company, now, require_admin, require_manager, sizes, template_snapshot,
-    template_version, timestamp, user_can_run, validate_fallback, validate_strategy, validate_template,
-    supply_title_snapshot)
+    timestamp, user_can_run, validate_fallback, validate_strategy, validate_template)
 
 router = APIRouter(prefix="/supply", tags=["公开货盘"])
 
@@ -574,51 +572,24 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
         if previous.request_hash != request_hash:
             raise HTTPException(409, "幂等键已用于不同请求")
         return job_payload(previous)
-    if db.scalar(select(SupplyJob.id).where(SupplyJob.user_id == user.id, SupplyJob.state.in_(ACTIVE_STATES)).limit(1)):
+    if db.scalar(select(SupplyJob.id).where(SupplyJob.company_id == user.company_id,
+        SupplyJob.user_id == user.id, SupplyJob.state.in_(ACTIVE_STATES)).limit(1)):
         raise HTTPException(409, "已有未完成任务，请等待完成或取消")
     strategy = owned(db, SupplyStrategy, payload.strategy_id, user)
     if strategy.user_id != user.id:
         raise HTTPException(404, "策略不存在")
-    parameters = copy.deepcopy(strategy.parameters)
-    parameters.pop('title_requirements', None)
-    parameters.setdefault("infringement_filter", "include")
-    parameters.setdefault("title_site", "MY")
-    template, catalog, snapshot, rows = validate_strategy(db, user, parameters)
-    version = template_version(snapshot)
-    candidates = eligible_materials(db, user.company_id, template.id, version, parameters["infringement_filter"])
-    if not candidates:
-        raise HTTPException(400, "当前模板没有符合筛选条件的上架素材")
-    from .supply_worker import style_sample
-    seed = secrets.token_hex(16)
-    used = sku_use_counts(db, user.company_id, user.id, [item["sku"] for item in candidates])
-    try:
-        links = allocate_links(candidates, parameters["sku_count"], parameters["link_count"], seed, used,
-                               sample=style_sample)
-    except ValueError as exc:
-        detail = str(exc)
-        if detail == INSUFFICIENT_MATERIALS:
-            detail = "当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材"
-        raise HTTPException(400, detail) from exc
-    title_snapshot = supply_title_snapshot(db, user.company_id, snapshot, parameters['title_site'])
+    parameters = strategy.parameters
     agent = db.get(SupplyAgent, actor.supply_agent_id) if actor.role == Role.SUPPLY_USER else None
     if actor.role == Role.SUPPLY_USER and (not agent or agent.company_id != actor.company_id):
         raise HTTPException(400, "货盘账号缺少有效代理，请联系公司管理员")
     job = SupplyJob(company_id=user.company_id, user_id=user.id, strategy_id=strategy.id,
         agent_id=agent.id if agent else None, agent_name=agent.name if agent else None,
-        template_id=template.id, category_catalog_id=catalog.id,
+        template_id=parameters["template_id"], category_catalog_id=parameters["category_catalog_id"],
         idempotency_key=payload.idempotency_key, request_hash=request_hash,
-        snapshot={"strategy": parameters, "template": snapshot, "template_version": version,
-            **title_snapshot,
-            "catalog_options": copy.deepcopy(catalog_listing_options(catalog)), "catalog_type": catalog.template_type,
-            "candidates": candidates, "seed": seed, "user_name": actor.name,
-            "internal_usage": actor.role != Role.SUPPLY_USER, "expected_rows": rows},
-        category_blob=bytes(catalog.template_blob), checkpoint={"links": links, "quota_version": QUOTA_VERSION},
+        snapshot={"strategy": {"name": strategy.name}, "user_name": actor.name},
         progress={"links_done": 0, "links_total": parameters["link_count"]})
     db.add(job)
     db.flush()
-    db.add_all(SupplyJobMaterial(company_id=user.company_id, job_id=job.id, material_id=item["id"],
-        sku=item["sku"], version_hash=item["version_hash"], source="snapshot", link_index=-1,
-        successful=False) for item in candidates)
     audit(db, user, "submit_job", "job", job.id, {"strategy_id": strategy.id})
     db.commit()
     return job_payload(job)
@@ -743,6 +714,7 @@ def cancel_job(identity: int, user=Depends(supply_actor), db: Session = Depends(
     item.lease_epoch += 1
     item.lease_owner, item.lease_expires_at = None, None
     item.export_blob = None
+    clear_title_profile(item)
     audit(db, user, "cancel_job", "job", identity)
     db.commit()
     return job_payload(item)

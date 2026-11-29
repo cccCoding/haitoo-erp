@@ -2,6 +2,7 @@
 import copy
 import random
 import unittest
+import asyncio
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations
@@ -9,8 +10,8 @@ from unittest.mock import patch
 
 from sqlalchemy import select
 
-from app.models import MaterialAsset, SupplyAudit, SupplyJob, SupplyJobMaterial
-from app.supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
+from app.models import MaterialAsset, SupplyJob, SupplyJobMaterial
+from app.supply_quota import allocate_links, sku_use_counts
 from app.supply_worker import style_sample
 from tests.test_supply_catalog import SupplyFixture
 
@@ -111,23 +112,26 @@ class SupplyQuotaApiTests(SupplyFixture, unittest.TestCase):
         super().setUp()
         self.configure_supply_titles()
 
-    def assert_submission_rejected(self, strategy, key, detail):
+    def assert_execution_rejected(self, strategy, key, detail):
+        from app.supply_worker import claim_job, run_job
+
+        identity = self.submit(strategy, key=key)
+        lease = claim_job(self.sessions)
+        self.assertEqual(lease[0], identity)
+        with patch('app.supply_worker.upload_supply_export') as upload:
+            asyncio.run(run_job(*lease, session_factory=self.sessions))
+        upload.assert_not_called()
         with self.sessions() as db:
-            before = (db.query(SupplyJob).count(), db.query(SupplyAudit).count())
-        with patch('app.supply_catalog.supply_title_snapshot') as title_snapshot:
-            response = self.request('POST', '/supply/jobs', uid=4,
-                json={'strategy_id': strategy, 'idempotency_key': key})
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertEqual(response.json()['detail'], detail)
-        title_snapshot.assert_not_called()
-        with self.sessions() as db:
-            self.assertEqual((db.query(SupplyJob).count(), db.query(SupplyAudit).count()), before)
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.state, 'failed')
+            self.assertIn(detail, job.error)
+            self.assertEqual(db.query(SupplyJobMaterial).filter_by(job_id=identity).count(), 0)
 
     def history(self, *, uid=4, sku='SOURCE001', count=3, state='completed', successful=True,
                 company_id=1, material_id=1, link_index=0):
         with self.sessions() as db:
             job = SupplyJob(company_id=company_id, user_id=uid, template_id=1, category_catalog_id=1,
-                category_blob=b'old', idempotency_key=f'history-{random.random()}', request_hash='x', state=state)
+                idempotency_key=f'history-{random.random()}', request_hash='x', state=state)
             db.add(job); db.flush()
             db.add_all(SupplyJobMaterial(company_id=company_id, job_id=job.id, material_id=material_id,
                 sku=sku, version_hash=f'v{index}', link_index=link_index + index, successful=successful)
@@ -140,41 +144,42 @@ class SupplyQuotaApiTests(SupplyFixture, unittest.TestCase):
             with self.subTest(uid=uid):
                 self.history(uid=uid, count=2)
                 identity = self.submit(uid=uid)
+                self.prepare_supply(identity)
                 with self.sessions() as db:
                     checkpoint = db.get(SupplyJob, identity).checkpoint
-                    self.assertEqual(checkpoint['quota_version'], QUOTA_VERSION)
                     uses = sum(item['sku'] == 'SOURCE001' for link in checkpoint['links']
                                for item in link['materials'])
                     self.assertLessEqual(uses, 1)
                 self.request('POST', f'/supply/jobs/{identity}/cancel', uid=uid)
                 self.history(uid=uid, count=1)
                 identity = self.submit(uid=uid, key=f'after-third-{uid}')
+                self.prepare_supply(identity)
                 with self.sessions() as db:
                     links = db.get(SupplyJob, identity).checkpoint['links']
                     self.assertNotIn('SOURCE001', [item['sku'] for link in links for item in link['materials']])
                 self.request('POST', f'/supply/jobs/{identity}/cancel', uid=uid)
 
-    def test_insufficient_total_quota_rejects_without_creating_job_or_audit(self):
+    def test_insufficient_total_quota_fails_at_execution(self):
         # 20 个 SKU 原有 60 次容量，耗掉 12 次后不足一批 50 次。
         for index in range(1, 5):
             self.history(sku=f'SOURCE{index:03d}', material_id=index)
-        self.assert_submission_rejected(self.create_strategy(), 'insufficient-quota',
-            '当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材')
+        self.assert_execution_rejected(self.create_strategy(), 'insufficient-quota',
+            'SKU 额度不足')
         self.assertIsInstance(self.submit(uid=7), int)
 
-    def test_submit_rejects_strategy_without_materials_matching_the_filter(self):
+    def test_execution_rejects_strategy_without_materials_matching_the_filter(self):
         strategy = self.create_strategy(infringement_filter='only')
-        self.assert_submission_rejected(strategy, 'no-matching-materials',
+        self.assert_execution_rejected(strategy, 'no-matching-materials',
             '当前模板没有符合筛选条件的上架素材')
 
-    def test_submit_rejects_enough_sku_quota_that_cannot_form_distinct_image_groups(self):
+    def test_execution_rejects_enough_sku_quota_that_cannot_form_distinct_image_groups(self):
         # 20 个 SKU 有 60 次额度，但相同的图片无法组成每组 5 个不同素材。
         strategy = self.create_strategy()
         with self.sessions.begin() as db:
             for asset in db.scalars(select(MaterialAsset).where(MaterialAsset.company_id == 1)):
                 asset.url, asset.image_file_id = 'https://img.example/1.png', None
-        self.assert_submission_rejected(strategy, 'duplicate-images',
-            '当前筛选条件下剩余素材不足以生成所需链接，请减少链接数量或补充素材')
+        self.assert_execution_rejected(strategy, 'duplicate-images',
+            'SKU 额度不足')
 
     def test_sku_counts_survive_material_deletion_reimport_template_and_file_changes(self):
         self.history(uid=2, count=4)

@@ -490,7 +490,7 @@ class SupplyStrategy(Base):
 
 
 class SupplyJob(Base):
-    """快照与恢复检查点均持久化；租约版本阻止旧执行者覆盖结果。"""
+    """任务摘要与恢复检查点；租约版本阻止旧执行者覆盖结果。"""
     __tablename__ = "supply_jobs"
     __table_args__ = (
         UniqueConstraint("company_id", "user_id", "idempotency_key", name="uq_supply_jobs_owner_request"),
@@ -509,7 +509,6 @@ class SupplyJob(Base):
     template_id: Mapped[int] = mapped_column(index=True)
     category_catalog_id: Mapped[int] = mapped_column(index=True)
     snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
-    category_blob: Mapped[bytes] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB(), "mysql").with_variant(MEDIUMBLOB(), "mariadb"))
     checkpoint: Mapped[dict] = mapped_column(JSON, default=dict)
     export_blob: Mapped[bytes | None] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB(), "mysql").with_variant(MEDIUMBLOB(), "mariadb"), nullable=True)
     state: Mapped[str] = mapped_column(String(30), default="queued", server_default="queued")
@@ -1082,5 +1081,5 @@ class FinanceImport(Base):
 # 迁移与测试统一使用同一个 Base 元数据；协议5模型不依赖本模块。
 from .hub_v5.models import (MatrixCompany, MatrixDevice, MatrixEnvironment, MatrixAccess,
     MatrixSync, MatrixPart, MatrixShop, MatrixPlan, MatrixPlanVersion, MatrixPreview,
-    MatrixRun, MatrixItem, MatrixAttempt, MatrixEvent, MatrixCommand, MatrixAllocation,
+    MatrixRun, MatrixItem, MatrixAttempt, MatrixEvent, MatrixCommand,
     MatrixCollection, MatrixFire, MatrixAudit, MatrixRelease)

@@ -32,15 +32,14 @@ class SkuLimitConfigTests(unittest.TestCase):
     def test_configured_limit_controls_allocation_and_error_message(self):
         # 独立进程覆盖启动时读取配置，避免改变其他测试已导入的额度常量。
         code = '''
-from app.supply_quota import SKU_USE_LIMIT, allocate_links, validate_link_quota
+from app.supply_quota import SKU_USE_LIMIT, allocate_links
 assert SKU_USE_LIMIT == 5
 candidates = [{"id": 1, "sku": "SKU1", "url": "https://img/1"}]
 links = allocate_links(candidates, 1, 5, "seed", {}, sample=lambda items, count, rng: items[:count])
 assert len(links) == 5
-validate_link_quota(links, {})
 for operation in (
     lambda: allocate_links(candidates, 1, 6, "seed", {}, sample=lambda *args: []),
-    lambda: validate_link_quota(links, {"SKU1": 1}),
+    lambda: allocate_links(candidates, 1, 5, "seed", {"SKU1": 1}, sample=lambda *args: []),
 ):
     try:
         operation()

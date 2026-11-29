@@ -8,7 +8,8 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import defer
 
 from .models import (Company, ImageFile, MaterialAsset, ProductTemplate, Role, SupplyAudit,
                      SupplyJob, User)
@@ -80,8 +81,12 @@ def cancel_user_jobs(db, user_id, reason):
     db.execute(update(SupplyJob).where(SupplyJob.user_id == user_id,
         SupplyJob.state.in_(ACTIVE_STATES)).values(state="cancelled", stage="cancelled",
         error=reason, completed_at=now(), lease_owner=None, lease_expires_at=None,
-        export_blob=None,
+        export_blob=None, snapshot=func.json_remove(SupplyJob.snapshot, '$.title_profile'),
         lease_epoch=SupplyJob.lease_epoch + 1))
+
+
+def clear_title_profile(job):
+    job.snapshot = func.json_remove(SupplyJob.snapshot, '$.title_profile')
 
 
 def template_snapshot(template):
@@ -189,7 +194,8 @@ def validate_strategy(db, user, parameters):
     if not template or template.company_id != user.company_id or not template.supply_public:
         raise HTTPException(400, "请选择本公司已公开的产品模板")
     snapshot = validate_template(template)
-    catalog = db.get(TiktokCategoryCatalog, parameters["category_catalog_id"])
+    catalog = db.get(TiktokCategoryCatalog, parameters["category_catalog_id"],
+                     options=(defer(TiktokCategoryCatalog.template_blob),))
     if not catalog or catalog.company_id != user.company_id or catalog.template_type not in ("tiktok_local", "tiktok_cross_border"):
         raise HTTPException(400, "请选择本公司 TikTok 类目库")
     options = catalog_listing_options(catalog)

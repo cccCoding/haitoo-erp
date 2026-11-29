@@ -463,7 +463,10 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_listing_is_success_and_continues_collection(self):
         await self.check_builtin_listing(['listing.catalog','shop.collect'],partial=True)
 
-    async def check_builtin_listing(self,tasks,partial=False):
+    async def test_listing_retry_replaces_the_local_receipt(self):
+        await self.check_builtin_listing(['listing.catalog', 'shop.collect'], retry=True)
+
+    async def check_builtin_listing(self,tasks,partial=False,retry=False):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         from matrix_runtime import MatrixRuntime
@@ -475,6 +478,10 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             if path.endswith('/listing-preparations'):
                 return {'status':'ready','filename':'test.xlsx','size':len(content),
                     'sha256':hashlib.sha256(content).hexdigest(),'expected_count':10}
+            if path.endswith('/submission') and retry:
+                journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
+                self.assertNotIn('listing_receipt', journal)
+                self.assertIn('collection', journal)
             if path.endswith('/listing-result'):return {'status':'confirmed'}
             return {}
         async def download(path,credentials,destination,size):destination.write_bytes(content)
@@ -497,6 +504,10 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock(side_effect=upload))
             runtime.claim={'item':{'id':1,'result':{},'submission':'not_started'},'claim_token':'a'*32,'fencing':1,
                 'tasks':tasks,'environment':{'id':7,'site':'MY','name':'测试环境','container_code':'env-7'}}
+            if retry:
+                atomic(runtime.journal(), {'file_sha256': hashlib.sha256(content).hexdigest(),
+                    'listing_receipt': {'accepted': [], 'rejected': list(range(10)), 'receipt': '上一轮全部拒绝'},
+                    'collection': {'products': []}})
             runtime.progress=AsyncMock();runtime.check_stop=AsyncMock();runtime.upload_collection=AsyncMock()
             browser=SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(return_value=page))])
             manager=MagicMock();manager.__aenter__=AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))));manager.__aexit__=AsyncMock(return_value=False)
@@ -510,6 +521,9 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             hub.bound_account.assert_not_awaited()
             runtime.upload.assert_awaited_once();page.close.assert_awaited_once()
             self.assertEqual(client.post.await_args_list[-1].kwargs['json']['status'],'succeeded')
+            if retry:
+                journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
+                self.assertEqual(journal['listing_receipt']['accepted'], list(range(10)))
 
     async def test_collection_does_not_call_platform_identity_methods(self):
         from types import SimpleNamespace

@@ -1,54 +1,52 @@
-"""货盘快照到固定文件的桥接；组合预占与平台提交分别记账。"""
-import base64
-import copy
-import secrets
-import time
+"""矩阵货盘入队、固定文件与平台回执。"""
 from datetime import timedelta
 from sqlalchemy import inspect, select
-from ..models import SupplyJob, SupplyJobMaterial, SupplyAgent, User, Company, Role, HubUploadTask, HubUploadAttempt
-from ..supply_common import ACTIVE_STATES, digest, supply_title_snapshot, user_can_run
+from ..models import SupplyJob, SupplyAgent, User, Company, Role, HubUploadTask, HubUploadAttempt
+from ..supply_common import ACTIVE_STATES, digest, user_can_run
 from ..supply_files import read_supply_export
-from ..supply_quota import QUOTA_VERSION, allocate_links, sku_use_counts
 from . import permissions
-from .models import MatrixAllocation, MatrixItem, MatrixRun, MatrixEnvironment
+from .models import MatrixItem, MatrixRun, MatrixEnvironment
 from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
 
 
-def combination_hash(template_id, materials):
-    return digest({"template_id": template_id, "material_ids": sorted(m["id"] for m in materials)})
+def has_accepted(item):
+    receipt = item.result.get("listing", {})
+    return bool(receipt.get("accepted") or receipt.get("accepted_count"))
 
 
-def reserve_retry(db,item):
-    """原文件重试前重新取得原组合；已被其他运行占用的组合绝不重放。"""
-    if item.result.get('listing',{}).get('accepted'):
-        fail('已有部分商品确认提交，禁止重试整份原文件；请核对未知部分')
-    if not item.supply_job_id:return
-    job=db.get(SupplyJob,item.supply_job_id)
-    if not job or job.state!='completed' or not job.output_expires_at or job.output_expires_at<=utcnow():
-        fail('原货盘未生成有效固定文件或文件已过期，请创建新运行',410)
-    links=job.checkpoint.get('links',[])
-    if len(links)!=job.snapshot['strategy']['link_count']:fail('原文件组合记录不完整')
-    for link in links:
-        signature=combination_hash(job.template_id,link['materials'])
-        row=db.scalar(select(MatrixAllocation).where(MatrixAllocation.shop_id==item.shop_id,MatrixAllocation.combination_hash==signature))
-        if not row or row.state=='confirmed' or row.item_id!=item.id and row.state!='released':
-            fail('原文件组合已确认提交或被其他运行占用，不能重试；请创建新运行')
-        row.item_id,row.state,row.payload=item.id,'prepared',copy.deepcopy(link)
+def require_retryable_file(db, item):
+    if item.submission in {"request_sent", "unknown", "confirmed"} or has_accepted(item):
+        fail("上品已提交或结果未核对，禁止重试整份原文件")
+    if not item.supply_job_id:
+        return
+    job = db.execute(select(SupplyJob.state, SupplyJob.output_key, SupplyJob.output_expires_at,
+        SupplyJob.output_deleted_at).where(SupplyJob.id == item.supply_job_id,
+        SupplyJob.company_id == item.company_id)).one_or_none()
+    if (not job or job.state != "completed" or not job.output_key or job.output_deleted_at
+            or not job.output_expires_at or job.output_expires_at <= utcnow()):
+        fail("原货盘未生成有效固定文件或文件已过期，请创建新运行", 410)
 
 
-def manual_confirmation(db,item,evidence):
-    job=db.get(SupplyJob,item.supply_job_id)
-    if not job:fail('原文件组合记录不存在')
-    rejected=set(item.result.get('listing',{}).get('rejected',[]))
-    links=job.checkpoint.get('links',[])
-    if len(links)!=job.snapshot['strategy']['link_count']:fail('原文件组合记录不完整')
-    for link in links:
-        if link['index'] in rejected:continue
-        signature=combination_hash(job.template_id,link['materials'])
-        row=db.scalar(select(MatrixAllocation).where(MatrixAllocation.shop_id==item.shop_id,MatrixAllocation.combination_hash==signature))
-        if not row or row.item_id!=item.id or row.state=='released':fail('原组合占用记录已变化，不能人工确认')
-        row.state='confirmed'
-    item.result={**item.result,'manual_confirmation':evidence,'listing':{'accepted':sorted(set(range(len(links)))-rejected),'rejected':sorted(rejected),'receipt':'人工核对：'+evidence if evidence else '人工核对确认提交'}}
+def reset_for_retry(item):
+    item.submission = "not_started"
+    item.result = {key: value for key, value in item.result.items()
+                   if key not in {"listing", "listing_receipt_hash", "retransmit_only"}}
+
+
+def expected_links(db, item):
+    count = db.scalar(select(SupplyJob.snapshot["strategy"]["link_count"].as_integer())
+        .where(SupplyJob.id == item.supply_job_id, SupplyJob.company_id == item.company_id))
+    if not count:
+        fail("原货盘商品数量记录不完整")
+    return set(range(count))
+
+
+def manual_confirmation(db, item, evidence):
+    expected = expected_links(db, item)
+    rejected = set(item.result.get("listing", {}).get("rejected", []))
+    item.result = {**item.result, "manual_confirmation": evidence, "listing": {
+        "accepted": sorted(expected - rejected), "rejected": sorted(rejected),
+        "receipt": "人工核对：" + evidence if evidence else "人工核对确认提交"}}
     return bool(rejected)
 
 
@@ -85,57 +83,19 @@ def _enqueue_new_job(db, item, run, owner, supply_agent):
         return None
     if "frozen" in inspect(run).unloaded:
         db.refresh(run, ["frozen"])
-    frozen = run.frozen["strategies"][profile_key(frozen_target(run, item))]
-    params, candidates = copy.deepcopy(frozen["parameters"]), frozen["candidates"]
-    params.setdefault("title_site", "MY")
-    title_snapshot = frozen.get("title_snapshot")
-    if not title_snapshot:
-        # 升级前创建的矩阵运行仍可按原策略补齐词库快照。
-        title_snapshot = supply_title_snapshot(db, item.company_id, frozen["template"], params["title_site"])
-    seed = secrets.token_hex(16)
-    links = []
-    occupied = {r.combination_hash: r for r in db.scalars(select(MatrixAllocation).where(MatrixAllocation.shop_id == item.shop_id)).all()}
-    used = sku_use_counts(db, item.company_id, run.owner_id, [m["sku"] for m in candidates])
-    from ..supply_worker import distinct_sample, style_sample
-    deadline = time.monotonic() + 5
-    for trial in range(10000):
-        if time.monotonic() > deadline: break
-        try:
-            batch = allocate_links(candidates, params["sku_count"], params["link_count"],
-                f"{seed}:{trial}", used, sample=style_sample if trial < 100 else distinct_sample)
-        except ValueError as exc:
-            fail(str(exc), 422)
-        chosen = set()
-        for link in batch:
-            signature = combination_hash(params["template_id"], link["materials"])
-            if signature in chosen or signature in occupied and occupied[signature].state != "released":
-                break
-            chosen.add(signature)
-            link["combination_hash"] = signature
-        else:
-            links = batch
-            break
-    if len(links) != params["link_count"]: fail("在组合查找预算内未找到足量未使用商品组合，请调整策略或补充货盘", 422)
-    for link in links:
-        row = occupied.get(link["combination_hash"])
-        if row:
-            row.item_id, row.state, row.payload = item.id, "reserved", link
-        else:
-            db.add(MatrixAllocation(company_id=item.company_id, shop_id=item.shop_id, combination_hash=link["combination_hash"], item_id=item.id, payload=link))
-    snap = {"strategy": params, "template": frozen["template"], "template_version": frozen["template_version"],
-        **title_snapshot, "catalog_options": frozen["catalog_options"],
-        "catalog_type": frozen["catalog_type"], "candidates": candidates, "seed": seed, "internal_usage": owner.role != Role.SUPPLY_USER,
-        "expected_rows": frozen["expected_rows"], "user_name": owner.name}
-    job = SupplyJob(company_id=item.company_id, user_id=run.owner_id, strategy_id=frozen["strategy_id"],
+    profile = profile_key(frozen_target(run, item))
+    strategy = run.frozen["strategies"][profile]
+    params = strategy["parameters"]
+    job = SupplyJob(company_id=item.company_id, user_id=run.owner_id, strategy_id=strategy["strategy_id"],
         agent_id=supply_agent.id if supply_agent else None, agent_name=supply_agent.name if supply_agent else None,
-        template_id=params["template_id"], category_catalog_id=params["category_catalog_id"], idempotency_key=f"matrix-item-{item.id}",
-        request_hash=digest(snap), snapshot=snap, category_blob=base64.b64decode(frozen["category_blob"]),
-        checkpoint={"links": links, "quota_version": QUOTA_VERSION},
+        template_id=params["template_id"], category_catalog_id=params["category_catalog_id"],
+        idempotency_key=f"matrix-item-{item.id}", request_hash=digest({"strategy_id": strategy["strategy_id"]}),
+        snapshot={"strategy": {"name": strategy["name"]}, "user_name": owner.name, "matrix_profile": profile},
         progress={"links_done": 0, "links_total": params["link_count"]})
-    db.add(job); db.flush()
-    db.add_all(SupplyJobMaterial(company_id=item.company_id, job_id=job.id, material_id=m["id"], sku=m["sku"], version_hash=m["version_hash"], source="snapshot", link_index=-1, successful=False) for m in candidates)
+    db.add(job)
+    db.flush()
     item.supply_job_id, item.stage = job.id, "generating_file"
-    event(db, item, "listing.preparing", {"job_id": job.id, "links": len(links)})
+    event(db, item, "listing.preparing", {"job_id": job.id})
     return job
 
 
@@ -184,7 +144,6 @@ def prepare(db, agent, item_id, payload):
         from .. import hub
         lock = hub.runtime_guard(db, item.company_id, env.container_code)
         lock.task_id = task.id
-        for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id, MatrixAllocation.state == "reserved")): row.state = "prepared"
     task = db.get(HubUploadTask, item.upload_task_id)
     if task.status != "running" or task.claim_token != payload.claim_token:
         from sqlalchemy import func
@@ -201,25 +160,31 @@ def prepare(db, agent, item_id, payload):
 
 def download(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
-    job = db.get(SupplyJob, item.supply_job_id) if item.supply_job_id else None
-    if not job or job.state != "completed" or not job.output_expires_at or job.output_expires_at <= utcnow(): fail("固定文件不可用", 410)
-    key, checksum, size = job.output_key, job.output_sha256, job.output_size
-    if size > 20 * 1024 * 1024: fail("文件超过20MB", 413)
+    file = db.execute(select(SupplyJob.output_key, SupplyJob.output_sha256, SupplyJob.output_size).where(
+        SupplyJob.id == item.supply_job_id, SupplyJob.company_id == item.company_id, SupplyJob.state == "completed",
+        SupplyJob.output_deleted_at.is_(None), SupplyJob.output_expires_at > utcnow())).one_or_none()
+    if not file:
+        fail("固定文件不可用", 410)
+    if file.output_size > 20 * 1024 * 1024:
+        fail("文件超过20MB", 413)
     db.commit()
-    return read_supply_export(key, checksum, size)
+    return read_supply_export(*file)
 
 
 def submission(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     enabled(db, item.company_id, True)
     if run.stop_requested: fail("已请求停止，禁止开始提交")
-    if not item.upload_task_id or item.submission != "not_started": fail("已提交或状态不确定，禁止再次提交")
-    job = db.get(SupplyJob, item.supply_job_id)
-    if not job.output_expires_at or job.output_expires_at <= utcnow(): fail("固定文件已过期", 410)
+    if not item.upload_task_id or item.submission != "not_started" or has_accepted(item):
+        fail("已提交或状态不确定，禁止再次提交")
+    available = db.scalar(select(SupplyJob.id).where(SupplyJob.id == item.supply_job_id,
+        SupplyJob.company_id == item.company_id, SupplyJob.state == "completed",
+        SupplyJob.output_deleted_at.is_(None), SupplyJob.output_expires_at > utcnow()))
+    if not available:
+        fail("固定文件已过期", 410)
     item.submission, item.stage = "request_sent", "submission_pending"
     task = db.get(HubUploadTask, item.upload_task_id)
     task.stage = "importing"
-    for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id)): row.state = "submitting"
     event(db, item, "submission.intent", {"task_id": task.id})
     db.commit()
     return {"persisted": True}
@@ -231,9 +196,11 @@ def confirm(db, agent, item_id, payload):
 
 
 def apply_receipt(db, item, payload, commit=True):
-    if item.submission not in {"request_sent", "unknown", "confirmed"}: fail("未记录本次提交意图")
-    job = db.get(SupplyJob, item.supply_job_id)
-    expected = set(range(job.snapshot["strategy"]["link_count"]))
+    if item.submission not in {"request_sent", "unknown", "confirmed", "rejected"}:
+        fail("未记录本次提交意图")
+    expected = expected_links(db, item)
+    previous = item.result.get("listing", {})
+    finalized = item.submission in {"confirmed", "rejected"}
     if payload.accepted_count is not None or payload.imported_count is not None:
         if (payload.accepted or payload.rejected or payload.accepted_count is None
                 or payload.imported_count != len(expected)
@@ -241,12 +208,12 @@ def apply_receipt(db, item, payload, commit=True):
             fail("平台数量回执无效", 422)
         result = {"accepted": [], "rejected": [], "accepted_count": payload.accepted_count,
                   "imported_count": payload.imported_count, "receipt": payload.receipt}
-        if item.submission == "confirmed":
-            if item.result.get("listing") != result: fail("上品确认内容冲突")
+        if finalized:
+            if previous != result: fail("上品确认内容冲突")
             return {"status": "confirmed", "partial": payload.accepted_count != len(expected)}
-        # 无逐商品明细，保留全部组合占用，避免释放后重复上品。
-        for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id)):
-            row.state = "unknown"
+        if (payload.accepted_count < len(previous.get("accepted", []))
+                or payload.accepted_count > len(expected) - len(previous.get("rejected", []))):
+            fail("平台回执与已确认的商品结果冲突", 422)
         item.submission = "confirmed"
         item.result = {**item.result, "listing": result}
         task = db.get(HubUploadTask, item.upload_task_id)
@@ -261,15 +228,22 @@ def apply_receipt(db, item, payload, commit=True):
     accepted, rejected = set(payload.accepted), set(payload.rejected)
     if accepted & rejected or len(accepted) != len(payload.accepted) or len(rejected) != len(payload.rejected) or not (accepted | rejected) <= expected:
         fail("平台逐商品结果无效", 422)
-    result = {"accepted": sorted(accepted), "rejected": sorted(rejected), "receipt": payload.receipt}
-    if item.submission == "confirmed":
-        if item.result.get("listing") != result: fail("上品确认内容冲突")
-        return {"status": "confirmed"}
-    for row in db.scalars(select(MatrixAllocation).where(MatrixAllocation.item_id == item.id)):
-        idx = row.payload["index"]
-        row.state = "confirmed" if idx in accepted else "released" if idx in rejected else "unknown"
+    receipt = {"accepted": sorted(accepted), "rejected": sorted(rejected), "receipt": payload.receipt}
+    if finalized:
+        if previous != receipt and item.result.get("listing_receipt_hash") != digest(receipt):
+            fail("上品确认内容冲突")
+        return {"status": item.submission, "partial": set(previous["accepted"]) != expected}
+    old_accepted, old_rejected = set(previous.get("accepted", [])), set(previous.get("rejected", []))
+    if accepted & old_rejected or rejected & old_accepted:
+        fail("平台回执与已确认的商品结果冲突", 422)
+    accepted |= old_accepted
+    rejected |= old_rejected
+    result = {**receipt, "accepted": sorted(accepted), "rejected": sorted(rejected)}
     item.submission = ("confirmed" if accepted else "rejected") if accepted | rejected == expected else "unknown"
     item.result = {**item.result, "listing": result}
+    if item.submission != "unknown" and result != receipt:
+        # 用最后一段原回执的摘要识别响应丢失后的重发。
+        item.result = {**item.result, "listing_receipt_hash": digest(receipt)}
     task = db.get(HubUploadTask, item.upload_task_id)
     task.status = ("completed" if accepted else "failed") if accepted | rejected == expected else "awaiting_attention"
     task.stage = "imported" if accepted == expected else "partial_import"

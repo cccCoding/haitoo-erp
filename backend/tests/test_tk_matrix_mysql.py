@@ -6,9 +6,8 @@ from datetime import datetime
 from threading import Barrier
 from uuid import uuid4
 from fastapi import HTTPException
-from sqlalchemy import create_engine,select,text
+from sqlalchemy import create_engine,inspect,select,text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from app.models import Company,User,Role,HubAgent
 from app.hub_v5.models import *
@@ -75,12 +74,8 @@ class MatrixMySQLTests(unittest.TestCase):
         self.assertEqual(result.count('claimed'),1,result)
         with self.sessions() as db:self.assertEqual(len(db.scalars(select(MatrixItem).where(MatrixItem.company_id==self.cid,MatrixItem.status=='running')).all()),1)
 
-    def test_combination_unique_even_without_coordinator(self):
-        def insert(db):
-            db.add(MatrixAllocation(company_id=self.cid,shop_id=self.env,combination_hash='a'*64,item_id=self.items[0],payload={}))
-            try:db.commit();return 'inserted'
-            except IntegrityError:db.rollback();return 'duplicate'
-        self.assertCountEqual(self.compete(insert,insert),['inserted','duplicate'])
+    def test_matrix_schema_has_no_combination_reservations(self):
+        self.assertFalse(inspect(self.engine).has_table("matrix_allocations"))
 
     def test_ready_filter_json_capability(self):
         with self.sessions() as db:
