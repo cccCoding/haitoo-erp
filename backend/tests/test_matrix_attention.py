@@ -124,6 +124,49 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertEqual(r.status_code,200,r.text)
         with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'queued')
 
+    def test_unstarted_flash_rows_can_cancel_or_continue_without_a_check(self):
+        item, records = self.attention_setup(stage='pending', count=2)
+        cancel_id, continue_id = (record['id'] for record in records)
+        path = f'/hub-v5/run-items/{item}/attention'
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {k:v for k,v in device.capabilities.items() if k != 'attention.check'}
+            db.commit()
+        detail = self.request('GET', f'/hub-v5/run-items/{item}/flash-sales').json()
+        self.assertEqual(detail['item_status'], 'awaiting_attention')
+        self.assertTrue(all(row['unstarted'] for row in detail['items']))
+        info = self.request('GET', path, params={'renewal_id':cancel_id}).json()
+        self.assertEqual([a['action'] for a in info['actions']], ['continue', 'end'])
+        self.assertFalse(info['check_available'])
+        self.assertEqual(self.attention_decide(item, info, 'end', cancel_id).status_code, 200)
+        self.assertEqual(self.attention_start(item, cancel_id)['actions'], [])
+        info = self.request('GET', path, params={'renewal_id':continue_id}).json()
+        response = self.attention_decide(item, info, 'continue', continue_id)
+        self.assertEqual(response.status_code, 200, response.text)
+        claim = self.ar('POST', f'/agent/items/{item}/claim', json={})
+        self.assertEqual(claim.status_code, 200, claim.text)
+        self.assertEqual(claim.json()['attention_renewals'], [])
+        self.assertEqual(self.attention_decide(item, info, 'end', continue_id).status_code, 409)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixFlashRenewal, cancel_id).stage, 'cancelled')
+            self.assertEqual(db.get(MatrixFlashRenewal, continue_id).stage, 'pending')
+            self.assertEqual(db.query(MatrixAttentionCheck).count(), 0)
+
+    def test_unstarted_flash_cancel_does_not_clear_another_unknown_result(self):
+        item, records = self.attention_setup(stage='pending', count=2)
+        pending_id, unknown_id = (record['id'] for record in records)
+        with self.sessions() as db:
+            db.get(MatrixFlashRenewal, unknown_id).stage = 'unknown'
+            db.commit()
+        info = self.attention_start(item, pending_id)
+        self.assertIsNone(info['check_id'])
+        self.assertEqual([a['action'] for a in info['actions']], ['end'])
+        self.assertEqual(self.attention_decide(item, info, 'continue', pending_id).status_code, 409)
+        self.assertEqual(self.attention_decide(item, info, 'end', pending_id).status_code, 200)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixFlashRenewal, unknown_id).stage, 'unknown')
+            self.assertEqual(db.get(MatrixItem, item).status, 'awaiting_attention')
+
     def test_attention_stop_invalidates_check_report(self):
         item,records=self.attention_setup()
         info=self.attention_start(item,records[0]['id'])
@@ -292,6 +335,32 @@ class AttentionChecksTests(FlashSaleTests):
             db.commit()
             self.assertEqual(db.get(MatrixFlashRenewal,rid).new_activity_id,'new-linked')
             self.assertEqual(db.get(MatrixItem,item).result['attention_decisions'][str(rid)]['source'],'manual')
+
+    def test_attention_manual_flash_link_requires_saved_times_for_numbered_name(self):
+        from app.hub_v5 import flash_sales as flash
+        from app.hub_v5.schemas import FlashObservation
+        item,records=self.attention_setup()
+        rid=records[0]['id']
+        name='活动[HT-1]'
+        start=s.utcnow()
+        end=start+timedelta(hours=72)
+        with self.sessions() as db:
+            db.get(MatrixDevice,1).capabilities={}
+            row=db.get(MatrixItem,item)
+            row.result={**row.result,'flash_sale':{**row.result['flash_sale'],'preparations':{str(rid):{'promotion_name':name}}}}
+            renewal=db.get(MatrixFlashRenewal,rid)
+            renewal.starts_at,renewal.ends_at=start,end
+            db.commit()
+        self.assertEqual(self.attention_decide(item,self.attention_start(item,rid),'completed',rid).status_code,200)
+        def observed(identity,offset):
+            return FlashObservation(external_id=identity,name=name,activity_type='商家秒杀活动',status='scheduled',
+                starts_at=(start+offset).isoformat()+'Z',ends_at=(end+offset).isoformat()+'Z')
+        with self.sessions() as db:
+            wrong=observed('wrong',timedelta(hours=1))
+            flash.reconcile_manual_links(db,db.get(MatrixItem,item),[wrong])
+            self.assertIsNone(db.get(MatrixFlashRenewal,rid).new_activity_id)
+            flash.reconcile_manual_links(db,db.get(MatrixItem,item),[wrong,observed('new-linked',timedelta())])
+            self.assertEqual(db.get(MatrixFlashRenewal,rid).new_activity_id,'new-linked')
 
     def test_attention_resume_freezes_current_executor_again(self):
         item,records=self.attention_setup(stage='prepared')

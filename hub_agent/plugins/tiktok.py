@@ -8,6 +8,8 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit, parse_qs, urlencode
 
+from error_diagnostics import safe_text
+
 # 声明代码实现的能力；公司与成员授权始终由 ERP 后台校验。
 # 环境入口、在售总数、商品分页和SKU明细仍须每次核验。
 CAPABILITIES={'shop.collect':['MY'],'listing.catalog':['MY']}
@@ -267,8 +269,109 @@ async def analysis_columns(page):
 
 ANALYSIS_API_PATH='/api/v3/insights/seller/ttp/product/list'
 ANALYSIS_PAGE_SIZE=500
-ANALYSIS_NO_RECORD='商品分析接口按商品ID查询无记录'
+ANALYSIS_NOT_MATCHED='商品分析分页未匹配到该商品'
 ANALYSIS_FIELDS={'impressions':'product_impression_pv','clicks':'product_click_pv','sales_count':'items_sold'}
+
+# 商品列表一页含 50 个商品及其完整 SKU，大店响应可达数 MB；30 秒会把慢店误判为失败。
+# 单次超时只用于判定“这一次没等到”，失败后由 SellerApi 重试、必要时缩小分页重读。
+PRODUCT_LIST_TIMEOUT_MS=90_000
+SKU_DETAIL_TIMEOUT_MS=60_000
+ANALYSIS_TIMEOUT_MS=60_000
+API_ATTEMPTS=2
+API_RETRY_DELAY_SECONDS=3
+REQUEST_POLL_SECONDS=2
+PRODUCT_PAGE_SIZES=(50,25)
+
+
+def request_timeout_ms(path):
+    if path==PRODUCTS_PATH:return PRODUCT_LIST_TIMEOUT_MS
+    if path==SKUS_PATH:return SKU_DETAIL_TIMEOUT_MS
+    return ANALYSIS_TIMEOUT_MS
+
+
+# 页内请求保留 Cookie、region 头与浏览器同源信息；中止原因回传为结构化标记，避免把 DOMException 直接抛给用户。
+FETCH_SCRIPT=r"""async args=>{
+    const url=new URL(args.path,args.origin);
+    for(const[k,v]of Object.entries(args.params))url.searchParams.set(k,String(v));
+    const control=new AbortController();const timer=setTimeout(()=>control.abort(),args.timeout);
+    try{
+        const r=await fetch(url.toString(),{method:args.body===null?'GET':'POST',credentials:'include',headers:{'content-type':'application/json','x-tt-oec-region':'MY'},body:args.body===null?undefined:JSON.stringify(args.body),signal:control.signal});
+        const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{};
+        return {status:r.status,data};
+    }catch(error){
+        return {status:null,data:null,error:control.signal.aborted?'timeout':'interrupted'};
+    }finally{clearTimeout(timer)}
+}"""
+
+
+class CollectionRequestTimeout(RuntimeError):
+    """接口在限定时间内未返回或请求被中止；分页读取捕获后降级重读。"""
+
+
+def interrupted_diagnostic(path,params,timeout,error,attempts):
+    """记录中止原因与分页参数；不包含 Cookie、令牌或任何业务数据。"""
+    info={'path':path,'http':None,'error':error,'timeout_ms':timeout,'attempts':attempts}
+    for key in ('page_number','page_size','sku_number','tab_id'):
+        value=str(params.get(key,''))
+        if re.fullmatch(r'[0-9]{1,6}',value):info[key]=value
+    return ('TikTok接口诊断 '+json.dumps(info,ensure_ascii=False,separators=(',',':')))[:500]
+
+
+def page_interrupted(exc):
+    """把 Playwright 的页面级失败转成可执行的中文提示，保留脱敏后的原始原因。"""
+    message=safe_text(exc,300)
+    if re.search(r'Execution context was destroyed|because of a navigation|Target page, context or browser has been closed|Target closed|Browser has been closed',message,re.I):
+        return RuntimeError('采集过程中页面被刷新、跳转或关闭，接口请求已中断；请保持该环境窗口打开且不要操作页面后重试')
+    return RuntimeError(f'TikTok商品接口读取失败：{message}')
+
+
+class SellerApi:
+    """按路径限时读取卖家接口：中止或超时时有限重试，业务错误保持原有诊断。"""
+    def __init__(self,page,config,site,shop_type,state,check_stop,wait_verification,confirm_seller,progress):
+        self.page=page;self.config=config;self.site=site;self.shop_type=shop_type;self.state=state
+        self.check_stop=check_stop;self.wait_verification=wait_verification
+        self.confirm_seller=confirm_seller;self.progress=progress
+
+    async def get(self,path,params,body=None):
+        timeout=request_timeout_ms(path)
+        for attempt in range(1,API_ATTEMPTS+1):
+            await self.check_stop();await self.wait_verification()
+            if not allowed(self.page.url,self.site,self.shop_type):raise RuntimeError('商品管理页入口发生变化，停止读取')
+            if self.shop_type=='local':await self.confirm_seller(params=params)
+            pending=asyncio.ensure_future(self.page.evaluate(FETCH_SCRIPT,{'origin':'https://'+self.config['api_host'],
+                'path':path,'params':params,'body':body,'timeout':timeout}))
+            try:
+                # 更长的单次超时不能拖慢停止：等待期间按秒检查停止和租约。
+                while not pending.done():
+                    await asyncio.wait([pending],timeout=REQUEST_POLL_SECONDS)
+                    if not pending.done():await self.check_stop()
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.sleep(0)
+            try:
+                result=pending.result()
+            except Exception as exc:
+                raise page_interrupted(exc) from exc
+            if not isinstance(result,dict):result={'status':None,'data':None,'error':'interrupted'}
+            if result.get('error'):
+                diagnostic=interrupted_diagnostic(path,params,timeout,result['error'],attempt)
+                self.state['last_request_diagnostic']=diagnostic
+                if attempt<API_ATTEMPTS:
+                    await asyncio.sleep(API_RETRY_DELAY_SECONDS)
+                    continue
+                await self.progress('collection_api_diagnostic',diagnostic)
+                reason='等待超时' if result['error']=='timeout' else '请求被中断'
+                raise CollectionRequestTimeout(f'TikTok商品接口{reason}（{timeout//1000} 秒，已尝试 {attempt} 次），'
+                    '请检查该环境的网络、代理和登录状态后重试')
+            payload=result.get('data')
+            self.state['last_request_diagnostic']=request_diagnostic(path,params,result)
+            if result.get('status')==200 and isinstance(payload,dict) and payload.get('code') in (0,'0'):return payload.get('data')
+            if attempt==1 and await self.wait_verification():continue
+            await self.progress('collection_api_diagnostic',self.state['last_request_diagnostic'])
+            code=payload.get('code') if isinstance(payload,dict) else None
+            if not (type(code) is int and abs(code)<=10**12 or code=='0'):code='缺失或非标准'
+            raise RuntimeError(f'TikTok商品接口读取失败（HTTP {result.get("status")}，code {code}），请检查当前环境的登录或安全验证')
 
 
 def parse_analysis_item(item):
@@ -365,21 +468,8 @@ async def collect_analysis(page,site,products,check_stop,progress,wait_verificat
         page_number=next_page
     # 只有完整的去重分析列表才可代表店铺全部商品GMV。
     shop_gmv=format(sum((Decimal(values['gmv']) for values in collected.values()),Decimal('0')),'f') if len(collected)==total else None
-    # 平台按GMV排序时，同值商品可能跨页重复。按已确认的在售ID精确补查遗漏，不能补零。
-    missing=[p['external_id'] for p in products if p['external_id'] not in collected]
-    for index,pid in enumerate(missing,1):
-        body['request']['search']={'channel_type':0,'search_keyword':pid}
-        body['request']['list_control']['pagination']={'page':0,'size':ANALYSIS_PAGE_SIZE}
-        data=await request(ANALYSIS_API_PATH,params,body)
-        batch,control=analysis_page(data)
-        matching=[parse_analysis_item(item) for item in batch if item.get('meta',{}).get('product_id')==pid]
-        if not batch and control.get('total')==0 and control.get('has_more') is False:
-            collected[pid]={'impressions':None,'clicks':None,'sales_count':None,'gmv':None,'traffic_reason':ANALYSIS_NO_RECORD}
-        elif len(matching)==1:
-            collected[pid]=matching[0][1]
-        else:raise RuntimeError(f'商品分析缺少在售商品 {pid} 的唯一明确数据，请核对平台分析范围')
-        await progress('collecting_product_analysis_missing',f'按在售商品ID补查分析数据：{index}/{len(missing)}')
-    for product in products:product.update(collected[product['external_id']])
+    unavailable={'impressions':None,'clicks':None,'sales_count':None,'gmv':None,'traffic_reason':ANALYSIS_NOT_MATCHED}
+    for product in products:product.update(collected.get(product['external_id'],unavailable))
     return start,end,shop_gmv
 
 
@@ -426,6 +516,66 @@ async def collect_order_count(page,site,check_stop,progress,wait_verification,sh
     raise RuntimeError('全部订单页未显示唯一且稳定的明确订单数量，请核对登录、筛选条件或页面加载状态')
 
 
+async def read_products(api,base_params,progress,check_stop):
+    """逐页读取在售商品及完整SKU；超时后缩小分页重读，而不是让该环境直接失败。"""
+    for index,page_size in enumerate(PRODUCT_PAGE_SIZES):
+        try:
+            return await read_product_pages(api,base_params,page_size,progress,check_stop)
+        except CollectionRequestTimeout:
+            if index+1==len(PRODUCT_PAGE_SIZES):raise
+            smaller=PRODUCT_PAGE_SIZES[index+1]
+            await progress('collecting',f'商品列表接口等待超时，改为每页 {smaller} 个商品重新读取（大店或网络较慢时会自动缩小分页）')
+
+
+async def read_product_pages(api,base_params,page_size,progress,check_stop):
+    params=dict(base_params)
+    params.update(page_size=str(page_size),sku_number='100',is_need_target_stock='true')
+    products=[];seen=set();total=None;page_number=1
+    while True:
+        params['page_number']=str(page_number)
+        data=await api.get(PRODUCTS_PATH,params)
+        if not isinstance(data,dict) or not isinstance(data.get('products'),list):
+            await progress('collection_api_diagnostic',api.state['last_request_diagnostic'])
+            raise RuntimeError('商品列表接口结构无法识别，请查看前一条TikTok接口诊断日志')
+        count=data.get('total_product_count')
+        if not isinstance(count,int) or isinstance(count,bool) or not 0<=count<=100000:raise RuntimeError('商品接口未返回有效在售总数')
+        if total is None:
+            total=count;await progress('collection_count',f'平台在售商品总数：{total}')
+        if count!=total or data.get('page_number')!=page_number:raise RuntimeError('商品接口分页或在售数量发生变化，请重新采集')
+        batch=data['products']
+        if not batch and len(products)!=total:raise RuntimeError('在售商品接口返回了不完整分页')
+        for product in batch:
+            await check_stop()
+            pid=product.get('product_id');expected=product.get('total_sku_count')
+            if not isinstance(pid,str) or not pid or pid in seen:raise RuntimeError('商品接口包含空ID或重复商品ID')
+            if not isinstance(expected,int) or isinstance(expected,bool) or not 1<=expected<=5000:raise RuntimeError(f'商品 {pid} 的SKU数量无效')
+            raw=product.get('skus',[])
+            if not isinstance(raw,list):raise RuntimeError('商品接口SKU结构无效')
+            if len(raw)<expected:
+                # 只有超过列表接口返回上限时，才直接读取该商品的SKU明细接口。
+                extra={k:v for k,v in params.items() if k not in {'page_number','page_size','sku_number','product_sort_fields','product_sort_types','same_product_page_size'}}
+                extra.update(product_id=pid,is_online_version=str(bool(product.get('is_online_version',True))).lower())
+                try:
+                    raw=await api.get(SKUS_PATH,extra)
+                except CollectionRequestTimeout as exc:
+                    raise RuntimeError(f'商品 {pid} 的SKU接口读取超时，请稍后重新采集') from exc
+            if not isinstance(raw,list) or len(raw)!=expected:raise RuntimeError(f'商品 {pid} 的SKU接口条数与声明数量不一致')
+            skus=[parse_sku(v) for v in raw]
+            if len({s['external_id'] for s in skus})!=expected:raise RuntimeError(f'商品 {pid} 的SKU ID重复')
+            performance=product.get('product_performance') or {}
+            pv=performance.get('last_28days_pv')
+            views=number(str(pv)) if pv not in (None,'','--','—','-') else None
+            products.append({'external_id':pid,'name':str(product.get('product_name',''))[:500],
+                'views':views,'views_reason':'商品管理页未提供浏览次数（--）' if views is None else None,
+                'sku_count':expected,'skus':skus,'impressions':None,'clicks':None,'active':True})
+            seen.add(pid)
+        await progress('collecting_products',f'第 {page_number} 页读取完成：{len(batch)} 个商品，累计 {len(products)}/{total}；已读取 {sum(p["sku_count"] for p in products)} 条SKU')
+        if len(products)==total:break
+        if len(products)>total or page_number>=500:raise RuntimeError('商品接口分页超过声明总数或安全上限')
+        page_number+=1;await asyncio.sleep(.2)
+    return products,total
+
+
 async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_border'):
     config=profile(site,shop_type)
     if not allowed(page.url,site,shop_type):raise RuntimeError('当前页面不属于目标店铺入口，拒绝采集')
@@ -442,27 +592,9 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
                 return True
             await asyncio.sleep(1)
         raise RuntimeError('等待TikTok安全验证超时，请完成验证后重试')
-    async def request(path,params,body=None):
-        for attempt in range(2):
-            await check_stop();await wait_verification()
-            if not allowed(page.url,site,shop_type):raise RuntimeError('商品管理页入口发生变化，停止读取')
-            if shop_type == 'local': await confirm_local_seller(page, check_stop, params=params)
-            result=await page.evaluate(r"""async args=>{
-                const url=new URL(args.path,args.origin);
-                for(const[k,v]of Object.entries(args.params))url.searchParams.set(k,String(v));
-                const control=new AbortController();const timer=setTimeout(()=>control.abort(),30000);
-                try{const r=await fetch(url.toString(),{method:args.body===null?'GET':'POST',credentials:'include',headers:{'content-type':'application/json','x-tt-oec-region':'MY'},body:args.body===null?undefined:JSON.stringify(args.body),signal:control.signal});
-                    const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{};return {status:r.status,data};
-                }finally{clearTimeout(timer)}
-            }""",{'origin':'https://'+config['api_host'],'path':path,'params':params,'body':body})
-            payload=result.get('data')
-            state['last_request_diagnostic']=request_diagnostic(path,params,result)
-            if result.get('status')==200 and isinstance(payload,dict) and payload.get('code') in (0,'0'):return payload.get('data')
-            if attempt==0 and await wait_verification():continue
-            await progress('collection_api_diagnostic',state['last_request_diagnostic'])
-            code=payload.get('code') if isinstance(payload,dict) else None
-            if not (type(code) is int and abs(code)<=10**12 or code=='0'):code='缺失或非标准'
-            raise RuntimeError(f'TikTok商品接口读取失败（HTTP {result.get("status")}，code {code}），请检查当前环境的登录或安全验证')
+    api=SellerApi(page,config,site,shop_type,state,check_stop,wait_verification,
+        lambda params: confirm_local_seller(page,check_stop,params=params),progress)
+    request=api.get
     try:
         await wait_verification()
         tab=page.get_by_role('tab',name=re.compile(r'^(?:在售|Live|On sale)\s*[\d,]+$',re.I))
@@ -475,60 +607,23 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
             async with page.expect_response(lambda r:product_response(r,site,shop_type),timeout=30000):await page.reload(wait_until='domcontentloaded')
         params=dict(state.get('params',{}))
         if params.get('tab_id')!='2':raise RuntimeError('未取得当前在售列表的接口参数，请重新打开商品管理页')
-        params.update(page_size='50',sku_number='100',is_need_target_stock='true')
-        await progress('collecting','按商品列表接口逐页读取在售商品及完整SKU，不逐项展开页面')
-        products=[];seen=set();total=None;page_number=1
-        while True:
-            params['page_number']=str(page_number)
-            data=await request(PRODUCTS_PATH,params)
-            if not isinstance(data,dict) or not isinstance(data.get('products'),list):
-                await progress('collection_api_diagnostic',state['last_request_diagnostic'])
-                raise RuntimeError('商品列表接口结构无法识别，请查看前一条TikTok接口诊断日志')
-            count=data.get('total_product_count')
-            if not isinstance(count,int) or isinstance(count,bool) or not 0<=count<=100000:raise RuntimeError('商品接口未返回有效在售总数')
-            if total is None:
-                total=count;await progress('collection_count',f'平台在售商品总数：{total}')
-            if count!=total or data.get('page_number')!=page_number:raise RuntimeError('商品接口分页或在售数量发生变化，请重新采集')
-            batch=data['products']
-            if not batch and len(products)!=total:raise RuntimeError('在售商品接口返回了不完整分页')
-            for product in batch:
-                await check_stop()
-                pid=product.get('product_id');expected=product.get('total_sku_count')
-                if not isinstance(pid,str) or not pid or pid in seen:raise RuntimeError('商品接口包含空ID或重复商品ID')
-                if not isinstance(expected,int) or isinstance(expected,bool) or not 1<=expected<=5000:raise RuntimeError(f'商品 {pid} 的SKU数量无效')
-                raw=product.get('skus',[])
-                if not isinstance(raw,list):raise RuntimeError('商品接口SKU结构无效')
-                if len(raw)<expected:
-                    # 只有超过列表接口返回上限时，才直接读取该商品的SKU明细接口。
-                    extra={k:v for k,v in params.items() if k not in {'page_number','page_size','sku_number','product_sort_fields','product_sort_types','same_product_page_size'}}
-                    extra.update(product_id=pid,is_online_version=str(bool(product.get('is_online_version',True))).lower())
-                    raw=await request(SKUS_PATH,extra)
-                if not isinstance(raw,list) or len(raw)!=expected:raise RuntimeError(f'商品 {pid} 的SKU接口条数与声明数量不一致')
-                skus=[parse_sku(v) for v in raw]
-                if len({s['external_id'] for s in skus})!=expected:raise RuntimeError(f'商品 {pid} 的SKU ID重复')
-                performance=product.get('product_performance') or {}
-                pv=performance.get('last_28days_pv')
-                views=number(str(pv)) if pv not in (None,'','--','—','-') else None
-                products.append({'external_id':pid,'name':str(product.get('product_name',''))[:500],
-                    'views':views,'views_reason':'商品管理页未提供浏览次数（--）' if views is None else None,
-                    'sku_count':expected,'skus':skus,'impressions':None,'clicks':None,'active':True})
-                seen.add(pid)
-            await progress('collecting_products',f'第 {page_number} 页读取完成：{len(batch)} 个商品，累计 {len(products)}/{total}；已读取 {sum(p["sku_count"] for p in products)} 条SKU')
-            if len(products)==total:break
-            if len(products)>total or page_number>=500:raise RuntimeError('商品接口分页超过声明总数或安全上限')
-            page_number+=1;await asyncio.sleep(.2)
+        await progress('collecting',f'按商品列表接口逐页读取在售商品及完整SKU（每页 {PRODUCT_PAGE_SIZES[0]} 个，单次最长 {PRODUCT_LIST_TIMEOUT_MS//1000} 秒），不逐项展开页面')
+        products,total=await read_products(api,params,progress,check_stop)
         profile_args={'shop_type':shop_type} if shop_type=='local' else {}
         start,end,shop_gmv=await collect_analysis(page,site,products,check_stop,progress,wait_verification,request,**profile_args)
         orders_total=await collect_order_count(page,site,check_stop,progress,wait_verification,**profile_args)
         observed=datetime.now(site_timezone(site))
         covered=sum(p.get('impressions') is not None for p in products)
-        await progress('collection_checked',f'商品管理及最近30天商品分析采集完成：{total} 个在售商品、{sum(p["sku_count"] for p in products)} 条SKU；{covered} 个商品有分析数据，{total-covered} 个商品经ID查询确认无记录，已标记未知；全部订单 {orders_total} 个')
+        await progress('collection_checked',f'商品管理及最近30天商品分析采集完成：{total} 个在售商品、{sum(p["sku_count"] for p in products)} 条SKU；{covered} 个商品有分析数据，{total-covered} 个商品未匹配到分析列表，已标记未知；全部订单 {orders_total} 个')
         return {'header':{'identity':identity,'collection_kind':'product_analysis','product_scope':'on_sale','on_sale_count':total,
             'observed_at':observed.isoformat(),'window_start':start.isoformat(),'window_end':end.isoformat(),'timezone':config['timezone'],
             'expected_count':total,'complete':True,'empty_verified':total==0,'total_verified':True,
             'sections':{'identity':'completed','products':'completed','traffic':'completed','metrics':'completed','health':'unsupported'},'metrics':{'orders_total':orders_total,**({'gmv':shop_gmv} if shop_gmv is not None else {})},
             'reasons':{'traffic':'GMV、曝光、点击及成交件数来自商品数据分析－按商品－全部，最近30天（含今天）；浏览次数独立取商品管理页近28天字段',
                 'metrics':'全部订单数取管理订单－全部标签页当前显示数量；GMV在分析列表完整去重核对后汇总全部商品金额，完整性不足时展示在售商品已知小计及覆盖数','health':'健康指标后续补充'}},'products':products}
+    except CollectionRequestTimeout as exc:
+        # 对外统一为 RuntimeError，ERP 不显示内部异常类名。
+        raise RuntimeError(str(exc)) from None
     finally:
         listener=state.get('listener')
         if listener:page.remove_listener('response',listener)

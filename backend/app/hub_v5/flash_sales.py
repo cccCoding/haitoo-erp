@@ -1,4 +1,5 @@
-"""秒杀续期台账；只有用户明确选择的到期活动可进入写操作。"""
+"""秒杀续期台账及手动选择、临期执行规则。"""
+import re
 from datetime import timedelta, timezone
 from sqlalchemy import select, func, or_, update
 from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
@@ -8,6 +9,8 @@ from . import service as s, permissions
 TASK = "promotion.flash_sale.renew"
 COLLECT_TASK = "promotion.flash_sale.collect"
 TERMINAL = {"published", "failed", "skipped", "cancelled"}
+ACTIVE_FOR_RENEWAL = {"scheduled", "ongoing"}
+ENDED_FOR_RENEWAL = {"expired", "terminated"}
 TRANSITIONS = {
     "pending": {"prepared", "terminate_intent", "copy_intent", "skipped", "failed"},
     "prepared": {"terminate_intent", "publish_intent", "skipped", "failed"},
@@ -24,17 +27,41 @@ def utc(value):
     return value.astimezone(timezone.utc).replace(tzinfo=None) if value else None
 
 
+def is_unstarted(item, row):
+    return (row.stage == 'pending' and not row.terminated and not row.new_activity_id
+        and row.starts_at is None and row.ends_at is None
+        and not item.result.get('attention_recovery', {}).get(str(row.id)))
+
+
 def view(db, row):
     activity = db.get(Activity, row.activity_id)
-    preparation=db.get(MatrixItem,row.item_id).result.get('flash_sale',{}).get('preparations',{}).get(str(row.id))
+    item = db.get(MatrixItem, row.item_id)
+    preparation=item.result.get('flash_sale',{}).get('preparations',{}).get(str(row.id))
     return {"id": row.id, "activity_id": row.activity_id, "external_id": activity.external_id,
         "name": activity.name, "environment_id": activity.environment_id, "original_ends_at":s.instant(activity.ends_at), "stage": row.stage,
         "new_activity_id": row.new_activity_id, "starts_at": s.instant(row.starts_at), "ends_at": s.instant(row.ends_at),
-        "terminated": row.terminated, "recovery_requires_match": bool(db.get(MatrixItem, row.item_id).result.get("attention_recovery", {}).get(str(row.id))), "evidence": row.evidence, "error": row.error, "item_id": row.item_id, "preparation":preparation}
+        "terminated": row.terminated, "unstarted": is_unstarted(item, row),
+        "recovery_requires_match": bool(item.result.get("attention_recovery", {}).get(str(row.id))), "evidence": row.evidence, "error": row.error, "item_id": row.item_id, "preparation":preparation}
 
 
 def rows(db, item_id):
     return list(db.scalars(select(Renewal).where(Renewal.item_id==item_id).order_by(Renewal.id)))
+
+
+def renewal_number(db, activity):
+    """按同店铺已发布的活动 ID 关联逐代追溯。"""
+    published = select(Activity.external_id).join(Renewal, Renewal.activity_id == Activity.id).where(
+        Activity.company_id == activity.company_id, Renewal.company_id == activity.company_id,
+        Activity.environment_id == activity.environment_id, Activity.shop_type == activity.shop_type,
+        Renewal.stage == 'published')
+    seen = {activity.external_id}
+    external = activity.external_id
+    while ancestors := list(db.scalars(published.where(Renewal.new_activity_id == external).limit(2))):
+        if len(ancestors) != 1 or ancestors[0] in seen:
+            s.fail('原活动关联的 ERP 续期记录有冲突，请核对后重试')
+        external = ancestors[0]
+        seen.add(external)
+    return len(seen)
 
 
 def has_unresolved(db, item_id):
@@ -73,7 +100,14 @@ def checked(db, agent, item_id, payload, writing=False):
 def eligible(activity, config, now):
     selected = config.get("selected_flash_ids")
     if selected is not None:
-        return activity.id in selected and activity.status=="expired" and activity.ends_at <= now
+        if activity.id not in selected:
+            return False
+        if config.get("manual_flash_selection"):
+            if activity.status in ACTIVE_FOR_RENEWAL:
+                return now < activity.ends_at
+            if activity.status == "terminated":
+                return True
+        return activity.status == "expired" and activity.ends_at <= now
     return activity.status=="ongoing" and now < activity.ends_at <= now+timedelta(hours=config.get("flash_sale", {}).get("threshold_hours",24))
 
 
@@ -98,8 +132,7 @@ def scan(db, agent, item_id, payload):
     for observed in payload.activities:
         activity = db.scalar(select(Activity).where(*scope, Activity.external_id==observed.external_id))
         if not activity:
-            activity = Activity(company_id=agent.company_id, environment_id=item.environment_id, external_id=observed.external_id, shop_type=shop_type,
-                dismissed_by=[])
+            activity = Activity(company_id=agent.company_id, environment_id=item.environment_id, external_id=observed.external_id, shop_type=shop_type)
             db.add(activity)
         activity.present=True
         if observed.starts_at is not None:activity.starts_at=utc(observed.starts_at)
@@ -151,10 +184,18 @@ def scan(db, agent, item_id, payload):
                 s.event(db,item,"flash.skipped",{"stage":"flash_skipped","message":f"{activity.name}：{reason}"})
     item.result = {**item.result, "flash_sale": {**item.result.get('flash_sale',{}),"scan_complete":True, "scan_scope":payload.scope, "complete":False, "renewal_ids":ids,'blocked':blocked,
         "observed_at":now.isoformat()+"Z","selection_skipped":skipped}}
-    if payload.scope == 'all': reconcile_manual_links(db, item, payload.activities)
+    if payload.scope == 'all':
+        reconcile_manual_links(db, item, payload.activities)
+        db.flush()
     s.event(db,item,"flash.scan",{"stage":"flash_scan","scope":payload.scope,"message":f"{'完整同步' if payload.scope=='all' else '局部查询'}商家秒杀活动 {len(payload.activities)} 个，可处理 {len(records)} 个，受阻 {len(blocked)} 个"})
+    renewals = []
+    for row in records:
+        record = view(db, row)
+        if row.stage in {'pending', 'terminated'} and not record['preparation']:
+            record['renewal_number'] = renewal_number(db, db.get(Activity, row.activity_id))
+        renewals.append(record)
     db.commit()
-    return {"renewals":[view(db,r) for r in records],'blocked':blocked}
+    return {"renewals":renewals,'blocked':blocked}
 
 
 def step(db, agent, item_id, renewal_id, payload):
@@ -180,11 +221,15 @@ def step(db, agent, item_id, renewal_id, payload):
     if payload.stage not in TRANSITIONS.get(row.stage,set()): s.fail("续期阶段不允许此转换")
     if row.stage in {"pending","prepared"} and intent and not row.terminated:
         if not eligible(activity,run.frozen["config"],s.utcnow()): s.fail("活动状态已变化，不能开始续期")
-        if payload.stage=="terminate_intent" and activity.status!="ongoing": s.fail("到期活动不能终止")
-        if payload.stage in {"copy_intent","publish_intent"} and activity.status!="expired": s.fail("进行中活动必须先终止")
+        if payload.stage=="terminate_intent" and activity.status not in ACTIVE_FOR_RENEWAL: s.fail("已结束或已终止活动无需终止")
+        if payload.stage in {"copy_intent","publish_intent"} and activity.status not in ENDED_FOR_RENEWAL: s.fail("未开始或进行中的活动必须先终止")
     if payload.stage=='prepared':
-        if not payload.preparation or not payload.preparation['promotion_name'].endswith(f'[HT-R{row.id}]'):s.fail('缺少可核对的创建准备数据',422)
+        if not payload.preparation:s.fail('缺少可核对的创建准备数据',422)
         if preparation and preparation!=payload.preparation:s.fail('已保存的创建准备数据不可替换')
+        if not preparation:
+            name = payload.preparation['promotion_name']
+            if not name.endswith(f'[HT-R{row.id}]') and not name.endswith(f'[HT-{renewal_number(db, activity)}]'):
+                s.fail('创建准备数据的续期编号不一致',422)
         item.result={**item.result,'flash_sale':{**item.result.get('flash_sale',{}),'preparations':{
             **item.result.get('flash_sale',{}).get('preparations',{}),str(row.id):payload.preparation}}}
         preparation=payload.preparation
@@ -233,20 +278,16 @@ def activity_query(db,actor):
         Activity.environment_id.in_(s.accessible_ids(db,actor)))
 
 
-def candidate_query(db,actor,start=None,end=None,apply_dates=True):
-    now=s.utcnow()
-    start,end=utc(start) if start else now-timedelta(hours=72),utc(end) if end else now
-    if apply_dates and (end<start or end-start>timedelta(days=366)):s.fail("请选择不超过366天的有效日期范围",422)
-    available=select(Renewal.activity_id).where(or_(Renewal.stage.not_in(["failed","skipped"]),Renewal.terminated.is_(True)))
+def renewal_candidate_query(db,actor):
+    blocked=select(Renewal.activity_id).where(or_(Renewal.stage.not_in(["failed","skipped"]),
+        Renewal.terminated.is_(True),Renewal.new_activity_id.is_not(None)))
     busy_runs=select(MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,MatrixItem.status.in_(["queued","running"]))
     busy_batches=select(MatrixRun.frozen["batch_key"].as_string()).where(MatrixRun.company_id==actor.company_id,
         MatrixRun.id.in_(busy_runs),MatrixRun.frozen["batch_key"].as_string().is_not(None))
     return activity_query(db,actor).join(MatrixEnvironment,MatrixEnvironment.id==Activity.environment_id).join(
         MatrixItem,MatrixItem.id==Activity.source_item_id).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(
-        Activity.shop_type==MatrixEnvironment.shop_type,
-        Activity.present.is_(True),Activity.status=="expired",Activity.ends_at<=now,
-        *([Activity.ends_at>=start,Activity.ends_at<=min(end,now)] if apply_dates else []),
-        Activity.id.not_in(available),MatrixItem.run_id.not_in(busy_runs),
+        Activity.shop_type==MatrixEnvironment.shop_type,Activity.present.is_(True),
+        Activity.id.not_in(blocked),MatrixItem.run_id.not_in(busy_runs),
         or_(MatrixRun.frozen["batch_key"].as_string().is_(None),MatrixRun.frozen["batch_key"].as_string().not_in(busy_batches)))
 
 
@@ -256,15 +297,6 @@ def activity_view(db,a,can_renew=False,renewal=None):
         "name":a.name,"external_id":a.external_id,"shop_type":a.shop_type,"status":a.status,"starts_at":s.instant(a.starts_at),
         "ends_at":s.instant(a.ends_at),"observed_at":s.instant(a.observed_at),"product_count":a.product_count,
         "can_renew":can_renew,"renewal":view(db,renewal) if renewal else None}
-
-
-def candidates(db,actor,start=None,end=None,page=1,page_size=50):
-    query=candidate_query(db,actor,start,end)
-    total=db.scalar(select(func.count()).select_from(query.subquery()))
-    records=list(db.scalars(query.order_by(Activity.ends_at.desc(),Activity.id.desc()).offset((page-1)*page_size).limit(page_size)))
-    unread=[a for a in db.scalars(query) if actor.id not in a.dismissed_by]
-    return {"items":[{**activity_view(db,a,True),"dismissed":actor.id in a.dismissed_by} for a in records],"total":total,
-        "unread":len(unread),"environment_count":len({a.environment_id for a in unread})}
 
 
 def environment_access(db,actor,identity):
@@ -289,7 +321,8 @@ def environment_activities(db,actor,identity,status="",start=None,end=None,page=
         if right:query=query.where(Activity.ends_at<=right)
     total=db.scalar(select(func.count()).select_from(query.subquery()))
     values=list(db.scalars(query.order_by(Activity.ends_at.desc(),Activity.id.desc()).offset((page-1)*page_size).limit(page_size)))
-    allowed=set(db.scalars(candidate_query(db,actor,apply_dates=False).where(Activity.id.in_([a.id for a in values])).with_only_columns(Activity.id)))
+    allowed=set(db.scalars(renewal_candidate_query(db,actor)
+        .where(Activity.id.in_([a.id for a in values])).with_only_columns(Activity.id)))
     renewals={r.activity_id:r for r in db.scalars(select(Renewal).where(Renewal.activity_id.in_([a.id for a in values])))}
     active=db.scalar(select(MatrixItem).join(MatrixRun,MatrixRun.id==MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,
         MatrixRun.agent_id==db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
@@ -327,24 +360,15 @@ def selection_preview(db,actor,payload):
     from .schemas import ManualPreviewInput
     s.guard(db,actor.company_id)
     activities=list(db.scalars(activity_query(db,actor).where(Activity.id.in_(payload.activity_ids))))
-    if len(activities)!=len(payload.activity_ids) or any(not a.present or a.status!="expired" or a.ends_at>s.utcnow() for a in activities):
-        s.fail("到期活动已变化或不可访问，请刷新后重选")
-    allowed=set(db.scalars(candidate_query(db,actor,apply_dates=False).where(Activity.id.in_(payload.activity_ids)).with_only_columns(Activity.id)))
-    if allowed!=set(payload.activity_ids):s.fail("活动已处理、正在扫描或不可续期，请刷新后重新选择")
-    for a in activities:
-        existing=db.scalar(select(Renewal).where(Renewal.activity_id==a.id))
-        if existing and existing.stage not in {"failed","skipped"}:s.fail("所选活动已处理或有未解决的续期过程")
-    pv=s.manual_preview(db,actor,ManualPreviewInput(tasks=[TASK],environment_ids=list({a.environment_id for a in activities})),selected_flash_ids=payload.activity_ids)
-    return pv
-
-
-def dismiss(db,actor,payload):
-    s.guard(db,actor.company_id)
-    records=list(db.scalars(activity_query(db,actor).where(Activity.id.in_(payload.activity_ids))))
-    if len(records)!=len(payload.activity_ids):s.fail("活动不存在",404)
-    for a in records:a.dismissed_by=sorted(set(a.dismissed_by)|{actor.id})
-    db.commit()
-    return {"dismissed":len(records)}
+    if len(activities)!=len(payload.activity_ids) or any(not a.present for a in activities):
+        s.fail("活动已变化或不可访问，请刷新后重选")
+    allowed=set(db.scalars(renewal_candidate_query(db,actor)
+        .where(Activity.id.in_(payload.activity_ids)).with_only_columns(Activity.id)))
+    if allowed!=set(payload.activity_ids):
+        names='、'.join(f'{a.name}（{a.external_id}）' for a in activities if a.id not in allowed)
+        s.fail(f"以下活动已处理、正在扫描或不可续期，请核对后重新选择：{names}")
+    return s.manual_preview(db,actor,ManualPreviewInput(tasks=[TASK],environment_ids=list({a.environment_id for a in activities})),
+        selected_flash_ids=payload.activity_ids,manual_flash_selection=True)
 
 
 def resolve(db,actor,identity,payload):
@@ -437,8 +461,12 @@ def reconcile_manual_links(db, item, observations):
         if decision.get('source') != 'manual' or decision.get('action') != 'completed': continue
         preparation = original_item.result.get('flash_sale', {}).get('preparations', {}).get(str(row.id))
         if not preparation: continue
-        matches = [a for a in observations if a.name == preparation.get('promotion_name')
+        name = preparation.get('promotion_name', '')
+        matches = [a for a in observations if a.name == name
                    and a.external_id != db.get(Activity, row.activity_id).external_id]
+        if re.search(r'\[HT-[0-9]+\]$', name):
+            if not row.starts_at or not row.ends_at: continue
+            matches = [a for a in matches if utc(a.starts_at) == row.starts_at and utc(a.ends_at) == row.ends_at]
         if len(matches) != 1: continue
         observed = matches[0]
         start, end = utc(observed.starts_at), utc(observed.ends_at)

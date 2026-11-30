@@ -198,7 +198,7 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.capabilities(),{'shop.collect':['MY'],'listing.catalog':['MY'],'promotion.flash_sale.renew':['MY'],'promotion.flash_sale.collect':['MY'],'attention.check':['MY']})
             self.assertIs(runtime.adapter('listing.catalog','MY'),tiktok)
 
-    async def test_local_capabilities_are_negotiated_and_renewal_stays_in_pilot(self):
+    async def test_local_capabilities_are_negotiated_and_include_renewal(self):
         from types import SimpleNamespace
         from connector import ERPRequestError
         from matrix_runtime import COLLECTION_REPORTS_CAPABILITY, MatrixRuntime, REPORTS_TASK
@@ -219,7 +219,13 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 capabilities=client.post.await_args.kwargs['json']['capabilities']
                 self.assertEqual(capabilities['listing.catalog'],['MY','MY:local'])
                 self.assertEqual(capabilities[flash_sales.COLLECT_TASK],['MY','MY:local'])
-                self.assertEqual(capabilities[flash_sales.TASK],['MY'])
+                self.assertEqual(capabilities[flash_sales.TASK],['MY','MY:local'])
+                environment={'site':'MY','shop_type':'local','container_code':'env-local'}
+                self.assertTrue(runtime.local_execution(environment,[flash_sales.TASK]))
+                runtime.local_pilot_environment='limited-env'
+                with self.assertRaisesRegex(RuntimeError,'指定的验收环境'):
+                    runtime.local_execution(environment,[flash_sales.TASK])
+                runtime.local_pilot_environment=''
                 self.assertEqual(capabilities[settlements.TASK],['MY'])
                 self.assertEqual(capabilities[REPORTS_TASK],['MY'])
                 self.assertEqual(capabilities[COLLECTION_REPORTS_CAPABILITY],['MY'])
@@ -229,6 +235,7 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(capabilities[task],['MY','MY:local'])
                 await runtime.heartbeat(process_commands=False)
                 self.assertEqual(client.post.await_args.kwargs['json']['capabilities']['listing.catalog'],['MY'])
+                self.assertEqual(client.post.await_args.kwargs['json']['capabilities'][flash_sales.TASK],['MY'])
                 self.assertNotIn(settlements.TASK,client.post.await_args.kwargs['json']['capabilities'])
                 self.assertNotIn(REPORTS_TASK,client.post.await_args.kwargs['json']['capabilities'])
                 self.assertNotIn(COLLECTION_REPORTS_CAPABILITY,client.post.await_args.kwargs['json']['capabilities'])

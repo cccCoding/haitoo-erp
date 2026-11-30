@@ -22,7 +22,7 @@ from plugins import tiktok, flash_sales, orders, settlements
 from seller_login import SellerLogin
 
 logger=logging.getLogger(__name__)
-MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, 'attention.check'})
+MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, flash_sales.TASK, 'attention.check'})
 REPORTS_TASK = 'shop.reports.collect'
 COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
 
@@ -95,8 +95,6 @@ class MatrixRuntime:
 
     def local_tasks(self):
         tasks = set(MY_LOCAL_VERIFIED_TASKS)
-        if self.local_pilot_environment:
-            tasks.add(flash_sales.TASK)
         if self.local_report_exports:
             tasks.update(self.report_tasks())
         return tasks
@@ -116,7 +114,7 @@ class MatrixRuntime:
             'local_paused':bool(self.host.state.get('paused')),
             **({'my_local_pilot_environment':self.local_pilot_environment} if self.typed_shop_profiles and self.local_pilot_environment else {}),
             'update_state':{**(self.updater.reported_state() if self.updater else {}),'plugin_version':getattr(self.adapter(),'VERSION','builtin'),
-                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin')}}
+                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True}}
         try:
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
         except ERPRequestError as error:
@@ -421,7 +419,8 @@ class MatrixRuntime:
                         if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')
                     if set(tasks)&{'promotion.flash_sale.renew','promotion.flash_sale.collect'}:
                         flash_task='promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect'
-                        renewal_adapter=self.adapter(flash_task,site,**profile_args)
+                        flash_config=claim.get('config',{})
+                        renewal_adapter=flash_sales if flash_config.get('manual_flash_selection') else self.adapter(flash_task,site,**profile_args)
                         async def flash_rpc(suffix,body):
                             await self.check_stop()
                             return await self.client.post(self.path('flash-sales/'+suffix),json={**self.credentials(),**body})
@@ -436,7 +435,7 @@ class MatrixRuntime:
                                 raise RuntimeError('恢复前检查发现结果已变化，请重新处理问题：'+checked['message'])
                             if checked['outcome'] == 'terminated' and not record.get('terminated'):
                                 raise RuntimeError('旧活动状态已变化，请重新检查后继续剩余步骤')
-                        result=await execute_flash(page,site,claim.get('config',{}),flash_rpc,self.check_stop,self.progress)
+                        result=await execute_flash(page,site,flash_config,flash_rpc,self.check_stop,self.progress)
                         if not result or not result.get('complete'):
                             raise RuntimeError('秒杀续期存在待核对活动，请查看活动明细')
                     if 'shop.collect' in tasks and item.get('collection_status') != 'committed':

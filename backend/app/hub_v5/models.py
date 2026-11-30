@@ -339,7 +339,7 @@ class ConnectorRelease(Base):
 
 
 class MatrixFlashActivity(TenantRow, Base):
-    """完整扫描发现的秒杀活动；忽略提醒不删除活动。"""
+    """完整扫描发现的秒杀活动。"""
     __tablename__ = "matrix_flash_activities"
     __table_args__ = (UniqueConstraint("company_id", "environment_id", "external_id", "shop_type", name="uq_matrix_flash_activity"),)
     environment_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -353,7 +353,7 @@ class MatrixFlashActivity(TenantRow, Base):
     product_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime)
     source_item_id: Mapped[int] = mapped_column(Integer, index=True)
-    dismissed_by: Mapped[list] = mapped_column(JSON, default=list)
+    dismissed_by: Mapped[list] = mapped_column(JSON, default=list)  # 保留旧库的非空列
 
 
 class MatrixFlashRenewal(TenantRow, Base):

@@ -14,6 +14,7 @@ from .models import (MatrixAttentionCheck as Check, MatrixItem, MatrixRun, Matri
 
 CAPABILITY = 'attention.check'
 EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
+UNCONFIRMED_FLASH = {'terminate_intent', 'copy_intent', 'draft_confirmed', 'publish_intent', 'created', 'unknown'}
 PLATFORM_ORIGINS = {'MY': 'https://seller.tiktokshopglobalselling.com', 'MY:local': 'https://seller-my.tiktok.com'}
 
 
@@ -61,45 +62,57 @@ def invalidate(db, item):
 
 def context(db, actor, item, run, row):
     version = revision(db, item)
+    unstarted = row is not None and flash.is_unstarted(item, row)
     check = db.scalar(select(Check).where(Check.item_id == item.id, Check.renewal_id == (row.id if row else None))
                       .order_by(Check.id.desc()))
-    usable = check and check.revision == version and check.expires_at > s.utcnow() and check.status != 'expired'
+    usable = not unstarted and check and check.revision == version and check.expires_at > s.utcnow() and check.status != 'expired'
     result = check.result if usable else {}
     state = check.status if usable else 'idle'
     device, agent = db.get(MatrixDevice, item.agent_id), db.get(HubAgent, item.agent_id)
     reason = None
     target_env = s.frozen_target(run, item)
     key = s.profile_key(target_env)
+    retry_label = '继续执行' if unstarted else '重新检查'
     if not key:
-        reason = '当前站点或店铺类型暂不支持处理检查'
+        reason = '当前站点或店铺类型暂不支持秒杀续期' if unstarted else '当前站点或店铺类型暂不支持处理检查'
     elif not agent or not agent.is_active or not agent.last_seen_at or agent.last_seen_at < s.utcnow()-timedelta(seconds=45):
-        reason = '设备离线，请连接原设备后重新检查'
-    elif not device or not s.device_supports(device, CAPABILITY, key, target_env['container_code']):
-        reason = '原连接器不支持处理检查，请更新连接器；仍可人工确认'
-    elif device.hub_identity != db.get(MatrixEnvironment, item.environment_id).hub_identity:
+        reason = f'设备离线，请连接原设备后{retry_label}'
+    elif not device or device.hub_identity != db.get(MatrixEnvironment, item.environment_id).hub_identity:
         reason = '原设备的 Hub 团队身份已变化，请检查设备配置'
     elif device.paused or device.local_paused or not device.hub_connected:
-        reason = '请恢复原设备连接并解除暂停后重新检查'
+        reason = f'请恢复原设备连接并解除暂停后{retry_label}'
+    resume_reason = reason
+    if not reason and not s.device_supports(device, CAPABILITY, key, target_env['container_code']):
+        reason = '原连接器不支持处理检查，请更新连接器；仍可人工确认'
     pending = state in {'queued', 'running'}
     decisions = item.result.get('attention_decisions', {})
     decision = decisions.get(str(row.id) if row else 'item', {})
     actions = []
-    editable = item.status in EDITABLE and (not row or row.stage != 'published')
+    editable = item.status in EDITABLE and (not row or row.stage not in {'published', 'cancelled', 'skipped'})
     if editable and not pending:
         if row:
             safe = row.stage in {'pending', 'prepared', 'terminated', 'failed'} and not row.new_activity_id
             safe = safe and (not decision or decision.get('action') != 'completed')
         else:
             safe = item.submission not in {'request_sent', 'unknown'} and not flash.has_unresolved(db, item.id)
-        can_continue = not reason and safe and actor.id == run.owner_id and not run.stop_requested and permissions.tasks_allowed(db, actor, run.frozen['config']['tasks'])
-        # 恢复前必须有本次状态的检查或人工选择。结束已知无副作用项不需要设备在线。
+        can_manage_run = actor.id == run.owner_id and not run.stop_requested and permissions.tasks_allowed(db, actor, run.frozen['config']['tasks'])
+        if unstarted:
+            if not resume_reason and not s.device_supports(device, flash.TASK, key, target_env['container_code']):
+                resume_reason = '原连接器不支持秒杀续期'
+            if not resume_reason and not can_manage_run:
+                resume_reason = '仅运行所有者可继续尚未停止且仍有权限的任务'
+            if any(r.stage in UNCONFIRMED_FLASH for r in flash.rows(db, item.id)) or item.submission in {'request_sent', 'unknown'}:
+                resume_reason = '请先核对同环境内结果未知的操作'
+        can_continue = not (resume_reason if unstarted else reason) and safe and can_manage_run
+        # 未开始的活动由正常执行流程复核，结果不明确时才需要另行核对。
         checked = usable and state == 'completed' and result.get('outcome') not in {'unknown', 'waiting_login'}
         manually_checked = decision.get('action') in {'not-executed', 'terminated'} and not (usable and state == 'completed' and result.get('outcome') in {'unknown', 'waiting_login'})
-        if row and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): can_continue = False
-        if can_continue and (checked or manually_checked) and not (listing.has_accepted(item) and item.submission != 'confirmed'): actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
-        if safe: actions.append({'action': 'end', 'label': '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
+        if row and not unstarted and any(r.stage in UNCONFIRMED_FLASH for r in flash.rows(db, item.id)): can_continue = False
+        if can_continue and (unstarted or checked or manually_checked) and not (listing.has_accepted(item) and item.submission != 'confirmed'):
+            actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
+        if safe: actions.append({'action': 'end', 'label': '取消' if unstarted else '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
     manual = []
-    if editable and not pending:
+    if editable and not pending and not unstarted:
         if row:
             manual = [{'action': 'completed', 'label': '已完成续期'}]
             if not row.new_activity_id:
@@ -113,8 +126,9 @@ def context(db, actor, item, run, row):
             'problem': ('本项已完成' if row and row.stage == 'published' or not row and item.status == 'succeeded' else row.error if row and row.error else item.error or '执行中断，需要检查当前结果'),
             'message': result.get('message') or reason or ('正在读取原环境结果…' if pending else '尚未检查当前结果'),
             'outcome': result.get('outcome'), 'source': decision.get('source') or result.get('source'), 'actions': actions, 'completed': bool(row and row.stage == 'published' or not row and item.status == 'succeeded'),
-            'manual_actions': manual, 'check_available': not reason and item.status not in {'queued', 'running'},
-            'check_unavailable_reason': reason, 'platform_url': platform_url(key, row is not None)}
+            'manual_actions': manual, 'check_available': not reason and not unstarted and (editable if row else item.status not in {'queued', 'running'}),
+            'check_unavailable_reason': reason, 'continue_unavailable_reason': resume_reason if unstarted else None,
+            'platform_url': platform_url(key, row is not None)}
 
 
 def platform_url(key, flash_sale=False):
@@ -276,7 +290,8 @@ def decide(db, actor, item_id, payload):
     if payload.revision != revision(db, item): s.fail('任务状态已变化，请刷新后处理')
     info = context(db, actor, item, run, row)
     allowed = {a['action'] for a in info['actions'] + info['manual_actions']}
-    if payload.action not in allowed: s.fail('当前状态不支持此处理方式')
+    if payload.action not in allowed:
+        s.fail(info['continue_unavailable_reason'] if payload.action=='continue' and info['continue_unavailable_reason'] else '当前状态不支持此处理方式')
     action = payload.action
     check = db.get(Check, info['check_id']) if info['check_id'] else None
     local_collection = bool(check and check.result.get('local_collection'))
@@ -312,7 +327,7 @@ def decide(db, actor, item_id, payload):
         remember(db, item, None, action, 'manual', actor.id)
         s.release_guard(db, item)
     if action == 'continue':
-        if flash.has_unresolved(db, item.id) and any(r.stage in {'terminate_intent','copy_intent','draft_confirmed','publish_intent','created','unknown'} for r in flash.rows(db, item.id)): s.fail('请先处理同环境其他结果未知的活动')
+        if flash.has_unresolved(db, item.id) and any(r.stage in UNCONFIRMED_FLASH for r in flash.rows(db, item.id)): s.fail('请先处理同环境其他结果未知的活动')
         if item.submission not in {'confirmed', 'request_sent', 'unknown'} and item.upload_task_id:
             listing.require_retryable_file(db, item)
             task = db.get(HubUploadTask, item.upload_task_id)
@@ -326,7 +341,8 @@ def decide(db, actor, item_id, payload):
         tasks = run.frozen['config']['tasks']
         flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
         retransmit = local_collection and 'shop.collect' in tasks and item.collection_status != 'committed' and not row and flash_done and ('listing.catalog' not in tasks or item.submission == 'confirmed')
-        item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor, 'retransmit_only': retransmit}
+        item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor,
+                       'attention_direct_resume': bool(row and flash.is_unstarted(item, row)), 'retransmit_only': retransmit}
         item.status, item.stage, item.error = 'queued', 'queued', None
         run.completed_at = None
         s.release_guard(db, item)

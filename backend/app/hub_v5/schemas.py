@@ -358,7 +358,7 @@ class Product(Input):
     name: Annotated[str, StringConstraints(strip_whitespace=False)] = Field(default="", max_length=500)
     impressions: int | None = Field(default=None, ge=0)
     clicks: int | None = Field(default=None, ge=0)
-    traffic_reason: Literal["商品分析接口按商品ID查询无记录"] | None = None
+    traffic_reason: Literal["商品分析接口按商品ID查询无记录", "商品分析分页未匹配到该商品"] | None = None
     active: bool = True
     views: int | None = Field(default=None, ge=0)
     sales_count: int | None = Field(default=None, ge=0)

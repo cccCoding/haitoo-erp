@@ -136,6 +136,7 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     # 状态仅取公开枚举，不接收路径、异常原文或凭据。
     device.update_state = {k: str(v)[:100] for k,v in payload.update_state.items() if k in {"status", "version", "plugin_version", "plugin_digest", "error_code", "target_version", "progress", "distribution", "failed_sha256", "release_id"}}
     device.update_state["manual_required"] = payload.update_state.get("manual_required") is True
+    device.update_state["manual_flash_selection"] = payload.update_state.get("manual_flash_selection") is True
     if payload.my_local_pilot_environment:
         device.update_state['my_local_pilot_environment'] = payload.my_local_pilot_environment
     db.commit()
@@ -819,22 +820,10 @@ def flash_complete(identity:int,payload:AttemptInput,agent=Depends(agent_auth),d
     return flash_sales.complete(db,agent,identity,payload)
 
 
-@router.get("/flash-sales/expired")
-def flash_expired(start:AwareDatetime|None=None,end:AwareDatetime|None=None,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),actor=Depends(matrix_user),db=Depends(get_db)):
-    from . import flash_sales
-    return flash_sales.candidates(db,actor,start,end,page,page_size)
-
-
-@router.post("/flash-sales/expired/preview")
-def flash_selected(payload:FlashSelection,actor=Depends(matrix_user),db=Depends(get_db)):
+@router.post("/flash-sales/preview")
+def flash_manual_selection(payload:FlashSelection,actor=Depends(matrix_user),db=Depends(get_db)):
     from . import flash_sales
     return flash_sales.selection_preview(db,actor,payload)
-
-
-@router.post("/flash-sales/expired/dismiss")
-def flash_dismiss(payload:FlashSelection,actor=Depends(matrix_user),db=Depends(get_db)):
-    from . import flash_sales
-    return flash_sales.dismiss(db,actor,payload)
 
 
 @router.get("/run-items/{identity}/flash-sales")
@@ -842,7 +831,7 @@ def flash_details(identity:int,actor=Depends(matrix_user),db=Depends(get_db)):
     from . import flash_sales
     item=s.owned(db,MatrixItem,identity,actor);s.run_access(db,actor,item.run_id)
     if not db.scalar(s.environment_query(db,actor).where(MatrixEnvironment.id==item.environment_id)):s.fail("环境不可访问",404)
-    return {"items":[flash_sales.view(db,r) for r in flash_sales.rows(db,identity)]}
+    return {"items":[flash_sales.view(db,r) for r in flash_sales.rows(db,identity)],"item_status":item.status}
 
 
 @router.post("/flash-sales/{identity}/resolve")

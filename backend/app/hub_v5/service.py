@@ -444,6 +444,8 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     if not agent.last_seen_at or agent.last_seen_at<utcnow()-timedelta(seconds=45):errors.append('执行设备离线')
     if not device.hub_connected:errors.append('HubStudio连接异常')
     if device.paused or device.local_paused:errors.append('执行设备已暂停领取')
+    if config.get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
+        errors.append('执行设备需要更新连接器才能手动续期所选活动')
     for env in envs:
         site = environment_site(env)
         key = PROFILE_KEYS.get((site, env.shop_type))
@@ -522,11 +524,12 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     return run_view(db, run)
 
 
-def manual_preview(db, actor, payload, selected_flash_ids=None, *, commit=True):
+def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_selection=False, commit=True):
     from .schemas import PreviewInput
     guard(db, actor.company_id); enabled(db, actor.company_id)
     config = {"tasks": payload.tasks, "strategies": payload.strategies if "listing.catalog" in payload.tasks else {}, "flash_sale": payload.flash_sale.model_dump()}
     if selected_flash_ids is not None: config["selected_flash_ids"] = selected_flash_ids
+    if manual_flash_selection: config["manual_flash_selection"] = True
     validate_operation(db, actor, config, require_strategy=False)
     query = environment_query(db, actor, payload.filters.model_dump())
     if not payload.all_filtered: query = query.where(MatrixEnvironment.id.in_(payload.environment_ids))
@@ -547,6 +550,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, commit=True):
         def rank(choice):
             access, agent, device = choice
             ready = bool(agent.last_seen_at and agent.last_seen_at>now-timedelta(seconds=45) and device.hub_connected and not device.paused and not device.local_paused
+                and (not manual_flash_selection or device.update_state.get("manual_flash_selection"))
                 and access.seen_at>now-timedelta(minutes=5) and all(device_supports(device, t, key, env.container_code) for t in config["tasks"]))
             return (not ready, agent.id not in groups, agent.id)
         _, agent, _ = min(choices, key=rank)
@@ -743,6 +747,8 @@ def claim(db, agent, item_id):
     expected_executor = item.result.get("attention_executor") or run.frozen.get("executor")
     actual_executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
     if not retransmit and expected_executor and expected_executor != actual_executor: reject_queued(db, item, "执行器或插件版本已变化，请重新预览创建运行")
+    if run.frozen["config"].get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
+        reject_queued(db, item, "执行设备需要更新连接器才能手动续期所选活动")
     if not retransmit and env.revision != target["revision"]: reject_queued(db, item, "环境已变化，请重新创建运行")
     access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
     if not retransmit and (not access or access.seen_at < utcnow() - timedelta(minutes=5)): fail("目录已过期，请先完整同步")
@@ -785,9 +791,14 @@ def claim(db, agent, item_id):
             select(MatrixFlashActivity).where(MatrixFlashActivity.company_id==agent.company_id,
                 MatrixFlashActivity.environment_id==item.environment_id, MatrixFlashActivity.shop_type==target.get('shop_type', 'cross_border'),
                 MatrixFlashActivity.id.in_(config['selected_flash_ids'])))]
+    attention_renewals = []
+    if item.result.get('attention_resume'):
+        attention_renewals = [flash_sales.view(db, row) for row in flash_sales.rows(db, item.id)
+            if row.stage not in flash_sales.TERMINAL
+            and (not item.result.get('attention_direct_resume') or not flash_sales.is_unstarted(item, row))]
     return {"item": item_view(item), "attempt_id": attempt.id, "claim_token": raw, "fencing": attempt.fencing, "environment": target,
         "tasks": tasks, "config": config, "lease_seconds": 90,
-        "attention_renewals": [flash_sales.view(db, r) for r in db.scalars(select(MatrixFlashRenewal).where(MatrixFlashRenewal.item_id == item.id))] if item.result.get("attention_resume") else []}
+        "attention_renewals": attention_renewals}
 
 
 def reject_queued(db, item, message):

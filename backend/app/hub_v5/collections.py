@@ -112,10 +112,12 @@ def commit(db, agent, item_id, collection_id, payload):
             if len({("id",s["external_id"]) if s.get("external_id") else ("spec",s.get("name"),s.get("seller_sku")) for s in skus}) != len(skus): issue = "商品包含重复 SKU 明细"
     if analysis:
         for p in products:
-            fields=(p.get('impressions'),p.get('clicks'),p.get('sales_count'))
-            verified_empty=p.get('traffic_reason')=='商品分析接口按商品ID查询无记录' and all(value is None for value in fields)
-            if any(value is None for value in fields) and not verified_empty:issue='商品分析指标缺失且未经ID查询确认无记录'
-            if p.get('traffic_reason') and (not verified_empty or p.get('gmv') is not None):issue='商品分析无记录说明与指标不一致'
+            traffic=(p.get('impressions'),p.get('clicks'),p.get('sales_count'))
+            if p.get('traffic_reason'):
+                if any(value is not None for value in (*traffic,p.get('gmv'))):
+                    issue='商品分析缺失原因与指标不一致'
+            elif any(value is None for value in traffic):
+                issue='商品分析指标缺失且未提供原因'
     elif not management and any(p.get("impressions") is None or p.get("clicks") is None for p in products if p.get("active", True)):
         issue = "在架商品核心流量缺失"
     shop = db.get(MatrixShop, row.shop_id)

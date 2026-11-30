@@ -42,6 +42,19 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await inspect_renewal(ui, record))['outcome'],'unknown')
         ui.verify.assert_not_awaited()
 
+    async def test_numbered_successor_needs_name_and_saved_window(self):
+        record, ui = self.fixture()
+        name = '活动[HT-1]'
+        record['preparation']['promotion_name'] = name
+        ui.scan.return_value = [{'external_id': 'unrelated', 'name': name,
+                                 'starts_at': '2026-01-01T00:00:00Z', 'ends_at': '2026-01-04T00:00:00Z'}]
+        self.assertEqual((await inspect_renewal(ui, record))['outcome'], 'unknown')
+        ui.verify.assert_not_awaited()
+        ui.scan.return_value.append({'external_id': 'new', 'name': name,
+                                     'starts_at': record['starts_at'], 'ends_at': record['ends_at']})
+        self.assertEqual((await inspect_renewal(ui, record))['new_activity_id'], 'new')
+        ui.verify.assert_awaited_once()
+
     async def test_known_safe_stage_checks_original_platform_status(self):
         record, ui = self.fixture('prepared')
         ui.lookup.return_value = {'status':'terminated'}

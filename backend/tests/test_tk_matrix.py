@@ -622,6 +622,27 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         unavailable=next(p for p in products if p['external_id']==data['products'][0]['external_id'])
         self.assertIsNone(unavailable['impressions']);self.assertIn('无记录',unavailable['traffic_reason'])
 
+    def test_analysis_snapshot_accepts_unmatched_products_and_preserves_known_zero(self):
+        run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
+        data=self.analysis_package()
+        reason='商品分析分页未匹配到该商品'
+        data['products'][0].update(impressions=None,clicks=None,sales_count=None,gmv=None,traffic_reason=reason)
+        data['products'][1].update(impressions=0,clicks=0,sales_count=0,gmv='0.00')
+        _,result=self.upload(item,creds,data)
+        self.assertEqual(result.status_code,200,result.text)
+        snap=result.json()
+        self.assertEqual(snap['on_sale_count'],2)
+        self.assertEqual(snap['traffic_covered'],1);self.assertEqual(snap['traffic_unknown'],1)
+        self.assertEqual(snap['sales_covered'],1);self.assertEqual(snap['sell_through_rate'],0)
+        self.assertEqual(snap['impressions'],0);self.assertEqual(snap['clicks'],0)
+        self.assertEqual(snap['gmv'],'0.00');self.assertEqual(snap['gmv_covered'],1)
+        self.assertEqual(snap['gmv_scope'],'on_sale')
+        products={p['external_id']:p for p in self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['products']}
+        unavailable=products[data['products'][0]['external_id']]
+        self.assertEqual(unavailable['traffic_reason'],reason)
+        self.assertTrue(all(unavailable[field] is None for field in ('impressions','clicks','sales_count','gmv')))
+        self.assertEqual(products[data['products'][1]['external_id']]['sales_count'],0)
+
     def test_existing_partial_analysis_snapshot_recalculates_summary_and_cards(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         data=self.analysis_package()
@@ -690,7 +711,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(snapshot['gmv'],'3.30');self.assertEqual(snapshot['gmv_covered'],2)
 
     def test_analysis_snapshot_rejects_wrong_window_missing_traffic_or_skus(self):
-        for mutation in ('window','clicks','skus','sales','reason'):
+        for mutation in ('window','clicks','skus','sales','reason','unmatched_gmv'):
             with self.subTest(mutation=mutation):
                 run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
                 data=self.analysis_package()
@@ -698,6 +719,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 elif mutation=='clicks':data['products'][0]['clicks']=None
                 elif mutation=='sales':data['products'][0]['sales_count']=None
                 elif mutation=='reason':data['products'][0]['traffic_reason']='商品分析接口按商品ID查询无记录'
+                elif mutation=='unmatched_gmv':data['products'][0].update(impressions=None,clicks=None,sales_count=None,gmv='0.00',traffic_reason='商品分析分页未匹配到该商品')
                 else:data['products'][0]['skus']=[]
                 _,result=self.upload(item,creds,data)
                 self.assertEqual(result.status_code,422,result.text)

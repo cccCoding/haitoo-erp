@@ -17,7 +17,8 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.count=3;self.missing=False;self.truncated=False;self.partial=False;self.declared=None
         self.challenge=False;self.mid_challenge=False;self.abbreviated=False;self.triggered=False;self.duplicate=False
         self.analysis_missing=False;self.analysis_abbreviated=False;self.analysis_requests=[];self.analysis_delay=0;self.analysis_page_delay=0;self.analysis_duplicate=False;self.analysis_no_rows=False;self.analysis_api_queries=[]
-        self.events=[];self.bulk_queries=[];self.sku_queries=[]
+        self.analysis_incomplete=False;self.analysis_error=False
+        self.events=[];self.messages={};self.progress_calls=[];self.bulk_queries=[];self.sku_queries=[];self.abort_bulk=0
         self.order_count='1,791';self.order_list_count=None;self.order_delay=0;self.order_requests=[]
         await self.context.route('**/*',self.route)
 
@@ -36,6 +37,10 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         if parsed.path==PRODUCTS_PATH:
             page_no=int(query.get('page_number',['1'])[0]);bulk=query.get('sku_number',['1'])[0]=='100'
             if bulk:self.bulk_queries.append(query)
+            if bulk and self.abort_bulk>0:
+                self.abort_bulk-=1
+                await route.abort()
+                return
             if bulk and self.mid_challenge and not self.triggered:
                 self.triggered=True
                 await self.page.evaluate("() => {const e=document.createElement('div');e.id='captcha_container';e.style='position:fixed;inset:0';e.innerText='验证';document.body.append(e);setTimeout(()=>e.remove(),500)}")
@@ -56,12 +61,13 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
             import asyncio
             body=route.request.post_data_json['request']
             pagination=body['list_control']['pagination'];page_number=pagination['page']
-            keyword=body['search'].get('search_keyword')
             ids=[i for i in range(1,self.count+1) if not (self.analysis_missing and i==1)]
-            if keyword:ids=[i for i in ids if str(i)==keyword]
             batch=ids[page_number*2:page_number*2+2]
-            if self.analysis_duplicate and not keyword and page_number==1:batch=[1]
+            if self.analysis_duplicate and page_number==1:batch=[1]
+            if self.analysis_incomplete and page_number==1:batch=[]
             if pagination['size']==500:self.analysis_api_queries.append({'body':body,'query':query})
+            if self.analysis_error and page_number==1:
+                await route.fulfill(json={'code':98001001,'data':None},headers=cors);return
             await asyncio.sleep((self.analysis_page_delay if page_number else self.analysis_delay)/1000)
             rows=[{'meta':{'product_id':str(i)},'stats_v3':{'total':{'product_impression_pv':'1.2K' if self.analysis_abbreviated and i==1 else str(i*100),'product_click_pv':str(i*5),'items_sold':str(i),'gmv':{'amount':f'{i}.23','currency_code':'MYR'}}}} for i in batch]
             await route.fulfill(json={'code':0,'data':{'items':rows,'list_control':{'next_pagination':{'total':len(ids),'has_more':(page_number+1)*2<len(ids),'next_page':page_number+1}}}},headers=cors);return
@@ -103,7 +109,10 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         await route.abort()
 
     async def check(self):pass
-    async def progress(self,stage,message):self.events.append(stage)
+    async def progress(self,stage,message):
+        self.events.append(stage)
+        self.messages[stage]=message
+        self.progress_calls.append((stage,message))
     async def package(self):
         await open_environment(self.page,'MY',self.check,self.progress)
         return await collect(self.page,'MY',{'site':'MY','environment_id':7,'name':'所选环境'},self.check,self.progress)
@@ -199,13 +208,30 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.count=0;data=await self.package()
         self.assertEqual(data['header']['on_sale_count'],0);self.assertTrue(data['header']['empty_verified']);self.assertEqual(data['products'],[])
 
-    async def test_analysis_missing_on_sale_product_is_explicitly_unknown(self):
+    async def test_analysis_missing_on_sale_product_is_unknown_without_id_lookup(self):
         self.analysis_missing=True
         data=await self.package()
-        self.assertIsNone(data['products'][0]['impressions'])
-        self.assertIsNone(data['products'][0]['clicks'])
-        self.assertEqual(data['products'][0]['traffic_reason'],'商品分析接口按商品ID查询无记录')
+        self.assertEqual(data['header']['on_sale_count'],3)
+        self.assertEqual([p['external_id'] for p in data['products']],['1','2','3'])
+        for field in ('impressions','clicks','sales_count','gmv'):
+            self.assertIsNone(data['products'][0][field])
+        self.assertEqual(data['products'][0]['traffic_reason'],'商品分析分页未匹配到该商品')
         self.assertEqual(data['products'][1]['impressions'],200)
+        self.assertEqual([q['body']['search'] for q in self.analysis_api_queries],[{'channel_type':0}])
+        self.assertEqual(data['header']['metrics']['orders_total'],1791)
+        self.assertNotIn('collecting_product_analysis_missing',self.events)
+        self.assertIn('2 个商品有分析数据，1 个商品未匹配到分析列表',self.messages['collection_checked'])
+
+    async def test_analysis_pagination_count_mismatch_stops_collection(self):
+        self.analysis_incomplete=True
+        with self.assertRaisesRegex(RuntimeError,'分页条数与声明总数不一致'):await self.package()
+        self.assertNotIn('opening_orders',self.events)
+
+    async def test_failed_analysis_page_stops_collection(self):
+        self.analysis_error=True
+        with self.assertRaisesRegex(RuntimeError,'98001001'):await self.package()
+        self.assertIn('collection_api_diagnostic',self.events)
+        self.assertNotIn('opening_orders',self.events)
 
     async def test_analysis_abbreviated_metrics_are_rejected(self):
         self.analysis_abbreviated=True
@@ -230,11 +256,14 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p['clicks'] for p in data['products']],[5,10,15])
         self.assertEqual(self.events.count('collecting_product_analysis'),2)
 
-    async def test_analysis_api_completes_overlapping_pages_by_product_id(self):
+    async def test_analysis_api_deduplicates_overlapping_pages_without_id_lookup(self):
         self.analysis_duplicate=True
         data=await self.package()
-        self.assertEqual([p['impressions'] for p in data['products']],[100,200,300])
-        self.assertEqual(self.analysis_api_queries[-1]['body']['search']['search_keyword'],'3')
+        self.assertEqual([p['impressions'] for p in data['products']],[100,200,None])
+        self.assertEqual(data['products'][2]['traffic_reason'],'商品分析分页未匹配到该商品')
+        self.assertEqual([q['body']['search'] for q in self.analysis_api_queries],[{'channel_type':0}]*2)
+        self.assertEqual([q['body']['list_control']['pagination']['page'] for q in self.analysis_api_queries],[0,1])
+        self.assertEqual(data['header']['metrics']['orders_total'],1791)
         self.assertNotIn('gmv',data['header']['metrics'])
 
     async def test_analysis_api_reads_metrics_without_rendered_product_rows(self):
@@ -254,3 +283,17 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         for gmv in (None,{'amount':'1.00','currency_code':'USD'},{'amount':'--','currency_code':'MYR'},{'amount':'-1.00','currency_code':'MYR'}):
             item['stats_v3']['total']['gmv']=gmv
             with self.assertRaises(RuntimeError):parse_analysis_item(item)
+
+    async def test_interrupted_list_request_is_retried_and_collection_completes(self):
+        self.abort_bulk=1
+        data=await self.package()
+        self.assertEqual([p['external_id'] for p in data['products']],['1','2','3'])
+        self.assertEqual([q['page_size'][0] for q in self.bulk_queries],['50','50','50'])
+        self.assertNotIn('collection_api_diagnostic',self.events)
+
+    async def test_repeated_list_timeouts_fall_back_to_smaller_page_size(self):
+        self.abort_bulk=2
+        data=await self.package()
+        self.assertEqual([p['external_id'] for p in data['products']],['1','2','3'])
+        self.assertEqual([q['page_size'][0] for q in self.bulk_queries],['50','50','25','25'])
+        self.assertTrue(any('每页 25' in message for stage,message in self.progress_calls if stage=='collecting'))
