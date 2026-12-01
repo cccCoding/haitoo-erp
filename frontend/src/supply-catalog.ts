@@ -1,6 +1,8 @@
 import type { ShippingInsurance } from './tiktok-export'
 import type { TitleSite } from './title-markets'
 
+export type PersonalTitleDialogMode = 'list' | 'manual' | 'import'
+
 export interface SupplyUsageTask {
   job_id: number; user_id: number; user_name: string | null; agent_name: string | null;
   link_count: number; completed_at: number | null;
@@ -43,7 +45,8 @@ export function supplyTitleDiagnostics(link: { title?: string; title_source?: st
   const isFallback = link.title_source === 'fallback' || warnings.some(value => value.startsWith('已使用') && value.includes('兜底标题'))
   return {
     isFallback,
-    sourceLabel: isFallback ? '兜底标题' : link.title_source === 'ai' ? 'AI 生成' : link.title ? '标题来源未记录' : '等待生成',
+    sourceLabel: isFallback ? '兜底标题' : link.title_source === 'ai' ? 'AI 生成' :
+      link.title_source === 'my_titles' ? '我的标题' : link.title ? '标题来源未记录' : '等待生成',
     error: reasons.join('；') || (isFallback ? '历史记录未保存具体失败原因' : ''),
     warnings: warnings.filter(value => !value.startsWith(failurePrefix)),
   }
@@ -80,18 +83,20 @@ export function supplyFileStatus(job: { state: string; file_expired?: boolean; o
 }
 export interface SupplyStrategyForm {
   title_site: TitleSite;
+  title_mode: 'word_library' | 'my_titles';
   infringement_filter: 'exclude' | 'include' | 'only';
   name: string; category_catalog_id: number | null; category_name: string; template_id: number | null;
   price: string | number; stock: number; cod: string; shipping_insurance: ShippingInsurance | null; attributes: Record<string, string>; sku_count: number;
   link_count: number;
 }
 export function emptySupplyStrategy(): SupplyStrategyForm {
-  return { title_site: 'MY', infringement_filter: 'exclude', name: '', category_catalog_id: null, category_name: '', template_id: null, price: '', stock: 999,
+  return { title_site: 'MY', title_mode: 'word_library', infringement_filter: 'exclude', name: '', category_catalog_id: null, category_name: '', template_id: null, price: '', stock: 999,
     cod: 'Y', shipping_insurance: null, attributes: {}, sku_count: 5, link_count: 10 }
 }
 export function supplyStrategyPayload(form: SupplyStrategyForm): SupplyStrategyForm {
   return {
     title_site: form.title_site ?? 'MY',
+    title_mode: form.title_mode ?? 'word_library',
     infringement_filter: form.infringement_filter ?? 'include',
     name: form.name.trim(), category_catalog_id: form.category_catalog_id, category_name: form.category_name,
     template_id: form.template_id, price: String(form.price), stock: form.stock, cod: form.cod, shipping_insurance: form.shipping_insurance ?? null,

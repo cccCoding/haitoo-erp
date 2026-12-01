@@ -1110,6 +1110,60 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(set(reference['parameters']), {'template_id', 'category_catalog_id', 'link_count'})
         self.assertEqual(self.request('POST','/hub-v5/manual/preview',uid=2,json={'tasks':['shop.collect'],'environment_ids':[self.env]}).status_code,422)
 
+    def test_personal_titles_preview_is_confirmed_and_forwarded_to_the_supply_job(self):
+        from app.title_models import TitleTemplateProfile
+
+        path = "/supply/templates/1/my-titles"
+        site = {"site": "MY"}
+        rows = [{"row": index, "title": f"Gaun Wanita Motif Bunga dengan Lengan Panjang {index}"}
+                for index in range(1, 11)]
+        self.assertEqual(self.request("POST", path, params=site, json={"rows": rows}).json()["added"], 10)
+        strategy = self.create_strategy(uid=1, title_mode="my_titles")
+        with self.sessions.begin() as db:
+            db.delete(db.scalar(select(TitleTemplateProfile)))
+        preview_args = {"tasks": ["listing.catalog"], "strategies": {"MY": strategy}}
+        preview = self.direct_manual_preview(**preview_args)
+        self.assertEqual(len(preview["batches"][0]["strategies"]["MY"]["selected_titles"]), 10)
+        item = self.request("GET", path, params=site).json()["items"][0]
+        changed = self.request("PATCH", f"{path}/{item['id']}", params=site, json={"title": item["title"] + " Moden"})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        rejected = self.direct_manual_run(preview)
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertIn("重新预览", rejected.json()["detail"])
+
+        preview = self.direct_manual_preview(**preview_args)
+        chosen = preview["batches"][0]["strategies"]["MY"]["selected_titles"]
+        created = self.direct_manual_run(preview)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(self.request("DELETE", f"{path}/{item['id']}", params=site).status_code, 200)
+        item_id, credentials = self.claim(created.json()["items"][0])
+        self.bind(item_id, credentials)
+        preparation = self.ar("POST", f"/agent/items/{item_id}/listing-preparations", json=credentials)
+        self.assertEqual(preparation.status_code, 200, preparation.text)
+        job_id = preparation.json()["job_id"]
+        self.prepare_supply(job_id)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, job_id)
+            self.assertEqual([link["title"] for link in job.checkpoint["links"]], chosen)
+            self.assertEqual({link["title_source"] for link in job.checkpoint["links"]}, {"my_titles"})
+
+    def test_scheduled_personal_title_shortage_is_recorded(self):
+        from app.hub_v5.worker import schedule_plan
+
+        now = datetime.now(timezone.utc)
+        strategy = self.create_strategy(uid=1, title_mode="my_titles")
+        plan = self.plan(listing=True, strategies={"MY": strategy}, scheduled=True,
+                         time=now.astimezone(timezone(timedelta(hours=8))).strftime("%H:%M"))
+        with self.sessions() as db:
+            db.get(MatrixPlan, plan["id"]).updated_at = now.replace(tzinfo=None) - timedelta(minutes=1)
+            db.get(HubAgent, 1).last_seen_at = now.replace(tzinfo=None)
+            db.commit()
+            schedule_plan(db, plan["id"], now)
+            event = db.scalar(select(MatrixFire).where(MatrixFire.plan_id == plan["id"]))
+            self.assertEqual(event.status, "failed")
+            self.assertIn("还需补充 10 条", event.reason)
+            self.assertIsNone(event.run_id)
+
     def test_all_filtered_manual_execution_rejects_partial_device_scope(self):
         self.sync(2,[{'container_code':'only-device-2','name':'另一电脑环境','site':'MY'}],version=1999999999)
         operation=self.operation()

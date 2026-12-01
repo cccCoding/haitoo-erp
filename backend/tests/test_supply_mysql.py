@@ -82,6 +82,30 @@ class SupplyMysqlTests(unittest.TestCase):
         material_columns = {column["name"] for column in inspect(self.engine).get_columns("supply_job_materials")}
         self.assertIn("sku", material_columns)
 
+    def test_overlapping_personal_title_imports_save_one_copy(self):
+        from app.models import ProductTemplate, SupplyPersonalTitle
+        from app.supply_catalog import PersonalTitleBatch, add_personal_titles
+
+        with self.sessions.begin() as db:
+            template = ProductTemplate(company_id=self.company_id, name="个人标题并发测试", supply_public=True)
+            db.add(template)
+            db.flush()
+            template_id = template.id
+        barrier = threading.Barrier(2)
+        payload = PersonalTitleBatch(rows=[{"row": 2, "title": "Gaun Wanita Lengan Panjang Motif Bunga"}])
+
+        def import_title(_):
+            with self.sessions() as db:
+                user = db.get(User, self.user_ids[0])
+                barrier.wait(timeout=10)
+                return add_personal_titles(template_id, "MY", payload, user, db)["added"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(import_title, range(2))), [0, 1])
+        with self.sessions() as db:
+            titles = db.scalars(select(SupplyPersonalTitle).where(SupplyPersonalTitle.template_id == template_id)).all()
+            self.assertEqual(len(titles), 1)
+
     def test_parallel_matrix_and_manual_submissions_allow_one_active_task(self):
         from app.hub_v5 import listing
         from app.hub_v5.models import MatrixCompany, MatrixItem, MatrixRun

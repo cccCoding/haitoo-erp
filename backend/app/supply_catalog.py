@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, PositiveInt, field_validator
 from sqlalchemy import case, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -18,12 +18,13 @@ from .ai_providers import DEEPSEEK_TITLE_MODEL
 from .credentials import decrypt_secret, encrypt_secret
 from .database import get_db
 from .models import (Company, MaterialAsset, OperatorGroup, ProductTemplate, Role, SupplyAgent, SupplyAudit,
-                     SupplyJob, SupplyJobMaterial, SupplyStrategy, SupplyTemplateCount, TemplateGroup,
+                     SupplyJob, SupplyJobMaterial, SupplyPersonalTitle, SupplyStrategy, SupplyTemplateCount, TemplateGroup,
                      TiktokCategoryCatalog, User)
 from .security import current_user, hash_password
 from .tiktok_export import catalog_listing_options
 from .supply_accounts import add_calendar_months, as_utc_naive, supply_user_is_expired
 from .supply_quota import SKU_USE_LIMIT, sku_use_counts
+from . import supply_personal_titles as personal_titles
 from .supply_common import (ACTIVE_STATES, audit, cancel_user_jobs, clear_title_profile,
     digest, is_manager, job_filename, job_payload,
     lock_company, now, require_admin, require_manager, sizes, template_snapshot,
@@ -98,7 +99,8 @@ class BatchListingInput(ListingInput):
 
 
 class StrategyInput(Input):
-    title_site: Literal['MY', 'ID'] = 'MY'
+    title_site: personal_titles.TitleSite = "MY"
+    title_mode: personal_titles.TitleMode = personal_titles.WORD_LIBRARY
     infringement_filter: Literal["exclude", "include", "only"] = "exclude"
     name: str = Field(min_length=1, max_length=120)
     category_catalog_id: int = Field(gt=0)
@@ -118,6 +120,18 @@ class StrategyInput(Input):
 class JobInput(Input):
     strategy_id: int = Field(gt=0)
     idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class PersonalTitleInput(Input):
+    title: str
+
+
+class PersonalTitleRow(PersonalTitleInput):
+    row: PositiveInt
+
+
+class PersonalTitleBatch(Input):
+    rows: list[PersonalTitleRow] = Field(min_length=1, max_length=personal_titles.MAX_ROWS)
 
 
 class AIConfig(Input):
@@ -361,7 +375,7 @@ def template_groups(user=Depends(supply_actor), db: Session = Depends(get_db)):
 
 
 @router.get("/templates")
-def templates(user=Depends(supply_actor), db: Session = Depends(get_db)):
+def templates(include_title_counts: bool = False, user=Depends(supply_actor), db: Session = Depends(get_db)):
     query = select(ProductTemplate, SupplyTemplateCount.material_count, SupplyTemplateCount.updated_at).outerjoin(
         SupplyTemplateCount,
             (SupplyTemplateCount.company_id == ProductTemplate.company_id)
@@ -370,16 +384,28 @@ def templates(user=Depends(supply_actor), db: Session = Depends(get_db)):
         query = query.where(ProductTemplate.supply_public.is_(True))
     groups = {group.id: group.name for group in db.scalars(select(TemplateGroup).where(
         or_(TemplateGroup.company_id == user.company_id, TemplateGroup.is_platform.is_(True)))).all()}
+    title_counts = {}
+    if include_title_counts:
+        counts = select(SupplyPersonalTitle.template_id, SupplyPersonalTitle.site, func.count(SupplyPersonalTitle.id)).join(
+            ProductTemplate, ProductTemplate.id == SupplyPersonalTitle.template_id).where(
+            SupplyPersonalTitle.company_id == user.company_id, SupplyPersonalTitle.user_id == user.id,
+            ProductTemplate.company_id == user.company_id, ProductTemplate.supply_public.is_(True)
+        ).group_by(SupplyPersonalTitle.template_id, SupplyPersonalTitle.site)
+        for template_id, site, count in db.execute(counts):
+            title_counts.setdefault(template_id, {})[site] = count
     items = []
     for item, material_count, updated_at in db.execute(query.order_by(ProductTemplate.id)).all():
         snapshot = template_snapshot(item)
-        items.append({"id": item.id, "name": item.name, "cover_url": item.cover_url,
+        row = {"id": item.id, "name": item.name, "cover_url": item.cover_url,
             "group_id": item.group_id if item.group_id in groups else None, "group_name": groups.get(item.group_id),
             "description": item.description, "supply_public": item.supply_public,
             "title_engine": "v2",
             "supply_fallback_title": item.supply_fallback_title if is_manager(user) else None,
             "sizes": sizes(snapshot), "material_count": material_count,
-            "counts_updated_at": timestamp(updated_at)})
+            "counts_updated_at": timestamp(updated_at)}
+        if include_title_counts and item.supply_public:
+            row["personal_title_counts"] = title_counts.get(item.id, {})
+        items.append(row)
     return items
 
 
@@ -400,6 +426,97 @@ def edit_template(identity: int, payload: TemplatePatch, user=Depends(supply_act
           {"supply_public": item.supply_public, "fields": sorted(payload.model_fields_set)})
     db.commit()
     return {"id": identity, "supply_public": item.supply_public, "supply_fallback_title": item.supply_fallback_title}
+
+
+personal_title_path = "/templates/{template_id}/my-titles"
+
+
+@router.get(personal_title_path)
+def list_personal_titles(template_id: int, site: personal_titles.TitleSite | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=500),
+    user=Depends(supply_actor), db: Session = Depends(get_db)):
+    personal_titles.public_template(db, user, template_id)
+    scope = personal_titles.title_scope(user, template_id, site)
+    if site is None:
+        del scope["site"]
+    total = db.scalar(select(func.count(SupplyPersonalTitle.id)).filter_by(**scope))
+    rows = db.scalars(select(SupplyPersonalTitle).filter_by(**scope)
+                      .order_by(SupplyPersonalTitle.id.desc()).offset((page - 1) * page_size).limit(page_size))
+    return {"items": [personal_titles.title_payload(row) for row in rows], "total": total,
+            "page": page, "page_size": page_size}
+
+
+@router.get(personal_title_path + "/import-template")
+def personal_title_import_template(template_id: int, user=Depends(supply_actor), db: Session = Depends(get_db)):
+    personal_titles.public_template(db, user, template_id)
+    return Response(personal_titles.title_workbook(), media_type=personal_titles.WORKBOOK_CONTENT_TYPE,
+                    headers={"Content-Disposition": 'attachment; filename="supply-personal-titles.xlsx"'})
+
+
+@router.get(personal_title_path + "/export")
+def export_personal_titles(template_id: int, site: personal_titles.TitleSite,
+    user=Depends(supply_actor), db: Session = Depends(get_db)):
+    template = personal_titles.public_template(db, user, template_id)
+    scope = personal_titles.title_scope(user, template_id, site)
+    titles = db.scalars(select(SupplyPersonalTitle.title).filter_by(**scope)
+                        .order_by(SupplyPersonalTitle.id.desc()).execution_options(yield_per=1000))
+    filename = quote(f"个人标题_{site}_{template.name}.xlsx", safe="")
+    return Response(personal_titles.title_workbook(titles), media_type=personal_titles.WORKBOOK_CONTENT_TYPE,
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                             "Cache-Control": "private, no-store"})
+
+
+@router.post(personal_title_path + "/import-preview")
+def preview_personal_title_import(template_id: int, site: personal_titles.TitleSite,
+    file: UploadFile = File(...), user=Depends(supply_actor), db: Session = Depends(get_db)):
+    personal_titles.public_template(db, user, template_id)
+    content = file.file.read(personal_titles.MAX_BYTES + 1)
+    rows = personal_titles.parse_excel(content, file.filename or "")
+    results, additions = personal_titles.classify_rows(db, personal_titles.title_scope(user, template_id, site), rows)
+    return {"rows": results, "valid": len(additions)}
+
+
+@router.post(personal_title_path)
+def add_personal_titles(template_id: int, site: personal_titles.TitleSite, payload: PersonalTitleBatch,
+    user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user)
+    personal_titles.public_template(db, user, template_id)
+    rows = [(row.row, row.title, None) for row in payload.rows]
+    results, additions = personal_titles.classify_rows(db, personal_titles.title_scope(user, template_id, site), rows)
+    db.add_all(additions)
+    commit_unique(db, "标题重复，请刷新后重试")
+    return {"rows": results, "added": len(additions)}
+
+
+def owned_personal_title(db, user, template_id, site, title_id):
+    personal_titles.public_template(db, user, template_id)
+    record = db.scalar(select(SupplyPersonalTitle).filter_by(
+        id=title_id, **personal_titles.title_scope(user, template_id, site)))
+    if not record:
+        raise HTTPException(404, "个人标题不存在")
+    return record
+
+
+@router.patch(personal_title_path + "/{title_id}")
+def edit_personal_title(template_id: int, title_id: int, site: personal_titles.TitleSite, payload: PersonalTitleInput,
+    user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user)
+    record = owned_personal_title(db, user, template_id, site, title_id)
+    try:
+        record.title, record.title_digest = personal_titles.validate_title(payload.title)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    commit_unique(db, "标题重复")
+    return personal_titles.title_payload(record)
+
+
+@router.delete(personal_title_path + "/{title_id}")
+def delete_personal_title(template_id: int, title_id: int, site: personal_titles.TitleSite,
+    user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user)
+    db.delete(owned_personal_title(db, user, template_id, site, title_id))
+    db.commit()
+    return {"deleted": True}
 
 
 @router.get("/materials")
@@ -512,7 +629,8 @@ def catalog_options(identity: int, user=Depends(supply_actor), db: Session = Dep
 
 def strategy_payload(item):
     parameters = {key: value for key, value in item.parameters.items() if key != 'title_requirements'}
-    return {"infringement_filter": "include", "title_site": "MY", **parameters, "id": item.id, "name": item.name, "created_at": timestamp(item.created_at)}
+    return {"infringement_filter": "include", "title_site": "MY", "title_mode": personal_titles.WORD_LIBRARY,
+            **parameters, "id": item.id, "name": item.name, "created_at": timestamp(item.created_at)}
 
 
 @router.get("/strategies")
@@ -531,6 +649,8 @@ def save_strategy(payload, user, db, identity=None):
         parameters["infringement_filter"] = item.parameters.get("infringement_filter", "include")
     if identity and "title_site" not in payload.model_fields_set:
         parameters["title_site"] = item.parameters.get("title_site", "MY")
+    if identity and "title_mode" not in payload.model_fields_set:
+        parameters["title_mode"] = item.parameters.get("title_mode", personal_titles.WORD_LIBRARY)
     validate_strategy(db, user, parameters)
     item.name, item.parameters = payload.name, parameters
     db.add(item)
@@ -582,11 +702,13 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
     agent = db.get(SupplyAgent, actor.supply_agent_id) if actor.role == Role.SUPPLY_USER else None
     if actor.role == Role.SUPPLY_USER and (not agent or agent.company_id != actor.company_id):
         raise HTTPException(400, "货盘账号缺少有效代理，请联系公司管理员")
+    title_selection = personal_titles.choose_titles(db, actor, parameters)
     job = SupplyJob(company_id=user.company_id, user_id=user.id, strategy_id=strategy.id,
         agent_id=agent.id if agent else None, agent_name=agent.name if agent else None,
         template_id=parameters["template_id"], category_catalog_id=parameters["category_catalog_id"],
         idempotency_key=payload.idempotency_key, request_hash=request_hash,
-        snapshot={"strategy": {"name": strategy.name}, "user_name": actor.name},
+        snapshot={"strategy": {"name": strategy.name}, "user_name": actor.name,
+                  **({"title_selection": title_selection} if title_selection["mode"] == personal_titles.MY_TITLES else {})},
         progress={"links_done": 0, "links_total": parameters["link_count"]})
     db.add(job)
     db.flush()

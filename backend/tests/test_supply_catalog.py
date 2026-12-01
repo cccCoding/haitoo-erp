@@ -1,5 +1,6 @@
 """货盘 HTTP 权限、快照和账号管理行为；所有第三方能力使用替身。"""
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 import copy
 import unittest
@@ -8,6 +9,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from openpyxl import Workbook, load_workbook
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -133,6 +135,134 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.configure_supply_titles()
+
+    def test_personal_title_workbook_preview_and_confirmation(self):
+        path = "/supply/templates/1/my-titles"
+        config = {"uid": 4, "params": {"site": "MY"}}
+        template = self.request("GET", path + "/import-template", **config)
+        self.assertEqual(template.status_code, 200)
+        book = load_workbook(BytesIO(template.content))
+        self.assertEqual(book.active["A1"].value, "商品标题")
+        title = "Gaun Wanita Lengan Panjang Motif Bunga"
+        book.active.append([f"  {title}  "])
+        book.active.append([title.lower().replace(" ", "  ")])
+        book.active.append([])
+        book.active.append(["=1+1"])
+        book.active.append([42])
+        book.active.append(["Pendek"])
+        book.active.append(["Baju Kurung Moden untuk Wanita Dewasa"])
+        content = BytesIO()
+        book.save(content)
+        book.close()
+        files = {"file": ("titles.xlsx", content.getvalue())}
+        preview = self.request("POST", path + "/import-preview", files=files, **config)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        rows = preview.json()["rows"]
+        self.assertEqual([(row["row"], row["status"]) for row in rows], [
+            (2, "valid"), (3, "duplicate"), (5, "invalid"), (6, "invalid"),
+            (7, "invalid"), (8, "valid")])
+        self.assertIn("公式", rows[2]["reason"])
+        self.assertEqual(self.request("GET", path, **config).json()["total"], 0)
+        payload = {"rows": [{"row": row["row"], "title": row["title"]} for row in rows if row["status"] == "valid"]}
+        self.assertEqual(self.request("POST", path, json={"rows": payload["rows"][:1]}, **config).json()["added"], 1)
+        confirmed = self.request("POST", path, json=payload, **config).json()
+        self.assertEqual(confirmed["added"], 1)
+        self.assertEqual([row["status"] for row in confirmed["rows"]], ["duplicate", "valid"])
+        self.assertEqual(self.request("POST", path, json=payload, **config).json()["added"], 0)
+        self.assertEqual(self.request("GET", path, params={"site": "MY", "page": 2, "page_size": 1},
+                                      uid=4).json()["items"][0]["title"], title)
+
+    def test_personal_title_list_supports_up_to_500_rows_per_page(self):
+        path = "/supply/templates/1/my-titles"
+        rows = [{"row": index, "title": f"Gaun Wanita Lengan Panjang Motif Bunga {index}"} for index in range(1, 502)]
+        added = self.request("POST", path, uid=4, params={"site": "MY"}, json={"rows": rows})
+        self.assertEqual(added.json()["added"], 501, added.text)
+        default_page = self.request("GET", path, uid=4, params={"site": "MY"}).json()
+        self.assertEqual(len(default_page["items"]), 20)
+        for size in (50, 100, 200, 500):
+            with self.subTest(size=size):
+                page = self.request("GET", path, uid=4, params={"site": "MY", "page_size": size})
+                self.assertEqual(page.status_code, 200, page.text)
+                self.assertEqual(len(page.json()["items"]), size)
+                self.assertEqual(page.json()["total"], 501)
+        last = self.request("GET", path, uid=4, params={"site": "MY", "page": 2, "page_size": 500}).json()
+        self.assertEqual([item["title"] for item in last["items"]], [rows[0]["title"]])
+        self.assertEqual(self.request("GET", path, uid=4, params={"page_size": 501}).status_code, 422)
+        exported = self.request("GET", path + "/export", uid=4, params={"site": "MY"})
+        self.assertEqual(exported.status_code, 200)
+        book = load_workbook(BytesIO(exported.content), read_only=True)
+        try:
+            self.assertEqual(list(book.active.values), [("商品标题",)] + [(row["title"],) for row in reversed(rows)])
+        finally:
+            book.close()
+
+    def test_personal_title_export_is_scoped_and_can_be_imported_as_text(self):
+        path = "/supply/templates/1/my-titles"
+        literal = "=Gaun Wanita Lengan Panjang Motif Bunga"
+        for uid, site, title in ((4, "MY", literal), (4, "ID", "Baju Kurung Moden untuk Wanita Dewasa"),
+                                 (7, "MY", "Gaun Wanita Motif Bunga Edisi Pengguna Lain")):
+            added = self.request("POST", path, uid=uid, params={"site": site}, json={"rows": [{"row": 1, "title": title}]})
+            self.assertEqual(added.json()["added"], 1, added.text)
+        response = self.request("GET", path + "/export", uid=4, params={"site": "MY"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("attachment;", response.headers["content-disposition"])
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        book = load_workbook(BytesIO(response.content), data_only=False)
+        try:
+            self.assertEqual(list(book.active.values), [("商品标题",), (literal,)])
+            self.assertEqual(book.active["A2"].data_type, "s")
+        finally:
+            book.close()
+        self.assertEqual(self.request("GET", path + "/export", uid=6, params={"site": "MY"}).status_code, 404)
+        self.assertEqual(self.request("GET", path + "/export", uid=4).status_code, 422)
+        imported = self.request("POST", path + "/import-preview", uid=1, params={"site": "MY"},
+                                files={"file": ("titles.xlsx", response.content)})
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual([(row["title"], row["status"]) for row in imported.json()["rows"]], [(literal, "valid")])
+
+    def test_personal_title_scope_edits_and_publication(self):
+        path = "/supply/templates/1/my-titles"
+        title = "Gaun Wanita Lengan Panjang Motif Bunga"
+        alternative = "Baju Kurung Moden untuk Wanita Dewasa"
+        fullwidth = "".join(chr(ord(char) + 0xFEE0) if char != " " else char for char in title)
+        payload = {"rows": [{"row": 1, "title": title}, {"row": 2, "title": fullwidth},
+                            {"row": 3, "title": alternative}, {"row": 4, "title": title + "\n" + title}]}
+        config = {"uid": 4, "params": {"site": "MY"}}
+        response = self.request("POST", path, json=payload, **config)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["status"] for row in response.json()["rows"]], ["valid", "duplicate", "valid", "invalid"])
+        ids = {row["title"]: row["id"] for row in self.request("GET", path, **config).json()["items"]}
+        item = f"{path}/{ids[alternative]}"
+        duplicate = self.request("PATCH", item, json={"title": title.upper()}, **config)
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+        self.assertEqual(self.request("PATCH", item, json={"title": alternative + " Edisi Raya"}, **config).status_code, 200)
+        self.assertEqual(self.request("GET", path, params={"site": "MY"}, uid=1).json()["total"], 0)
+        self.assertEqual(self.request("GET", path, params={"site": "MY"}, uid=5).status_code, 404)
+        self.assertEqual(self.request("DELETE", item, params={"site": "MY"}, uid=1).status_code, 404)
+        self.assertEqual(self.request("DELETE", item, params={"site": "ID"}, uid=4).status_code, 404)
+        self.assertEqual(self.request("POST", path, params={"site": "ID"}, uid=4, json=payload).json()["added"], 2)
+        with self.sessions.begin() as db:
+            db.add(ProductTemplate(id=3, company_id=1, name="另一个模板", supply_public=True))
+        self.assertEqual(self.request("POST", "/supply/templates/3/my-titles", json=payload, **config).json()["added"], 2)
+        combined = self.request("GET", path, uid=4, params={"page_size": 3})
+        self.assertEqual(combined.status_code, 200, combined.text)
+        self.assertEqual(combined.json()["total"], 4)
+        self.assertEqual([row["site"] for row in combined.json()["items"]], ["ID", "ID", "MY"])
+        next_page = self.request("GET", path, uid=4, params={"page_size": 3, "page": 2}).json()
+        self.assertEqual([row["site"] for row in next_page["items"]], ["MY"])
+        self.assertEqual(self.request("GET", path, uid=1).json()["total"], 0)
+        params = {"include_title_counts": True}
+        template_counts = self.request("GET", "/supply/templates", uid=4, params=params).json()
+        self.assertEqual({row["id"]: row["personal_title_counts"] for row in template_counts},
+                         {1: {"MY": 2, "ID": 2}, 3: {"MY": 2}})
+        other_user_counts = self.request("GET", "/supply/templates", uid=7, params=params).json()
+        self.assertEqual([row["personal_title_counts"] for row in other_user_counts], [{}, {}])
+        self.assertEqual(self.request("PATCH", "/supply/templates/1", json={"supply_public": False}).status_code, 200)
+        self.assertEqual(self.request("GET", path, **config).status_code, 404)
+        self.assertEqual(self.request("PATCH", "/supply/templates/1", json={"supply_public": True}).status_code, 200)
+        self.assertEqual(self.request("GET", path, **config).json()["total"], 2)
+        self.assertEqual(self.request("DELETE", item, **config).status_code, 200)
+        self.assertEqual(self.request("GET", path, **config).json()["total"], 1)
 
     def test_users_pagination_search_and_company_isolation(self):
         with self.sessions() as db:

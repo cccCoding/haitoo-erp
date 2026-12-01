@@ -177,6 +177,9 @@ const manualListingProfiles=computed(()=>{
  return listingProfiles.filter(profile=>types.has(profile.shopType))
 })
 const previewBatches=computed(()=>previewData.value?.batches||[])
+const previewNeedsRefresh=ref(false)
+const previewHasPersonalTitles=computed(()=>previewBatches.value.some((batch:{strategies:Record<string,{title_mode?:string}>})=>
+ Object.values(batch.strategies).some(strategy=>strategy.title_mode==='my_titles')))
 const runPages=computed(()=>Math.max(1,Math.ceil(runTotal.value/runSize.value)))
 const editing=ref<number|null>(null),resolution=ref({item:null as any,action:'retry'}),releaseFile=ref<File|null>(null),manifestText=ref(''),releaseEnabled=ref(false),releases=ref<any[]>([])
 const pages=computed(()=>Math.max(1,Math.ceil(total.value/size.value)))
@@ -375,21 +378,27 @@ function editOperation(o?:any){
 async function saveOperation(){await perform(async()=>{const o=operationEditor.value;const payload={name:o.name,tasks:o.tasks,flash_sale:o.flash_sale,strategies:strategyPayload(o),...(operationEditing.value?{expected_revision:o.revision}:{})};await api.request({url:operationEditing.value?`/hub-v5/operations/${operationEditing.value}`:'/hub-v5/operations',method:operationEditing.value?'PATCH':'POST',data:payload,...auth()});await loadAutomation();close()})}
 async function deleteOperation(){if(dialog.value!=='deleteOperation')return;await perform(async()=>{await api.delete(`/hub-v5/operations/${operationEditing.value}`,{...auth(),params:{expected_revision:operationEditor.value.revision}});await loadAutomation();close()})}
 let manualPreviewRequest=''
-function openManual(){manual.value={tasks:[],strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
+function openManual(){manual.value={tasks:[],strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;previewNeedsRefresh.value=false;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
 async function preview(p:any){await perform(async()=>{
  executeKey.value=''
  const {data}=await api.post(`/hub-v5/plans/${p.id}/preview`,{},auth());previewData.value={...data,batches:[data],environment_count:data.environments.length,manual:false}
+ previewNeedsRefresh.value=false
  dialog.value='preview'
 })}
+async function loadManualPreview(request:string){
+ executeKey.value=''
+ const {data}=await api.post('/hub-v5/manual/preview',JSON.parse(request),auth())
+ previewData.value={...data,manual:true};manualPreviewRequest=request;previewNeedsRefresh.value=false
+}
 async function submitManual(){await perform(async()=>{
  const payload={tasks:manual.value.tasks,flash_sale:manual.value.flash_sale,strategies:strategyPayload(manual.value,manualListingProfiles.value),environment_ids:selected.value,all_filtered:allFiltered.value,filters:filterParams(appliedFilters.value)}
  const request=JSON.stringify(payload)
  if(request!==manualPreviewRequest||!previewData.value||previewData.value.errors.length){
   previewData.value=null;manualPreviewRequest='';executeKey.value=''
-  const {data}=await api.post('/hub-v5/manual/preview',payload,auth())
-  previewData.value={...data,manual:true};manualPreviewRequest=request
+  await loadManualPreview(request)
  }
  if(previewData.value.errors.length)return
+ if(previewHasPersonalTitles.value){dialog.value='preview';return}
  try{await createRuns()}catch(e:any){
   // 服务器明确拒绝后重新校验，网络异常时保留原请求和幂等键供安全重试。
   if(e.response?.status>=400&&e.response?.status<500){previewData.value=null;manualPreviewRequest='';executeKey.value=''}
@@ -397,7 +406,14 @@ async function submitManual(){await perform(async()=>{
  }
 })}
 const executeKey=ref('')
-async function execute(){await perform(createRuns)}
+async function refreshPreview(){
+ if(previewData.value.manual)await perform(()=>loadManualPreview(manualPreviewRequest))
+ else await preview({id:previewData.value.plan_id})
+}
+async function execute(){await perform(async()=>{
+ try{await createRuns()}
+ catch(e:any){if(e.response?.status===409)previewNeedsRefresh.value=true;throw e}
+})}
 async function createRuns(){
  if(!executeKey.value)executeKey.value=crypto.randomUUID()
  const headers={headers:{...auth().headers,'Idempotency-Key':executeKey.value}}
@@ -620,7 +636,12 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 <p>{{manual.tasks.includes('listing.catalog')?'执行后将使用所选货盘策略向 TikTok 提交商品。':manual.tasks.includes('promotion.flash_sale.renew')?'将检查商家秒杀活动并续期临期活动，新活动持续72小时。':'执行后将采集所选环境的店铺数据。'}}</p>
 <ul v-if="previewData?.manual&&previewData.errors.length" class="error" role="alert"><li v-for="(message,i) in previewData.errors" :key="i">{{message}}</li></ul>
 <div class="mx-manual-footer"><button type="button" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy||!manual.tasks.length">{{busy?'提交中…':'创建并执行'}}</button></div></form>
-<template v-if="dialog==='preview'&&previewData"><p>计划立即运行 · {{taskNames(previewData.tasks)}} · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span></div><div class="mx-preview-env"><span v-for="e in batch.environments" :key="e.id">{{e.name}} / {{e.site||'未知'}} / {{shopTypeLabel(e.shop_type)}} / {{e.container_code}}<template v-if="e.strategy_name"> · {{e.strategy_name}}</template></span></div></section><p>{{previewData.tasks.includes('listing.catalog')?'本次执行将使用已冻结的环境和货盘参数，并向 TikTok 提交商品。':previewData.tasks.includes('promotion.flash_sale.renew')?'本次会终止并复制临期商家秒杀活动，创建72小时的新活动；自然到期活动可在店铺活动中手动续期。':'本次仅采集店铺数据，不提交商品。'}}</p><div class="mx-manual-footer"><button :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy||previewData.errors.length>0" @click="execute">{{busy?'提交中…':'确认创建运行'}}</button></div></template>
+<template v-if="dialog==='preview'&&previewData"><p>{{previewData.manual?'临时批量执行':'计划立即运行'}} · {{taskNames(previewData.tasks)}} · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span>
+      <details v-if="s.selected_titles?.length">
+        <summary>我的标题（{{s.selected_titles.length}} 条）</summary>
+        <ol class="mx-personal-title-preview"><li v-for="title in s.selected_titles" :key="title">{{title}}</li></ol>
+      </details>
+    </div><div class="mx-preview-env"><span v-for="e in batch.environments" :key="e.id">{{e.name}} / {{e.site||'未知'}} / {{shopTypeLabel(e.shop_type)}} / {{e.container_code}}<template v-if="e.strategy_name"> · {{e.strategy_name}}</template></span></div></section><p>{{previewData.tasks.includes('listing.catalog')?'本次执行将使用已冻结的环境和货盘参数，并向 TikTok 提交商品。':previewData.tasks.includes('promotion.flash_sale.renew')?'本次会终止并复制临期商家秒杀活动，创建72小时的新活动；自然到期活动可在店铺活动中手动续期。':'本次仅采集店铺数据，不提交商品。'}}</p><div class="mx-manual-footer"><button :disabled="busy" @click="close">取消</button><button v-if="previewNeedsRefresh || previewData.errors.length" :disabled="busy" @click="refreshPreview">重新预览</button><button class="primary" :disabled="busy||previewNeedsRefresh||previewData.errors.length>0" @click="execute">{{busy?'提交中…':'确认创建运行'}}</button></div></template>
 
 <form v-if="dialog==='override'" class="mx-form" @submit.prevent="saveOverrides"><p>对已选 {{selectedCount}} 个环境设置站点、店铺类型或活跃状态，选择“不修改”将保留原值。共享环境的修改会同步影响其他使用者。</p><label>站点<select v-model="overrideSite"><option value="keep">不修改</option><option>MY</option><option>ID</option><option value="">清除人工覆盖</option></select></label><label>店铺类型<select v-model="overrideShopType"><option value="keep">不修改</option><option value="cross_border">跨境店</option><option value="local">本土店</option></select></label><label>活跃<select v-model="overrideActivity"><option value="keep">不修改</option><option value="normal">正常</option><option value="closed">封店</option><option value="unchecked">未检测</option></select></label><button class="primary" :disabled="busy||(overrideSite==='keep'&&overrideShopType==='keep'&&overrideActivity==='keep')">保存</button></form>
 
@@ -791,6 +812,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-dialog .mx-summary h2{margin:0;font-size:15px}
 .mx-device-card{display:flex;flex-direction:column;gap:8px;margin:10px 0;padding:14px;border:1px solid #e4e6ee;border-radius:8px;font-size:12px}
 .mx-device-card small{color:#8a92a2;font-size:11px;line-height:1.6}
+.mx-personal-title-preview{max-height:240px;overflow:auto;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}
 .mx-device-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .mx-device-heading b{min-width:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
 .mx-device-heading>small{margin-left:auto}

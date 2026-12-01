@@ -15,7 +15,7 @@ from sqlalchemy import event, select
 
 from app.ai_providers import ProviderError
 from app.credentials import encrypt_secret
-from app.models import (Company, MaterialAsset, MaterialStyle, SupplyJob,
+from app.models import (Company, MaterialAsset, MaterialStyle, SupplyJob, SupplyPersonalTitle,
                         SupplyJobMaterial, SupplyStrategy, TiktokCategoryCatalog, User, UserTemplateWhiteImage)
 from app.supply_common import normalize_title
 from app.supply_quota import sku_use_counts
@@ -254,6 +254,74 @@ class SupplyWorkerTests(SupplyFixture, unittest.TestCase):
                 for row in sheet.iter_rows(min_row=7, max_row=106, values_only=True)]
         book.close()
         return rows
+
+    def test_personal_titles_are_required_and_exported_verbatim_from_the_snapshot(self):
+        from app.title_models import TitleTemplateProfile
+        from app.tiktok_export import FIELD_PRODUCT_NAME
+
+        path = "/supply/templates/1/my-titles"
+        config = {"uid": 4, "params": {"site": "MY"}}
+        strategy = self.create_strategy(title_mode="my_titles")
+        titles = [f"Gaun Wanita  Lengan Panjang Motif Bunga {index}" for index in range(11)]
+        titles[0] = "=Gaun Wanita  Lengan Panjang Motif Bunga"
+        rows = [{"row": index, "title": title} for index, title in enumerate(titles, 1)]
+        self.assertEqual(self.request("POST", path, json={"rows": rows[:9]}, **config).json()["added"], 9)
+        request = {"strategy_id": strategy, "idempotency_key": "personal-snapshot-test"}
+        blocked = self.request("POST", "/supply/jobs", uid=4, json=request)
+        self.assertEqual(blocked.status_code, 422, blocked.text)
+        self.assertIn("还需补充 1 条", blocked.json()["detail"])
+        self.assertEqual(self.request("POST", path, json={"rows": rows[9:]}, **config).json()["added"], 2)
+        response = self.request("POST", "/supply/jobs", uid=4, json=request)
+        self.assertEqual(response.status_code, 200, response.text)
+        identity = response.json()["id"]
+        with self.sessions.begin() as db:
+            selection = db.get(SupplyJob, identity).snapshot["title_selection"]
+            selected = [row["title"] for row in selection["titles"]]
+            self.assertEqual(len(set(selected)), 10)
+            self.assertTrue(set(selected) < set(titles))
+            db.delete(db.scalar(select(TitleTemplateProfile)))
+            db.get(Company, 1).supply_ai_secret_encrypted = None
+            for row in db.scalars(select(SupplyPersonalTitle)):
+                db.delete(row)
+        repeated = self.request("POST", "/supply/jobs", uid=4, json=request)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()["id"], identity)
+        upload = self.upload.side_effect
+        self.upload.side_effect = ValueError("暂时无法上传")
+        self.run_job(identity)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.state, "retry_wait", job.error)
+            first_bytes = bytes(job.export_blob)
+        self.upload.side_effect = upload
+        self.run_job(identity)
+        self.assertEqual(self.contents[-1], first_bytes)
+        links = self.assert_completed(identity)["links"]
+        self.assertEqual([link["title"] for link in links], selected)
+        self.assertEqual({link["title_source"] for link in links}, {"my_titles"})
+        self.assertEqual([row[FIELD_PRODUCT_NAME] for row in self.export_rows()],
+                         [title for title in selected for _ in range(10)])
+        self.title.assert_not_awaited()
+        with patch("app.supply_files.read_supply_export", return_value=self.contents[-1]):
+            download = self.request("GET", f"/supply/jobs/{identity}/download", uid=4)
+        self.assertEqual(download.status_code, 200, download.text if download.status_code != 200 else "")
+        self.assertEqual(download.content, self.contents[-1])
+
+    def test_personal_title_job_requires_resubmission_if_link_count_changes(self):
+        path = "/supply/templates/1/my-titles"
+        rows = [{"row": index, "title": f"Gaun Wanita Lengan Panjang Motif Bunga {index}"} for index in range(1, 11)]
+        self.assertEqual(self.request("POST", path, json={"rows": rows}, uid=4, params={"site": "MY"}).json()["added"], 10)
+        strategy = self.create_strategy(title_mode="my_titles")
+        identity = self.submit(strategy)
+        with self.sessions.begin() as db:
+            item = db.get(SupplyStrategy, strategy)
+            item.parameters = {**item.parameters, "link_count": 11}
+        self.run_job(identity)
+        with self.sessions() as db:
+            job = db.get(SupplyJob, identity)
+            self.assertEqual(job.state, "failed")
+            self.assertIn("请重新提交", job.error)
+        self.upload.assert_not_called()
 
     def test_lease_reclaim_and_fencing_prevent_old_worker_from_committing(self):
         identity = self.make_job()

@@ -22,6 +22,7 @@ from .models import Company, SupplyJob, SupplyJobMaterial, SupplyStrategy, Tikto
 from .supply_common import (ACTIVE_STATES, clear_title_profile, eligible_materials,
     normalize_title, now, sizes, supply_title_snapshot, template_version, user_can_run, validate_strategy)
 from .supply_files import delete_supply_export, list_supply_exports, upload_supply_export
+from .supply_personal_titles import MY_TITLES, WORD_LIBRARY
 from .supply_quota import INSUFFICIENT_MATERIALS, allocate_links, sku_use_counts
 from .image_files import resolve_export_images
 from .tiktok_export import build_workbook
@@ -264,6 +265,13 @@ def prepare_job(db, job):
         parameters.pop("title_requirements", None)
         parameters.setdefault("infringement_filter", "include")
         parameters.setdefault("title_site", "MY")
+        selection = job.snapshot.get("title_selection", {})
+        parameters["title_mode"] = selection.get("mode", WORD_LIBRARY)
+        if parameters["title_mode"] == MY_TITLES and (
+                selection["template_id"] != parameters["template_id"]
+                or selection["site"] != parameters["title_site"]
+                or selection["link_count"] != parameters["link_count"]):
+            raise ValueError("货盘策略的模板、站点或链接数量已变更，请重新提交")
         template, catalog, template_data, _ = validate_strategy(db, db.get(User, job.user_id), parameters)
         matrix_profile = job.snapshot.get("matrix_profile")
         if matrix_profile:
@@ -283,13 +291,21 @@ def prepare_job(db, job):
             if str(exc) == INSUFFICIENT_MATERIALS:
                 raise ValueError("手头剩余素材的 SKU 额度不足以生成所需链接，请减少链接数量或补充素材") from exc
             raise
-        title_context = supply_title_snapshot(db, job.company_id, template_data, parameters["title_site"])
+        if parameters["title_mode"] == MY_TITLES:
+            title_context = {}
+            for link, selected in zip(links, selection["titles"], strict=True):
+                link.update(title=selected["title"], title_source=MY_TITLES)
+            job.stage = "excel"
+            links_done = len(links)
+        else:
+            title_context = supply_title_snapshot(db, job.company_id, template_data, parameters["title_site"])
+            job.stage = "titles"
+            links_done = 0
         job.snapshot = {**job.snapshot, **title_context, "strategy": parameters,
                         "template": template_data, "catalog_type": catalog.template_type}
         job.checkpoint = {"links": links}
         job.template_id, job.category_catalog_id = template.id, catalog.id
-        job.progress = {"links_done": 0, "links_total": len(links)}
-        job.stage = "titles"
+        job.progress = {"links_done": links_done, "links_total": len(links)}
     return {"strategy": job.snapshot["strategy"], "template": job.snapshot["template"],
             "catalog_type": job.snapshot["catalog_type"], "catalog_id": job.category_catalog_id,
             "company_id": job.company_id, "export_blob": job.export_blob}
@@ -339,7 +355,8 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                         job.progress = {'links_total': strategy['link_count'],
                             'links_done': sum(bool(row.get('title')) for row in value['links'])}
                     save(complete_title)
-            await asyncio.gather(*(generate(index) for index in range(strategy["link_count"])))
+            if strategy.get("title_mode") != MY_TITLES:
+                await asyncio.gather(*(generate(index) for index in range(strategy["link_count"])))
 
             chart = (template.get("size_chart_url") or "").strip()
             state = save(lambda value, db, job: None, "excel")

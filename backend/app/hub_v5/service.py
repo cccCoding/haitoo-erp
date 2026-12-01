@@ -11,6 +11,7 @@ from .. import hub
 from ..security import validate_supply_user_access
 from ..models import Company, User, Role, HubAgent, HubUploadTask, HubRuntimeLock, SupplyStrategy, SupplyJob, TiktokCategoryCatalog
 from ..supply_common import digest, validate_strategy, supply_title_snapshot
+from ..supply_personal_titles import MY_TITLES, WORD_LIBRARY, choose_titles, public_template, selection_still_current
 from .models import *
 from . import permissions
 from .schemas import COLLECTION_REPORTS_CAPABILITY, ORDERS_TASK, REPORTS_TASK, SETTLEMENT_TASK
@@ -409,8 +410,31 @@ def preview_strategy(db, actor, strategy_id, key='MY'):
     parameters.setdefault("title_site", "MY")
     template, catalog, snapshot, rows = validate_strategy(db, actor, parameters)
     require_strategy_profile(key, catalog, parameters)
-    supply_title_snapshot(db, actor.company_id, snapshot, parameters["title_site"])
-    return {"strategy_id": strategy.id, "name": strategy.name, "parameters": parameters}
+    selection = choose_titles(db, actor, parameters)
+    if selection["mode"] == WORD_LIBRARY:
+        supply_title_snapshot(db, actor.company_id, snapshot, parameters["title_site"])
+    return {"strategy_id": strategy.id, "name": strategy.name, "parameters": parameters,
+            "title_selection": selection, "strategy_digest": digest(strategy.parameters)}
+
+
+def confirm_title_selections(db, actor, strategy_refs):
+    for reference in strategy_refs.values():
+        selection = reference.get("title_selection")
+        if not selection:
+            continue
+        strategy = db.get(SupplyStrategy, reference["strategy_id"])
+        if not strategy or strategy.company_id != actor.company_id or strategy.user_id != actor.id:
+            fail("货盘策略已变更，请重新预览")
+        if strategy.parameters.get("title_mode", WORD_LIBRARY) != selection["mode"]:
+            fail("货盘策略的标题方式已变更，请重新预览")
+        if selection["mode"] == MY_TITLES:
+            try:
+                public_template(db, actor, selection["template_id"])
+            except HTTPException:
+                fail("货盘模板已取消公开，请重新预览")
+            if (digest(strategy.parameters) != reference["strategy_digest"]
+                    or not selection_still_current(db, actor, selection)):
+                fail("货盘策略或已选标题已变更，请重新预览")
 
 
 def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, manual_agent_id=None, commit=True):
@@ -472,6 +496,8 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
             "strategy_name": strategies[key]['name'] if key in strategies else None})
     raw = secrets.token_urlsafe(32)
     strategy_refs = {key: {"strategy_id": value["strategy_id"], "name": value["name"],
+        **({"title_selection": value["title_selection"], "strategy_digest": value["strategy_digest"]}
+           if value["title_selection"]["mode"] == MY_TITLES else {}),
         "parameters": {field: value["parameters"][field]
                        for field in ("template_id", "category_catalog_id", "link_count")}}
         for key, value in strategies.items()}
@@ -482,7 +508,11 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     db.add(row)
     if commit: db.commit()
     return {"preview_token": raw, "plan_id": plan.id if plan else None, "operation_id": operation.id if operation else None, "operation_name": operation.name if operation else "临时执行", "revision": revision, "environments": summaries, "errors": errors,
-        "strategies": {s: {"name": v["name"], **v["parameters"]} for s,v in strategies.items()}, "tasks": config["tasks"], "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id}
+        "strategies": {key: {"name": value["name"], **value["parameters"],
+            "title_mode": value["title_selection"]["mode"],
+            "selected_titles": [row["title"] for row in value["title_selection"].get("titles", [])]}
+            for key, value in strategies.items()}, "tasks": config["tasks"],
+        "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id}
 
 
 def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True, request_context=None):
@@ -506,6 +536,7 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     require_local_agent(db, pv.payload["agent_id"])
     if not agent or not agent.is_active or agent.user_id != actor.id or not device: fail("设备授权已变更")
     if "listing.catalog" in pv.payload["config"]["tasks"]: enabled(db, actor.company_id, True)
+    confirm_title_selections(db, actor, pv.payload["strategies"])
     for target in pv.payload["environments"]:
         if not profile_key(target): fail('站点或店铺类型不受支持，请重新预览', 422)
         env = db.get(MatrixEnvironment, target["id"])

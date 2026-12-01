@@ -489,6 +489,21 @@ class SupplyStrategy(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class SupplyPersonalTitle(Base):
+    __tablename__ = "supply_personal_titles"
+    __table_args__ = (UniqueConstraint("company_id", "user_id", "template_id", "site", "title_digest",
+                                       name="uq_supply_personal_title_scope"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column()
+    user_id: Mapped[int] = mapped_column()
+    template_id: Mapped[int] = mapped_column(ForeignKey("product_templates.id", ondelete="CASCADE"), index=True)
+    site: Mapped[str] = mapped_column(String(2))
+    title: Mapped[str] = mapped_column(String(SUPPLY_TITLE_MAXIMUM))
+    title_digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class SupplyJob(Base):
     """任务摘要与恢复检查点；租约版本阻止旧执行者覆盖结果。"""
     __tablename__ = "supply_jobs"

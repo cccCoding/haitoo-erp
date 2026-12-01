@@ -90,7 +90,8 @@ def _enqueue_new_job(db, item, run, owner, supply_agent):
         agent_id=supply_agent.id if supply_agent else None, agent_name=supply_agent.name if supply_agent else None,
         template_id=params["template_id"], category_catalog_id=params["category_catalog_id"],
         idempotency_key=f"matrix-item-{item.id}", request_hash=digest({"strategy_id": strategy["strategy_id"]}),
-        snapshot={"strategy": {"name": strategy["name"]}, "user_name": owner.name, "matrix_profile": profile},
+        snapshot={"strategy": {"name": strategy["name"]}, "user_name": owner.name, "matrix_profile": profile,
+                  **({"title_selection": strategy["title_selection"]} if "title_selection" in strategy else {})},
         progress={"links_done": 0, "links_total": params["link_count"]})
     db.add(job)
     db.flush()

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-const props = defineProps<{ page: number; pageSize: number; total: number; disabled?: boolean; label: string }>()
+const props = withDefaults(defineProps<{ page: number; pageSize: number; total: number; disabled?: boolean; label: string; sizes?: number[] }>(),
+  { sizes: () => [20, 50, 100, 500, 1000] })
 const emit = defineEmits<{ page: [value: number]; pageSize: [value: number] }>()
-const sizes = [20, 50, 100, 500, 1000]
 const pages = computed(() => Math.max(1, Math.ceil(props.total / props.pageSize)))
 </script>
 
