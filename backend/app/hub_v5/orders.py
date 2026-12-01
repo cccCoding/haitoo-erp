@@ -130,7 +130,14 @@ def commit_report(db, agent, identity, credentials, data):
     return counts
 
 
-def list_orders(db, actor, identity, start, end, page, size, *, order_number=None):
+def order_statuses(db, actor, identity):
+    env = settlements.environment(db, actor, identity, require_profile=False)
+    status = MatrixSettlementOrder.order_status
+    scope = settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env)
+    return db.scalars(select(status).where(*scope, status.is_not(None), status != "").distinct().order_by(status)).all()
+
+
+def list_orders(db, actor, identity, start, end, page, size, *, order_number=None, order_statuses=None):
     env = settlements.environment(db, actor, identity, require_profile=False)
     if start and end and start > end:
         s.fail("开始日期不能晚于结束日期", 422)
@@ -138,6 +145,8 @@ def list_orders(db, actor, identity, start, end, page, size, *, order_number=Non
     number = (order_number or "").strip()
     if number:
         query = query.where(MatrixSettlementOrder.order_number == number)
+    if order_statuses:
+        query = query.where(MatrixSettlementOrder.order_status.in_(order_statuses))
     if start:
         query = query.where(MatrixSettlementOrder.order_created_at >= datetime.combine(start, time.min))
     if end:

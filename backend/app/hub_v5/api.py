@@ -2,13 +2,14 @@
 import csv
 import io
 import secrets
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from urllib.parse import quote
 from decimal import Decimal
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, File, Form, Request, Query, Response, HTTPException, UploadFile
+from pydantic import StringConstraints
 from sqlalchemy import and_, select, func, or_
 from sqlalchemy.orm import defer
 from ..database import get_db
@@ -22,6 +23,7 @@ from .schemas import *
 from . import service as s, collections as c, listing, orders, permissions, settlements
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
+OrderStatusValue = Annotated[str, StringConstraints(min_length=1, max_length=120)]
 
 
 def internal_actor(actor=Depends(current_user), db=Depends(get_db)):
@@ -757,7 +759,8 @@ def metrics(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",
 
 @router.get("/shops/{identity}/snapshots")
 def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),q:str="",
-    sort_by:Literal['sales_count','gmv','views','impressions','clicks','ctr']='sales_count',actor=Depends(matrix_user),db=Depends(get_db)):
+    sort_by:Literal['sales_count','gmv','views','impressions','clicks','ctr']='sales_count',
+    sort_order:Literal['desc','asc']='desc',actor=Depends(matrix_user),db=Depends(get_db)):
     if not db.scalar(s.environment_query(db,actor).where(MatrixEnvironment.shop_id==identity).limit(1)):s.fail("店铺不存在",404)
     row=s.own_snapshot(db,actor,identity)
     if not row:return {"snapshot":None,"products":[],"total":0}
@@ -768,7 +771,10 @@ def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le
             value = Decimal(str(clicks)) / Decimal(str(impressions)) if impressions is not None and impressions > 0 and clicks is not None else None
         else:
             value = product.get(sort_by)
-        return (value is None, -Decimal(str(value)) if value is not None else Decimal(0))
+        if value is None:
+            return (True, Decimal(0))
+        number = Decimal(str(value))
+        return (False, -number if sort_order == 'desc' else number)
     values.sort(key=sort_key)
     return {"snapshot":c.snapshot_view(db,row),"products":values[(page-1)*page_size:page*page_size],"total":len(values)}
 
@@ -869,9 +875,16 @@ def store_settlements(identity: int, page: int = Query(1, ge=1), page_size: int 
 @router.get("/environments/{identity}/orders")
 def store_orders(identity: int, start: date | None = None, end: date | None = None,
                  order_number: str | None = Query(None, max_length=120),
+                 order_statuses: list[OrderStatusValue] | None = Query(None, max_length=100),
                  page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
                  actor=Depends(matrix_user), db=Depends(get_db)):
-    return orders.list_orders(db, actor, identity, start, end, page, page_size, order_number=order_number)
+    return orders.list_orders(db, actor, identity, start, end, page, page_size,
+                              order_number=order_number, order_statuses=order_statuses)
+
+
+@router.get("/environments/{identity}/orders/statuses")
+def store_order_statuses(identity: int, actor=Depends(matrix_user), db=Depends(get_db)):
+    return {"statuses": orders.order_statuses(db, actor, identity)}
 
 
 @router.post("/environments/{identity}/orders/sync")

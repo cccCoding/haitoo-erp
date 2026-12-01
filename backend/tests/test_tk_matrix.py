@@ -435,6 +435,20 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(filtered['orders'][0]['order_number'], linked)
         for filters in ({'order_number':linked[:-1]}, {'order_number':linked,'start':'2026-11-22'}):
             self.assertEqual(self.request('GET', scope + '/orders', params=filters).json()['total'], 0)
+        options = self.request('GET', scope + '/orders/statuses')
+        self.assertEqual(options.status_code, 200, options.text)
+        self.assertCountEqual(options.json()['statuses'], ['待发货', '已完成'])
+        orders_url = scope + '/orders'
+        statuses = {'order_statuses':['待发货', '已完成']}
+        second_page = self.request('GET', orders_url, params={**statuses, 'page_size':1, 'page':2}).json()
+        self.assertEqual(second_page['total'], 2)
+        self.assertEqual([row['order_number'] for row in second_page['orders']], [linked])
+        pending_only = self.request('GET', orders_url, params={'order_statuses':['待发货', '已取消']}).json()
+        self.assertEqual([row['order_number'] for row in pending_only['orders']], [pending])
+        self.assertEqual(self.request('GET', orders_url, params={
+            **statuses, 'order_number':linked, 'start':'2026-11-22',
+        }).json()['total'], 0)
+        self.assertEqual(self.request('GET', orders_url, params={'order_statuses':'完成'}).json()['total'], 0)
         self.assertEqual(self.request('GET', scope + '/settlements').json()['total'], 1)
 
     def test_combined_report_sync_requires_orders_and_preserves_partial_results(self):
@@ -1607,23 +1621,32 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                     impressions=(3,100,100,None,1000)[index])
                 product['clicks']=(1,33,0,None,33)[index]
                 products.append(product)
+            products.append({**products[0], 'external_id':'other-product', 'name':'另一款商品', 'sales_count':500})
             part.payload=products;db.commit()
         expected={
-            'sales_count':[1,4,0,2,3], 'gmv':[1,4,0,2,3], 'views':[1,4,0,2,3],
-            'impressions':[4,1,2,0,3], 'clicks':[1,4,0,2,3], 'ctr':[0,1,4,2,3],
+            'sales_count':([1,4,0,2,3], [2,0,1,4,3]),
+            'gmv':([1,4,0,2,3], [2,0,1,4,3]),
+            'views':([1,4,0,2,3], [2,0,1,4,3]),
+            'impressions':([4,1,2,0,3], [0,1,2,4,3]),
+            'clicks':([1,4,0,2,3], [2,0,1,4,3]),
+            'ctr':([0,1,4,2,3], [2,4,1,0,3]),
         }
-        for key,indices in expected.items():
-            with self.subTest(sort_by=key):
-                ids=[]
-                for page in (1,2,3):
-                    response=self.request('GET',path,params={'sort_by':key,'page_size':2,'page':page,'q':'可搜索'})
-                    self.assertEqual(response.status_code,200,response.text)
-                    self.assertEqual(response.json()['total'],5)
-                    ids.extend(p['external_id'] for p in response.json()['products'])
-                self.assertEqual(ids,[f'product-{i}' for i in indices])
+        for key,orders in expected.items():
+            for direction,indices in zip(('desc','asc'),orders):
+                with self.subTest(sort_by=key,sort_order=direction):
+                    ids=[]
+                    for page in (1,2,3):
+                        response=self.request('GET',path,params={
+                            'sort_by':key,'sort_order':direction,'page_size':2,'page':page,'q':'可搜索',
+                        })
+                        self.assertEqual(response.status_code,200,response.text)
+                        self.assertEqual(response.json()['total'],5)
+                        ids.extend(p['external_id'] for p in response.json()['products'])
+                    self.assertEqual(ids,[f'product-{i}' for i in indices])
         default=self.request('GET',path).json()['products']
-        self.assertEqual([p['external_id'] for p in default],['product-1','product-4','product-0','product-2','product-3'])
+        self.assertEqual([p['external_id'] for p in default],['other-product','product-1','product-4','product-0','product-2','product-3'])
         self.assertEqual(self.request('GET',path,params={'sort_by':'name'}).status_code,422)
+        self.assertEqual(self.request('GET',path,params={'sort_order':'unknown'}).status_code,422)
 
     def test_unknown_timezone_is_validation_error(self):
         run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
