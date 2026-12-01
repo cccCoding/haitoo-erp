@@ -555,6 +555,7 @@ class CreativeMaterialFolder(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column()
+    library: Mapped[str] = mapped_column(String(16), default="materials", server_default="materials")
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("creative_material_folders.id"))
     depth: Mapped[int] = mapped_column()
     name: Mapped[str] = mapped_column(String(100))

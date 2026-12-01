@@ -5,7 +5,7 @@ import CreativeActionMenu from './CreativeActionMenu.vue'
 import CreativeFolderPicker from './CreativeFolderPicker.vue'
 import CreativeFolderMultiPicker from './CreativeFolderMultiPicker.vue'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
-import { folderPath, type CreativeFolder, type CreativeMaterialImage } from './creative-materials'
+import { folderPath, type CreativeFolder, type CreativeLibrary, type CreativeMaterialImage } from './creative-materials'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 import { imageSha256, runMaterialTransfers, transferItem, type MaterialTransferItem, type TransferResult } from './material-transfer'
 
@@ -31,9 +31,14 @@ type Dialog = { kind: 'import' } | { kind: 'create'; parent: CreativeFolder | nu
 
 type ImageMoveStatus = 'movable' | 'duplicate' | 'already-there'
 
-const props = defineProps<{ api: AxiosInstance; token: string; canManageFolders: boolean; imageUrl: (url: string) => string; initialFolderId: number | null }>()
+const props = defineProps<{ api: AxiosInstance; token: string; library: CreativeLibrary; label: string; canManageFolders: boolean; imageUrl: (url: string) => string; initialFolderId: number | null }>()
 const emit = defineEmits<{ preview: [url: string, name: string]; unauthorized: []; notice: [message: string]; createAi: [images: CreativeMaterialImage[], folderId: number] }>()
 const headers = computed(() => ({ Authorization: `Bearer ${props.token}` }))
+const requestConfig = computed(() => ({ headers: headers.value, params: { library: props.library } }))
+const isCreativeMaterials = computed(() => props.library === 'materials')
+const leafDepth = computed(() => isCreativeMaterials.value ? 3 : 2)
+const leafParentDepth = computed(() => leafDepth.value - 1)
+const leafDirectoryName = computed(() => isCreativeMaterials.value ? '三级目录' : '二级目录')
 const folders = ref<CreativeFolder[]>([])
 const foldersById = computed(() => new Map(folders.value.map(folder => [folder.id, folder])))
 const folderGroups = computed(() => {
@@ -57,18 +62,18 @@ const subfolderActions = [renameFolder, moveFolder, deleteFolder]
 const folderActions = computed(() => currentFolder.value && currentFolder.value.depth > 1
   ? subfolderActions : [renameFolder, deleteFolder])
 const children = computed(() => folderGroups.value.get(currentId.value) ?? [])
-const thirdLevelFolders = computed(() => {
+const leafFolders = computed(() => {
   const folder = currentFolder.value
-  if (folder?.depth === 2) return children.value
-  return folder?.depth === 3 ? folderGroups.value.get(folder.parent_id) ?? [] : []
+  if (folder?.depth === leafParentDepth.value) return children.value
+  return folder?.depth === leafDepth.value ? folderGroups.value.get(folder.parent_id) ?? [] : []
 })
 const galleryFolder = computed(() => {
-  if (currentFolder.value?.depth === 3) return currentFolder.value
-  return thirdLevelFolders.value.find(folder => folder.id === selectedChildId.value) ?? thirdLevelFolders.value[0]
+  if (currentFolder.value?.depth === leafDepth.value) return currentFolder.value
+  return leafFolders.value.find(folder => folder.id === selectedChildId.value) ?? leafFolders.value[0]
 })
 const galleryFolderId = computed(() => galleryFolder.value?.id ?? null)
 const selectedTreeFolderId = computed(() => galleryFolderId.value ?? currentId.value)
-const hasLeaf = computed(() => folders.value.some(folder => folder.depth === 3))
+const hasLeaf = computed(() => folders.value.some(folder => folder.depth === leafDepth.value))
 const treeRows = computed(() => {
   const rows: CreativeFolder[] = []
   function visit(parentId: number | null) {
@@ -116,12 +121,12 @@ async function loadFolders() {
   foldersLoading.value = true
   folderError.value = ''
   try {
-    const { data } = await props.api.get<{ items: CreativeFolder[] }>('/creative-materials/folders', { headers: headers.value })
+    const { data } = await props.api.get<{ items: CreativeFolder[] }>('/creative-materials/folders', requestConfig.value)
     if (disposed || request !== foldersRequest) return
     const previousPath = path.value
     folders.value = data.items.sort((a, b) => collator.compare(a.name, b.name) || a.id - b.id)
     if (initialFolderId !== null) {
-      if (foldersById.value.get(initialFolderId)?.depth === 3) browse(initialFolderId)
+      if (foldersById.value.get(initialFolderId)?.depth === leafDepth.value) browse(initialFolderId)
       else emit('notice', '任务关联的三级目录已不可用')
       initialFolderId = null
     }
@@ -150,7 +155,8 @@ async function loadGallery() {
   galleryLoading.value = true
   try {
     const { data } = await props.api.get<{ items: ImagePlacement[]; total: number; creators?: ImageCreator[] }>('/creative-materials/images', {
-      headers: headers.value, params: { folder_id: folderId, page: page.value, page_size: pageSize.value, creator_id: creatorId.value },
+      ...requestConfig.value,
+      params: { ...requestConfig.value.params, folder_id: folderId, page: page.value, page_size: pageSize.value, creator_id: creatorId.value },
     })
     if (disposed || request !== galleryRequest) return
     creators.value = data.creators ?? []
@@ -173,7 +179,7 @@ async function loadGallery() {
 
 function expandFolderPath(id: number | null) {
   for (const folder of folderPath(foldersById.value, id)) {
-    if (folder.depth < 3) expanded.value.add(folder.id)
+    if (folder.depth < leafDepth.value) expanded.value.add(folder.id)
   }
 }
 
@@ -188,8 +194,8 @@ function browse(id: number | null, resetChild = false) {
   expandFolderPath(id)
 }
 
-function selectThirdLevelFolder(id: number) {
-  if (currentFolder.value?.depth !== 2 || foldersById.value.get(id)?.parent_id !== currentId.value) {
+function selectFolder(id: number) {
+  if (currentFolder.value?.depth !== leafParentDepth.value || foldersById.value.get(id)?.parent_id !== currentId.value) {
     browse(id)
     return
   }
@@ -242,10 +248,10 @@ const transferLabels = { pending: '待导入', running: '导入中', created: '�
 const dialogTitles = { import: '导入图片', create: '新建目录', rename: '重命名目录', 'move-folder': '移动目录',
   'delete-folder': '删除目录', 'move-images': '移动图片', 'copy-images': '批量复制图片', 'delete-images': '删除图片' }
 const targetId = computed(() => dialogPath.value[dialogPath.value.length - 1] ?? null)
-const pickerDepth = computed(() => dialog.value?.kind === 'move-folder' ? dialog.value.folder.depth - 1 : 3)
+const pickerDepth = computed(() => dialog.value?.kind === 'move-folder' ? dialog.value.folder.depth - 1 : leafDepth.value)
 const hasTarget = computed(() => dialogPath.value.length === pickerDepth.value && targetId.value !== null
   && foldersById.value.get(targetId.value)?.depth === pickerDepth.value)
-const destinations = computed(() => destinationIds.value.filter(id => foldersById.value.get(id)?.depth === 3))
+const destinations = computed(() => destinationIds.value.filter(id => foldersById.value.get(id)?.depth === leafDepth.value))
 const importTargets = computed(() => dialog.value?.kind === 'import' && !showingImportResults.value ? destinations.value : [])
 const copyAction = computed(() => dialog.value?.kind === 'copy-images' ? dialog.value : null)
 const copyTargets = computed(() => copyAction.value ? destinations.value.filter(id => id !== copyAction.value?.sourceId) : [])
@@ -302,7 +308,7 @@ watch(copyTargets, async (folderIds, _, onCleanup) => {
       try {
         const { data } = await props.api.post<{ statuses: Record<number, ImageMoveStatus> }>('/creative-materials/images/check-move', {
           folder_id: folderId, image_ids: imageIds,
-        }, { headers: headers.value, signal: controller.signal })
+        }, { ...requestConfig.value, signal: controller.signal })
         if (controller.signal.aborted) return
         const available = Object.values(data.statuses).filter(status => status === 'movable').length
         copyChecks.value[folderId] = { available, duplicate: imageIds.length - available }
@@ -331,7 +337,7 @@ watch([moveTarget, moveCheckVersion], async ([folderId], [previousFolderId], onC
   try {
     const { data } = await props.api.post<{ statuses: Record<number, ImageMoveStatus> }>('/creative-materials/images/check-move', {
       folder_id: folderId, image_ids: moveAction.value.images.map(image => image.id),
-    }, { headers: headers.value, signal: controller.signal })
+    }, { ...requestConfig.value, signal: controller.signal })
     if (!controller.signal.aborted) moveCheck.value = { folderId, statuses: data.statuses }
   } catch (error) {
     if (!controller.signal.aborted) moveCheckError.value = failure(error, '检查移动状态失败，请重试')
@@ -390,7 +396,7 @@ function closeDialog() {
   if (busy.value) return
   if (dialog.value?.kind === 'import' && destinations.value.length && !destinations.value.includes(galleryFolderId.value ?? 0)
     && (successfulImportCount.value || (showingImportResults.value && existingImportCount.value))) {
-    selectThirdLevelFolder(destinations.value[0])
+    selectFolder(destinations.value[0])
   }
   dialog.value = null
   clearTransfers()
@@ -456,7 +462,7 @@ watch([importTargets, transfers], async ([folderIds, items], _, onCleanup) => {
         for (let offset = 0; offset < sha256s.length; offset += batchSize) {
           const { data } = await props.api.post<{ duplicate_sha256s: string[] }>('/creative-materials/images/check-duplicates', {
             folder_id: folderId, sha256s: sha256s.slice(offset, offset + batchSize),
-          }, { headers: headers.value, signal: controller.signal })
+          }, { ...requestConfig.value, signal: controller.signal })
           if (controller.signal.aborted) return
           for (const sha256 of data.duplicate_sha256s) duplicates.add(sha256)
         }
@@ -475,14 +481,13 @@ watch([importTargets, transfers], async ([folderIds, items], _, onCleanup) => {
 async function uploadCreativeImage(file: File, sha256: string, results: Record<number, TransferResult>): Promise<TransferResult> {
   const folderIds = importRunTargets.filter(id => !results[id] || results[id].outcome === 'error')
   try {
-    const config = { headers: headers.value }
     const { data } = await props.api.post('/uploads/creative-asset/presign', {
       content_type: file.type, content_length: file.size, sha256,
-    }, config)
+    }, { headers: headers.value })
     if (data.upload_url) await axios.put(data.upload_url, file, { headers: { 'Content-Type': file.type } })
     const { data: result } = await props.api.post<{ results: Record<number, TransferResult> }>('/creative-materials/images/import-to-folders', {
       folder_ids: folderIds, name: file.name, upload_token: data.upload_token, file_token: data.file_token,
-    }, config)
+    }, requestConfig.value)
     Object.assign(results, result.results)
   } catch (error) {
     const message = failure(error, '导入失败，请重试')
@@ -554,7 +559,7 @@ async function copyFiles() {
       try {
         const { data } = await props.api.post<{ created: number; duplicate: number }>('/creative-materials/images/copy', {
           source_folder_id: action.sourceId, folder_id: folderId, image_ids: imageIds,
-        }, { headers: headers.value })
+        }, requestConfig.value)
         copyResults.value[folderId] = data
       } catch (error) {
         copyResults.value[folderId] = { created: 0, duplicate: 0, error: failure(error, '复制失败，请重试') }
@@ -581,18 +586,18 @@ async function saveAction() {
   if (action.kind === 'move-images' && (!hasMoveCheck.value || !movableImages.value.length)) return
   busy.value = true
   dialogError.value = ''
-  const config = { headers: headers.value }
+  const config = requestConfig.value
   const endpoint = '/creative-materials/folders'
   try {
     if (action.kind === 'create') {
       const { data } = await props.api.post<CreativeFolder>(endpoint, { name: name.value, parent_id: action.parent?.id ?? null }, config)
       await loadFolders()
-      if (foldersById.value.has(data.id)) selectThirdLevelFolder(data.id)
+      if (foldersById.value.has(data.id)) selectFolder(data.id)
     } else if (action.kind === 'rename' || action.kind === 'move-folder') {
       const changes = action.kind === 'rename' ? { name: name.value } : { parent_id: targetId.value }
       await props.api.patch(`${endpoint}/${action.folder.id}`, changes, config)
       await loadFolders()
-      selectThirdLevelFolder(action.folder.id)
+      selectFolder(action.folder.id)
     } else if (action.kind === 'delete-folder') {
       await props.api.delete(`${endpoint}/${action.folder.id}`, config)
       await loadFolders()
@@ -648,7 +653,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
 </script>
 
 <template>
-  <section class="creative-library" aria-label="创作素材">
+  <section class="creative-library" :aria-label="label">
     <div class="library-sidebar" role="region" aria-label="目录导航">
       <div class="sidebar-heading"><strong>目录</strong><button v-if="canManageFolders && currentFolder" type="button" class="secondary compact" @click="openDialog({ kind: 'create', parent: null })">新建一级</button></div>
       <button type="button" class="tree-root" :aria-current="currentId === null ? 'location' : undefined" @click="browse(null)">全部目录</button>
@@ -658,9 +663,9 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
             :aria-label="`${expanded.has(folder.id) ? '折叠' : '展开'}${folder.name}`" @click="toggleBranch(folder.id)">{{ expanded.has(folder.id) ? '▾' : '▸' }}</button>
           <span v-else class="branch-spacer"></span>
           <button type="button" class="tree-folder" :title="folder.name"
-            :class="{ 'tree-folder-context': currentId === folder.id && selectedTreeFolderId !== folder.id, 'tree-folder-leaf': folder.depth === 3 }"
+            :class="{ 'tree-folder-context': currentId === folder.id && selectedTreeFolderId !== folder.id, 'tree-folder-leaf': folder.depth === leafDepth }"
             :aria-current="selectedTreeFolderId === folder.id ? 'location' : undefined"
-            @click="folder.depth === 3 ? selectThirdLevelFolder(folder.id) : browse(folder.id, true)">{{ folder.name }}</button>
+            @click="folder.depth === leafDepth ? selectFolder(folder.id) : browse(folder.id, true)">{{ folder.name }}</button>
         </li>
       </ul>
     </div>
@@ -675,7 +680,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           </div>
         </div>
         <div class="library-actions">
-          <button v-if="canManageFolders && (!currentFolder || currentFolder.depth < 3)" type="button" class="secondary"
+          <button v-if="canManageFolders && (!currentFolder || currentFolder.depth < leafDepth)" type="button" class="secondary"
             @click="openDialog({ kind: 'create', parent: currentFolder ?? null })">{{ currentFolder ? '新建子目录' : '新建一级目录' }}</button>
           <CreativeActionMenu v-if="canManageFolders && currentFolder" :key="currentFolder.id" label="目录操作" :actions="folderActions"
             @select="openDialog({ kind: $event, folder: currentFolder })" />
@@ -686,9 +691,9 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
       <div v-if="folderError" class="library-feedback" role="alert">{{ folderError }} <button type="button" class="secondary" @click="loadFolders">重试</button></div>
       <p v-else-if="foldersLoading && !folders.length" class="library-empty" role="status">正在加载目录…</p>
       <template v-else-if="galleryFolder">
-        <ul class="library-folders third-level-folders" role="list" aria-label="三级目录">
-          <li v-for="folder in thirdLevelFolders" :key="folder.id">
-            <button type="button" :aria-pressed="folder.id === galleryFolder.id" @click="selectThirdLevelFolder(folder.id)">
+        <ul v-if="leafFolders.length" class="library-folders leaf-folder-tabs" role="list" :aria-label="leafDirectoryName">
+          <li v-for="folder in leafFolders" :key="folder.id">
+            <button type="button" :aria-pressed="folder.id === galleryFolder.id" @click="selectFolder(folder.id)">
               {{ folder.name }}
             </button>
           </li>
@@ -701,7 +706,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           <span>共 {{ total }} 张图片</span>
           <template v-if="selected.size">
             <span>已选 {{ selected.size }} 张</span>
-            <button type="button" class="primary compact" @click="emit('createAi', selectedImages, galleryFolder.id)">AI 创作</button>
+            <button v-if="isCreativeMaterials" type="button" class="primary compact" @click="emit('createAi', selectedImages, galleryFolder.id)">AI 创作</button>
             <template v-if="canManageSelection">
               <button type="button" class="secondary compact" @click="openImageAction('move-images', selectedImages)">批量移动</button>
               <button type="button" class="secondary compact" @click="openImageAction('copy-images', selectedImages)">批量复制</button>
@@ -715,8 +720,8 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
                 <option v-for="creator in creators" :key="creator.id" :value="creator.id">{{ creator.name }}</option>
               </select>
             </label>
-            <CreativeActionMenu v-if="canManageFolders && currentFolder?.depth === 2" :key="galleryFolder.id"
-              label="三级目录操作" :actions="subfolderActions"
+            <CreativeActionMenu v-if="canManageFolders && currentFolder?.depth === leafParentDepth" :key="galleryFolder.id"
+              :label="`${leafDirectoryName}操作`" :actions="subfolderActions"
               @select="openDialog({ kind: $event, folder: galleryFolder })" />
           </div>
         </div>
@@ -724,7 +729,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
         <div v-if="galleryError" class="library-feedback" role="alert">{{ galleryError }} <button type="button" class="secondary" @click="loadGallery">重试</button></div>
         <p v-else-if="galleryLoading" class="library-empty" role="status">正在加载图片…</p>
         <p v-else-if="!images.length" class="library-empty">{{ creatorId === null ? '当前目录暂无图片。' : '当前创建人暂无图片。' }}</p>
-        <ul v-else class="gallery-grid" role="list" aria-label="创作素材图片">
+        <ul v-else class="gallery-grid" role="list" :aria-label="`${label}图片`">
           <li v-for="image in images" :key="image.id" class="gallery-card" :class="{ 'image-selected': selected.has(image.id) }">
             <button type="button" class="card-select" :aria-label="`选择 ${image.name}`" :aria-pressed="selected.has(image.id)"
               @click="toggleImageSelection(image.id)">
@@ -749,7 +754,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           :busy="galleryLoading || !!galleryError" aria-label="图片分页" @change-page="page = $event" @update:page-size="changePageSize" />
       </template>
       <template v-else>
-        <p v-if="!hasLeaf" class="library-notice">{{ canManageFolders ? '请创建到三级目录，即可导入图片。' : '还没有三级目录，请联系创作管理人员创建。' }}</p>
+        <p v-if="!hasLeaf" class="library-notice">{{ canManageFolders ? `请创建到${leafDirectoryName}，即可导入图片。` : `还没有${leafDirectoryName}，请联系创作管理人员创建。` }}</p>
         <ul v-if="children.length" class="library-folders">
           <li v-for="folder in children" :key="folder.id">
             <button type="button" @click="browse(folder.id)">
@@ -781,7 +786,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
         <template v-if="dialog.kind === 'copy-images'">
           <p>已选择 {{ dialog.images.length }} 张图片</p>
           <CreativeFolderMultiPicker v-if="!showingCopyResults" v-model="destinationIds" :folders="folders" :current-id="dialog.sourceId"
-            :exclude-id="dialog.sourceId" :disabled="busy" />
+            :exclude-id="dialog.sourceId" :leaf-depth="leafDepth" :disabled="busy" />
           <p v-if="checkingCopy" class="move-check-feedback" role="status">正在检查目标目录中的重复图片…</p>
           <p v-else-if="copyCheckFailed && !showingCopyResults" class="move-check-feedback" role="status">部分目录暂未完成查重，复制时会自动跳过重复图片。</p>
           <ul v-if="destinationIds.length" class="library-transfers" aria-label="复制目录及结果">
@@ -816,7 +821,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           </ul>
         </template>
         <template v-if="dialog.kind === 'import'">
-          <CreativeFolderMultiPicker v-if="!showingImportResults" v-model="destinationIds" :folders="folders" :current-id="galleryFolderId ?? currentId" :disabled="busy" />
+          <CreativeFolderMultiPicker v-if="!showingImportResults" v-model="destinationIds" :folders="folders" :current-id="galleryFolderId ?? currentId" :leaf-depth="leafDepth" :disabled="busy" />
           <p v-else-if="destinationIds.length === 1">目标目录 {{ folderLabel(destinationIds[0]) }}</p>
           <label v-if="!showingImportResults" class="library-file-field">选择图片 <small>JPG、PNG、WebP，单张最大 3 MB</small>
             <input type="file" accept="image/jpeg,image/png,image/webp" multiple :disabled="busy || readingFiles" @change="addFiles" />
@@ -847,7 +852,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           </ul>
         </template>
         <p v-if="dialog.kind === 'delete-folder'">确认删除目录「{{ dialog.folder.name }}」？仅空目录可删除。</p>
-        <p v-if="dialog.kind === 'delete-images'">确认从创作素材移除选中的 {{ dialog.ids.length }} 张图片？</p>
+        <p v-if="dialog.kind === 'delete-images'">确认从{{ label }}移除选中的 {{ dialog.ids.length }} 张图片？</p>
         <p v-if="dialogError" class="library-feedback" role="alert">{{ dialogError }}</p>
         <footer class="library-dialog-footer">
           <div v-if="dialog.kind === 'import' && showingImportResults" class="import-counts" role="status">
@@ -926,10 +931,10 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
 .library-folders button { display:flex; align-items:center; gap:9px; width:100%; min-height:49px; padding:10px; text-align:left; border:1px solid var(--erp-border); border-radius:9px; background:#fff; color:var(--erp-text); cursor:pointer; }
 .library-folders button:hover { background:var(--erp-surface-subtle); border-color:var(--erp-control-border); }
 .library-folders button span:nth-child(2) { flex:1; overflow-wrap:anywhere; }
-.third-level-folders { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:14px; border-bottom:1px solid var(--erp-border); }
-.third-level-folders li { min-width:0; max-width:100%; }
-.third-level-folders button { display:block; min-height:36px; padding:7px 12px; overflow-wrap:anywhere; }
-.third-level-folders button[aria-pressed='true'] { border-color:var(--erp-primary); background:var(--erp-primary-soft); color:var(--erp-primary-hover); font-weight:700; }
+.leaf-folder-tabs { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:14px; border-bottom:1px solid var(--erp-border); }
+.leaf-folder-tabs li { min-width:0; max-width:100%; }
+.leaf-folder-tabs button { display:block; min-height:36px; padding:7px 12px; overflow-wrap:anywhere; }
+.leaf-folder-tabs button[aria-pressed='true'] { border-color:var(--erp-primary); background:var(--erp-primary-soft); color:var(--erp-primary-hover); font-weight:700; }
 .folder-icon { position:relative; flex:0 0 20px; height:14px; margin-top:4px; border:1.5px solid var(--erp-primary); border-radius:3px; }
 .folder-icon::before { content:''; position:absolute; top:-5px; left:-1.5px; width:9px; height:4px; border:1.5px solid var(--erp-primary); border-bottom:0; border-radius:3px 3px 0 0; }
 .gallery-toolbar { gap:12px; margin:14px 0 10px; }
@@ -957,7 +962,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
 .card-info { display:grid; gap:2px; width:100%; padding:6px 8px; font-size:13px; }
 .card-info > strong,.card-info > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .card-info > small { color:var(--erp-muted); font-size:12px; }
-.card-preview:focus-visible,.third-level-folders button:focus-visible,.card-select:focus-visible {
+.card-preview:focus-visible,.leaf-folder-tabs button:focus-visible,.card-select:focus-visible {
   outline:2px solid var(--erp-primary); outline-offset:2px;
 }
 .library-dialog { width:min(640px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }

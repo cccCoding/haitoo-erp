@@ -9,11 +9,39 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
 
 from app.db_migrate import upgrade_database
-from app.models import PodTask, ProductDraft, TaskStatus
+from app.models import CreativeMaterialImage, CreativeTask, ImageFile, PodTask, ProductDraft, TaskStatus
 from app.schema_version import alembic_config, assert_schema_current, schema_heads
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_creative_libraries_preserve_existing_folders_images_and_tasks(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261129_93")
+            connection.execute(text(
+                "INSERT INTO creative_material_folders (id, company_id, parent_id, depth, name) "
+                "VALUES (10, 1, NULL, 1, '花纹'), (11, 1, 10, 2, '花卉'), (12, 1, 11, 3, '玫瑰')"
+            ))
+            connection.execute(ImageFile.__table__.insert().values(
+                id=20, company_id=1, object_key="old.png", url="https://img.example/old.png",
+                mime_type="image/png", size_bytes=24))
+            connection.execute(CreativeMaterialImage.__table__.insert().values(
+                id=21, company_id=1, folder_id=12, image_file_id=20, name="旧图片", created_by=1))
+            connection.execute(CreativeTask.__table__.insert().values(
+                id=22, company_id=1, folder_id=12, name="旧任务", original_folder_path="花纹 / 花卉 / 玫瑰",
+                target_count=1, created_by=1))
+
+            command.upgrade(config, "20261201_94")
+            rows = connection.execute(text(
+                "SELECT id, parent_id, depth, library FROM creative_material_folders ORDER BY id"
+            )).all()
+            self.assertEqual(rows, [(10, None, 1, "materials"), (11, 10, 2, "materials"), (12, 11, 3, "materials")])
+            self.assertEqual(connection.execute(text(
+                "SELECT folder_id, image_file_id FROM creative_material_images WHERE id=21")).one(), (12, 20))
+            self.assertEqual(connection.execute(text("SELECT folder_id FROM creative_tasks WHERE id=22")).scalar_one(), 12)
+            command.downgrade(config, "20261129_93")
+            self.assertNotIn("library", {column["name"] for column in inspect(connection).get_columns("creative_material_folders")})
+
     def test_matrix_diagnostics_migration_preserves_legacy_history(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)

@@ -1,7 +1,7 @@
-"""Three-level company folders and image placements in creative resources."""
+"""Company folders and image placements in creative resources."""
 
 from collections import Counter
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, PositiveInt, StringConstraints, Field, model_validator
@@ -22,6 +22,11 @@ ImageDigest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 CREATIVE_EMPLOYEE_ROLES = (Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER)
 MaterialRoles = require_roles(Role.COMPANY_ADMIN, *CREATIVE_EMPLOYEE_ROLES)
 MAX_IMAGE_PAGE_SIZE = 1000
+CreativeLibrary = Literal["materials", "models", "backgrounds", "poses"]
+
+
+def library_depth(library: CreativeLibrary) -> int:
+    return 3 if library == "materials" else 2
 
 
 class FolderCreate(BaseModel):
@@ -109,19 +114,22 @@ def grant_creative_management(member_id: int, payload: CreativeManagementGrant,
     return {"id": member_id, "creative_admin": payload.enabled}
 
 
-def get_folder(db: Session, company_id: int, folder_id: int, *, leaf: bool = False) -> CreativeMaterialFolder:
+def get_folder(db: Session, company_id: int, folder_id: int, *,
+               library: CreativeLibrary = "materials", leaf: bool = False) -> CreativeMaterialFolder:
     folder = db.scalar(select(CreativeMaterialFolder).where(
-        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.id == folder_id))
+        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.library == library,
+        CreativeMaterialFolder.id == folder_id))
     if folder is None:
         raise HTTPException(404, "目录不存在")
-    if leaf and folder.depth != 3:
-        raise HTTPException(422, "请选择三级目录")
+    if leaf and folder.depth != library_depth(library):
+        raise HTTPException(422, "请选择三级目录" if library == "materials" else "请选择二级目录")
     return folder
 
 
 def check_folder_name(db: Session, folder: CreativeMaterialFolder):
     siblings = select(CreativeMaterialFolder.id, CreativeMaterialFolder.name).where(
         CreativeMaterialFolder.company_id == folder.company_id,
+        CreativeMaterialFolder.library == folder.library,
         CreativeMaterialFolder.parent_id == folder.parent_id)
     if any(identity != folder.id and name.casefold() == folder.name.casefold()
            for identity, name in db.execute(siblings)):
@@ -133,22 +141,26 @@ def folder_data(folder: CreativeMaterialFolder) -> dict:
 
 
 @router.get("/folders")
-def list_folders(user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def list_folders(user: User = Depends(company_employee), db: Session = Depends(get_db),
+                 library: CreativeLibrary = "materials"):
     folders = db.scalars(select(CreativeMaterialFolder).where(
-        CreativeMaterialFolder.company_id == user.company_id).order_by(CreativeMaterialFolder.id))
+        CreativeMaterialFolder.company_id == user.company_id, CreativeMaterialFolder.library == library
+    ).order_by(CreativeMaterialFolder.id))
     return {"items": [folder_data(folder) for folder in folders]}
 
 
 @router.post("/folders", status_code=201)
-def create_folder(payload: FolderCreate, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def create_folder(payload: FolderCreate, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                  library: CreativeLibrary = "materials"):
     company_id = user.company_id
     lock_company(db, company_id)
     require_creative_manager(user)
-    parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
+    parent = get_folder(db, company_id, payload.parent_id, library=library) if payload.parent_id is not None else None
     depth = parent.depth + 1 if parent else 1
-    if depth > 3:
-        raise HTTPException(422, "目录最多支持三级")
-    folder = CreativeMaterialFolder(company_id=company_id, parent_id=payload.parent_id, depth=depth, name=payload.name)
+    if depth > library_depth(library):
+        raise HTTPException(422, "目录最多支持三级" if library == "materials" else "目录最多支持二级")
+    folder = CreativeMaterialFolder(company_id=company_id, library=library, parent_id=payload.parent_id,
+                                    depth=depth, name=payload.name)
     check_folder_name(db, folder)
     db.add(folder)
     db.flush()
@@ -158,13 +170,14 @@ def create_folder(payload: FolderCreate, user: User = Depends(company_employee),
 
 
 @router.patch("/folders/{folder_id}")
-def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(company_employee),
+                  db: Session = Depends(get_db), library: CreativeLibrary = "materials"):
     company_id = user.company_id
     lock_company(db, company_id)
     require_creative_manager(user)
-    folder = get_folder(db, company_id, folder_id)
+    folder = get_folder(db, company_id, folder_id, library=library)
     if "parent_id" in payload.model_fields_set:
-        parent = get_folder(db, company_id, payload.parent_id) if payload.parent_id is not None else None
+        parent = get_folder(db, company_id, payload.parent_id, library=library) if payload.parent_id is not None else None
         if (parent.depth + 1 if parent else 1) != folder.depth:
             raise HTTPException(422, "移动后必须保持目录原有层级")
         folder.parent_id = payload.parent_id
@@ -177,20 +190,21 @@ def update_folder(folder_id: int, payload: FolderUpdate, user: User = Depends(co
 
 
 @router.delete("/folders/{folder_id}")
-def delete_folder(folder_id: int, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def delete_folder(folder_id: int, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                  library: CreativeLibrary = "materials"):
     from .creative_tasks import folder_has_open_tasks
 
     company_id = user.company_id
     lock_company(db, company_id)
     require_creative_manager(user)
-    folder = get_folder(db, company_id, folder_id)
+    folder = get_folder(db, company_id, folder_id, library=library)
     has_children = db.scalar(select(CreativeMaterialFolder.id).where(
         CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.parent_id == folder_id).limit(1))
     has_images = db.scalar(select(CreativeMaterialImage.id).where(
         CreativeMaterialImage.company_id == company_id, CreativeMaterialImage.folder_id == folder_id).limit(1))
     if has_children or has_images:
         raise HTTPException(409, "只能删除空目录，请先整理子目录或图片")
-    if folder_has_open_tasks(db, company_id, folder_id):
+    if library == "materials" and folder_has_open_tasks(db, company_id, folder_id):
         raise HTTPException(409, "该目录仍有关联的未完成创作任务，达标后可删除")
     db.delete(folder)
     db.commit()
@@ -201,8 +215,9 @@ def delete_folder(folder_id: int, user: User = Depends(company_employee), db: Se
 def list_images(folder_id: PositiveInt, page: int = Query(1, ge=1, le=100_000),
                 page_size: int = Query(48, ge=1, le=MAX_IMAGE_PAGE_SIZE),
                 creator_id: Annotated[int | None, Query(ge=1)] = None,
-                user: User = Depends(company_employee), db: Session = Depends(get_db)):
-    get_folder(db, user.company_id, folder_id, leaf=True)
+                user: User = Depends(company_employee), db: Session = Depends(get_db),
+                library: CreativeLibrary = "materials"):
+    get_folder(db, user.company_id, folder_id, library=library, leaf=True)
     gallery = (select(CreativeMaterialImage, ImageFile.url, User.name)
                .select_from(CreativeMaterialImage)
                .join(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id,
@@ -229,9 +244,9 @@ def list_images(folder_id: PositiveInt, page: int = Query(1, ge=1, le=100_000),
 
 @router.post("/images/check-duplicates")
 def check_image_duplicates(payload: ImageDuplicateCheck, user: User = Depends(company_employee),
-                           db: Session = Depends(get_db)):
+                           db: Session = Depends(get_db), library: CreativeLibrary = "materials"):
     company_id = user.company_id
-    get_folder(db, company_id, payload.folder_id, leaf=True)
+    get_folder(db, company_id, payload.folder_id, library=library, leaf=True)
     matches = db.scalars(select(ImageFile.sha256).join(
         CreativeMaterialImage, ImageFile.id == CreativeMaterialImage.image_file_id,
     ).where(ImageFile.company_id == company_id, CreativeMaterialImage.company_id == company_id,
@@ -240,13 +255,14 @@ def check_image_duplicates(payload: ImageDuplicateCheck, user: User = Depends(co
 
 
 @router.post("/images")
-def import_image(payload: ImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def import_image(payload: ImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                 library: CreativeLibrary = "materials"):
     company_id, user_id = user.company_id, user.id
-    get_folder(db, company_id, payload.folder_id, leaf=True)
+    get_folder(db, company_id, payload.folder_id, library=library, leaf=True)
     # 上传登记可能访问 R2 并提交事务。目录校验与归档在之后重新获取公司锁。
     image_file_id = finish_creative_upload(db, user, payload)
     lock_company(db, company_id)
-    get_folder(db, company_id, payload.folder_id, leaf=True)
+    get_folder(db, company_id, payload.folder_id, library=library, leaf=True)
     result = place_imported_image(db, company_id, payload.folder_id, image_file_id, payload.name, user_id)
     db.commit()
     return result
@@ -274,22 +290,24 @@ def place_imported_image(db: Session, company_id: int, folder_id: int, image_fil
     return {"id": image.id, "outcome": "created"}
 
 
-def available_import_folders(db: Session, company_id: int, folder_ids: list[int]) -> set[int]:
+def available_import_folders(db: Session, company_id: int, folder_ids: list[int], library: CreativeLibrary) -> set[int]:
     return set(db.scalars(select(CreativeMaterialFolder.id).where(
-        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.depth == 3,
+        CreativeMaterialFolder.company_id == company_id, CreativeMaterialFolder.library == library,
+        CreativeMaterialFolder.depth == library_depth(library),
         CreativeMaterialFolder.id.in_(folder_ids))))
 
 
 @router.post("/images/import-to-folders")
-def import_to_folders(payload: MultiImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def import_to_folders(payload: MultiImageImport, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                      library: CreativeLibrary = "materials"):
     company_id, user_id = user.company_id, user.id
     folder_ids = list(dict.fromkeys(payload.folder_ids))
     unavailable = {"outcome": "error", "error": "目标目录已不可用"}
-    if not available_import_folders(db, company_id, folder_ids):
+    if not available_import_folders(db, company_id, folder_ids, library):
         return {"results": dict.fromkeys(folder_ids, unavailable)}
     image_file_id = finish_creative_upload(db, user, payload)
     lock_company(db, company_id)
-    available = available_import_folders(db, company_id, folder_ids)
+    available = available_import_folders(db, company_id, folder_ids, library)
     results = {}
     for folder_id in folder_ids:
         results[folder_id] = (place_imported_image(db, company_id, folder_id, image_file_id, payload.name, user_id)
@@ -302,10 +320,14 @@ def can_manage_image(user: User, image: CreativeMaterialImage) -> bool:
     return user.role == Role.COMPANY_ADMIN or image.created_by == user.id
 
 
-def selected_images(db: Session, user: User, image_ids: list[int]) -> list[CreativeMaterialImage]:
+def selected_images(db: Session, user: User, image_ids: list[int], library: CreativeLibrary) -> list[CreativeMaterialImage]:
     ids = list(dict.fromkeys(image_ids))
-    images = {image.id: image for image in db.scalars(select(CreativeMaterialImage).where(
-        CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.id.in_(ids)))}
+    query = select(CreativeMaterialImage).join(CreativeMaterialFolder, and_(
+        CreativeMaterialFolder.id == CreativeMaterialImage.folder_id,
+        CreativeMaterialFolder.company_id == CreativeMaterialImage.company_id,
+    )).where(CreativeMaterialImage.company_id == user.company_id, CreativeMaterialImage.id.in_(ids),
+             CreativeMaterialFolder.library == library, CreativeMaterialFolder.depth == library_depth(library))
+    images = {image.id: image for image in db.scalars(query)}
     if len(images) != len(ids):
         raise HTTPException(404, "部分图片已不存在")
     if any(not can_manage_image(user, image) for image in images.values()):
@@ -331,17 +353,19 @@ def image_move_statuses(db: Session, company_id: int, folder_id: int, images: li
 
 
 @router.post("/images/check-move")
-def check_image_move(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db)):
-    images = selected_images(db, user, payload.image_ids)
-    get_folder(db, user.company_id, payload.folder_id, leaf=True)
+def check_image_move(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                     library: CreativeLibrary = "materials"):
+    images = selected_images(db, user, payload.image_ids, library)
+    get_folder(db, user.company_id, payload.folder_id, library=library, leaf=True)
     return {"statuses": image_move_statuses(db, user.company_id, payload.folder_id, images)}
 
 
 @router.patch("/images")
-def move_images(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def move_images(payload: ImageMove, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                library: CreativeLibrary = "materials"):
     lock_company(db, user.company_id)
-    images = selected_images(db, user, payload.image_ids)
-    get_folder(db, user.company_id, payload.folder_id, leaf=True)
+    images = selected_images(db, user, payload.image_ids, library)
+    get_folder(db, user.company_id, payload.folder_id, library=library, leaf=True)
     statuses = image_move_statuses(db, user.company_id, payload.folder_id, images)
     if "duplicate" in statuses.values():
         raise HTTPException(409, "移动的图片存在重复内容，请调整选择或目标目录")
@@ -353,15 +377,17 @@ def move_images(payload: ImageMove, user: User = Depends(company_employee), db: 
 
 
 @router.post("/images/copy")
-def copy_images(payload: ImageCopy, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def copy_images(payload: ImageCopy, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                library: CreativeLibrary = "materials"):
     if payload.source_folder_id == payload.folder_id:
         raise HTTPException(422, "请选择其他目录")
     company_id = user.company_id
     lock_company(db, company_id)
-    images = selected_images(db, user, payload.image_ids)
+    images = selected_images(db, user, payload.image_ids, library)
+    get_folder(db, company_id, payload.source_folder_id, library=library, leaf=True)
     if any(image.folder_id != payload.source_folder_id for image in images):
         raise HTTPException(409, "部分图片已移出原目录，请重新选择图片")
-    get_folder(db, company_id, payload.folder_id, leaf=True)
+    get_folder(db, company_id, payload.folder_id, library=library, leaf=True)
     statuses = image_move_statuses(db, company_id, payload.folder_id, images)
     copies = [CreativeMaterialImage(company_id=company_id, folder_id=payload.folder_id,
                                      image_file_id=image.image_file_id, name=image.name, created_by=user.id)
@@ -372,9 +398,10 @@ def copy_images(payload: ImageCopy, user: User = Depends(company_employee), db: 
 
 
 @router.post("/images/batch-delete")
-def delete_images(payload: ImageSelection, user: User = Depends(company_employee), db: Session = Depends(get_db)):
+def delete_images(payload: ImageSelection, user: User = Depends(company_employee), db: Session = Depends(get_db),
+                  library: CreativeLibrary = "materials"):
     lock_company(db, user.company_id)
-    images = selected_images(db, user, payload.image_ids)
+    images = selected_images(db, user, payload.image_ids, library)
     for image in images:
         db.delete(image)
     db.commit()

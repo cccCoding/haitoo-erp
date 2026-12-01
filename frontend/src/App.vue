@@ -563,12 +563,20 @@ watch(token, () => {
 }, { flush: 'sync' })
 const personalWhiteImages = ref<any[]>([]), personalPrompts = ref<any[]>([]), selectedWhiteImageId = ref<number | null>(null), personalResourcesLoading = ref(false)
 const resourceTabs = [
-  { id: 'white-images', label: '白底图' }, { id: 'prompts', label: '创作要求' },
-  { id: 'styles', label: '风格分组' }, { id: 'creative-materials', label: '创作素材' },
+  { id: 'prompts', label: '创作要求' }, { id: 'white-images', label: '白底图' },
+  { id: 'model-library', label: '人模库', library: 'models' },
+  { id: 'background-library', label: '背景库', library: 'backgrounds' },
+  { id: 'pose-library', label: '姿势库', library: 'poses' },
+  { id: 'styles', label: '效果图分类' },
+  { id: 'creative-materials', label: '创作素材', library: 'materials' },
   { id: 'creative-tasks', label: '创作任务' },
 ] as const
 type ResourceTab = typeof resourceTabs[number]['id']
 const personalResourceTab = ref<ResourceTab>('white-images'), managedResourceUserId = ref<number | null>(null), managedWhiteImages = ref<any[]>([]), managedPrompts = ref<any[]>([]), personalResourceSaving = ref(false)
+const activeCreativeLibrary = computed(() => {
+  const tab = resourceTabs.find(item => item.id === personalResourceTab.value)
+  return tab && 'library' in tab ? tab : undefined
+})
 const editingWhiteImage = ref<any>(null), whiteImageForm = ref({ template_id: null as number | null, name: '', file: null as File | null })
 const editingPersonalPrompt = ref<any>(null), personalPromptForm = ref({ template_id: null as number | null, name: '', content: '' })
 const resourceEditorType = ref<'white-images' | 'prompts' | null>(null), resourceEditorError = ref(''), resourceEditorUserId = ref<number | null>(null)
@@ -1951,6 +1959,7 @@ function setResourceTab(tab:ResourceTab) {
   void router.replace({name:'creative-resources',query})
 }
 const requestedCreativeMaterialFolderId = computed(() => {
+  if (personalResourceTab.value !== 'creative-materials') return null
   const folderId = Number(route.query.folder)
   return typeof route.query.folder === 'string' && Number.isSafeInteger(folderId) && folderId > 0 ? folderId : null
 })
@@ -3349,7 +3358,7 @@ onUnmounted(() => {
       </section>
       <section v-else-if="page==='creative-resources'" class="page creative-resources-page">
       <div class="material-usage-tabs" role="tablist" aria-label="创作资源类型"><button v-for="tab in resourceTabs" :key="tab.id" type="button" role="tab" :aria-selected="personalResourceTab===tab.id" :class="{active:personalResourceTab===tab.id}" @click="setResourceTab(tab.id)">{{tab.label}}</button></div>
-      <CreativeMaterials v-if="personalResourceTab==='creative-materials'" :key="`materials-${user?.id}-${requestedCreativeMaterialFolderId}`" :api="api" :token="token" :can-manage-folders="canManageCreative" :image-url="imageUrl" :initial-folder-id="requestedCreativeMaterialFolderId" @preview="openImagePreview" @create-ai="createAiFromMaterials" @notice="showToast" @unauthorized="logout" />
+      <CreativeMaterials v-if="activeCreativeLibrary" :key="`${activeCreativeLibrary.library}-${user?.id}-${requestedCreativeMaterialFolderId}`" :library="activeCreativeLibrary.library" :label="activeCreativeLibrary.label" :api="api" :token="token" :can-manage-folders="canManageCreative" :image-url="imageUrl" :initial-folder-id="requestedCreativeMaterialFolderId" @preview="openImagePreview" @create-ai="createAiFromMaterials" @notice="showToast" @unauthorized="logout" />
       <CreativeTasks v-else-if="personalResourceTab==='creative-tasks'" :key="user?.id" :api="api" :token="token" :can-create="canManageCreative" @open-folder="openCreativeTaskFolder" @notice="showToast" @unauthorized="logout" />
       <template v-else>
       <div class="creative-resource-filters">
@@ -3359,7 +3368,7 @@ onUnmounted(() => {
         <label>搜索<input v-model="resourceQuery" :placeholder="personalResourceTab==='styles' ? '搜索风格名称' : '搜索名称'"/></label>
         <div class="creative-resource-filter-actions">
           <button type="button" class="secondary" :disabled="resourceSearchBusy" @click="searchCreativeResources">搜索</button>
-          <button v-if="personalResourceTab!=='styles'" type="button" class="primary" :aria-label="personalResourceTab==='white-images' ? '新增白底图' : '新增创作要求'" :disabled="resourceSearchBusy" @click="openResourceEditor(personalResourceTab)">新增</button>
+          <button v-if="personalResourceTab==='white-images' || personalResourceTab==='prompts'" type="button" class="primary" :aria-label="personalResourceTab==='white-images' ? '新增白底图' : '新增创作要求'" :disabled="resourceSearchBusy" @click="openResourceEditor(personalResourceTab)">新增</button>
         </div>
       </div>
       <p v-if="managedResourcesLoading && personalResourceTab!=='styles'" role="status">正在加载创作资源…</p>

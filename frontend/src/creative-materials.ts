@@ -1,3 +1,5 @@
+export type CreativeLibrary = 'materials' | 'models' | 'backgrounds' | 'poses'
+
 export interface CreativeFolder {
   id: number
   parent_id: number | null

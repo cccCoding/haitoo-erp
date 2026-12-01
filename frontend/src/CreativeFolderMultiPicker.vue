@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import { folderPath, type CreativeFolder } from './creative-materials'
 
-const props = defineProps<{ folders: CreativeFolder[]; currentId?: number | null; excludeId?: number; disabled?: boolean }>()
+const props = defineProps<{ folders: CreativeFolder[]; leafDepth: 2 | 3; currentId?: number | null; excludeId?: number; disabled?: boolean }>()
 const selected = defineModel<number[]>({ required: true })
 const search = ref('')
 const byId = computed(() => new Map(props.folders.map(folder => [folder.id, folder])))
@@ -11,7 +11,9 @@ const showingSelected = ref(false)
 const selectedToggle = ref<HTMLButtonElement | null>(null)
 const selectedList = ref<HTMLUListElement | null>(null)
 const pickerId = useId()
-const expanded = ref(new Set(folderPath(byId.value, props.currentId ?? null).filter(folder => folder.depth < 3).map(folder => folder.id)))
+const leafDirectoryName = computed(() => props.leafDepth === 3 ? '三级目录' : '二级目录')
+const expanded = ref(new Set(folderPath(byId.value, props.currentId ?? null)
+  .filter(folder => folder.depth < props.leafDepth).map(folder => folder.id)))
 const collapsedSearch = ref(new Set<number>())
 watch(query, () => { collapsedSearch.value.clear() })
 
@@ -34,9 +36,11 @@ const tree = computed(() => {
   const checked = new Set(selected.value)
   const children = childrenByParent.value
   return (children.get(null) ?? []).map(root => {
-    const groups = (children.get(root.id) ?? []).map(group => {
-      const leaves = (children.get(group.id) ?? []).filter(folder => folder.depth === 3)
-      const matching = leaves.filter(leaf => normalizeSearch(`${root.name}/${group.name}/${leaf.name}`).includes(query.value))
+    const parents = props.leafDepth === 2 ? [root] : children.get(root.id) ?? []
+    const groups = parents.map(group => {
+      const leaves = (children.get(group.id) ?? []).filter(folder => folder.depth === props.leafDepth)
+      const prefix = group.id === root.id ? root.name : `${root.name}/${group.name}`
+      const matching = leaves.filter(leaf => normalizeSearch(`${prefix}/${leaf.name}`).includes(query.value))
       return {
         folder: group,
         leaves: matching,
@@ -93,7 +97,7 @@ async function removeSelection(id: number) {
 <template>
   <fieldset class="folder-multi-picker" :disabled="disabled">
     <legend>
-      目标三级目录
+      目标{{ leafDirectoryName }}
       <button ref="selectedToggle" type="button" class="selected-toggle" :disabled="disabled" :aria-expanded="showingSelected"
         :aria-controls="`${pickerId}-selected`" @click="showingSelected = !showingSelected">
         已选 {{ selected.length }} 个 <span class="folder-chevron" aria-hidden="true"></span>
@@ -127,7 +131,7 @@ async function removeSelection(id: number) {
         </div>
         <div v-if="isExpanded(root.folder.id)" :id="`${pickerId}-${root.folder.id}`" class="folder-groups">
           <div v-for="group in root.groups" :key="group.folder.id" class="folder-group">
-            <div class="folder-branch-row">
+            <div v-if="group.folder.id !== root.folder.id" class="folder-branch-row">
               <button type="button" class="folder-branch" :aria-expanded="isExpanded(group.folder.id)"
                 :aria-controls="isExpanded(group.folder.id) ? `${pickerId}-${group.folder.id}` : undefined" @click="toggleBranch(group.folder.id)">
                 <span class="folder-chevron" aria-hidden="true"></span>
@@ -141,7 +145,9 @@ async function removeSelection(id: number) {
                   :aria-label="`${clearLabel} ${root.folder.name} / ${group.folder.name}`" @click="clearBranch(group.ids)">{{ clearLabel }}</button>
               </div>
             </div>
-            <div v-if="isExpanded(group.folder.id)" :id="`${pickerId}-${group.folder.id}`" class="folder-leaves" role="group" :aria-label="group.folder.name">
+            <div v-if="group.folder.id === root.folder.id || isExpanded(group.folder.id)"
+              :id="group.folder.id !== root.folder.id ? `${pickerId}-${group.folder.id}` : undefined"
+              class="folder-leaves" role="group" :aria-label="group.folder.name">
               <label v-for="folder in group.leaves" :key="folder.id">
                 <input v-model="selected" type="checkbox" :value="folder.id" /> {{ folder.name }}
               </label>
@@ -149,7 +155,7 @@ async function removeSelection(id: number) {
           </div>
         </div>
       </div>
-      <p v-if="!tree.length" class="folder-empty" role="status">{{ query ? '未找到匹配的目录' : '暂无可选的三级目录' }}</p>
+      <p v-if="!tree.length" class="folder-empty" role="status">{{ query ? '未找到匹配的目录' : `暂无可选的${leafDirectoryName}` }}</p>
     </div>
   </fieldset>
 </template>

@@ -65,8 +65,8 @@ class CreativeMaterialsTests(unittest.TestCase):
     def request(self, method, path, uid=1, **kwargs):
         return self.client.request(method, path, headers={"Authorization": f"Bearer {self.tokens[uid]}"}, **kwargs)
 
-    def folder(self, name, parent_id=None, uid=1):
-        response = self.request("POST", FOLDERS, uid, json={"name": name, "parent_id": parent_id})
+    def folder(self, name, parent_id=None, uid=1, **params):
+        response = self.request("POST", FOLDERS, uid, params=params, json={"name": name, "parent_id": parent_id})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["id"]
 
@@ -170,8 +170,9 @@ class CreativeMaterialsTests(unittest.TestCase):
         with self.sessions() as db:
             return file_ticket(db.get(User, uid), db.get(ImageFile, file_id))
 
-    def import_file(self, folder, file_id, uid=2, name="图片.png"):
-        return self.request("POST", IMAGES, uid, json={"folder_id": folder, "name": name, "file_token": self.ticket(file_id, uid)})
+    def import_file(self, folder, file_id, uid=2, name="图片.png", **params):
+        return self.request("POST", IMAGES, uid, params=params,
+                            json={"folder_id": folder, "name": name, "file_token": self.ticket(file_id, uid)})
 
     def images(self, folder, uid=1, **params):
         result = self.request("GET", IMAGES, uid, params={"folder_id": folder, **params})
@@ -266,6 +267,79 @@ class CreativeMaterialsTests(unittest.TestCase):
         self.assertEqual(self.import_file(self.source, foreign_file).status_code, 400)
         self.assertEqual(self.images(self.source, 2)["items"][0]["can_manage"], True)
         self.assertEqual(self.images(self.source, 4)["items"][0]["can_manage"], False)
+
+    def test_reference_libraries_have_two_independent_levels(self):
+        for library in ("models", "backgrounds", "poses"):
+            with self.subTest(library=library):
+                scope = {"library": library}
+                self.assertEqual(self.request("GET", FOLDERS, params=scope).json()["items"], [])
+                self.assertEqual(self.request("POST", FOLDERS, 2, params=scope, json={"name": "花纹"}).status_code, 403)
+                root = self.folder("花纹", **scope)
+                leaf = self.folder("花卉", root, **scope)
+                self.assertEqual(self.request("POST", FOLDERS, params=scope,
+                                              json={"name": "三级", "parent_id": leaf}).status_code, 422)
+                self.assertEqual(self.request("POST", FOLDERS, params=scope,
+                                              json={"name": "跨图库", "parent_id": self.root}).status_code, 404)
+                self.assertEqual(self.request("PATCH", f"{FOLDERS}/{leaf}", params=scope,
+                                              json={"parent_id": self.root}).status_code, 404)
+                self.assertEqual(self.request("DELETE", f"{FOLDERS}/{leaf}").status_code, 404)
+                folders = self.request("GET", FOLDERS, 2, params=scope).json()["items"]
+                self.assertEqual([(item["id"], item["depth"]) for item in folders], [(root, 1), (leaf, 2)])
+                self.assertEqual(self.request("GET", FOLDERS, 7, params=scope).json()["items"], [])
+                self.assertEqual(self.request("GET", IMAGES, 7, params=scope | {"folder_id": leaf}).status_code, 404)
+                self.assertEqual(self.request("POST", "/creative-tasks",
+                                              json={"folder_id": leaf, "target_count": 1, "name": "图库"}).status_code, 404)
+                self.assertEqual(self.import_file(root, self.add_file(), **scope).status_code, 422)
+        self.assertEqual([item["id"] for item in self.request("GET", FOLDERS).json()["items"]],
+                         [self.root, self.branch, self.source, self.destination])
+        self.assertEqual(self.request("GET", FOLDERS, params={"library": "unknown"}).status_code, 422)
+
+    def test_reference_library_image_operations_scope_sources_and_destinations(self):
+        scope = {"library": "models"}
+        root = self.folder("人模", **scope)
+        source = self.folder("正面", root, **scope)
+        target = self.folder("侧面", root, **scope)
+        other_root = self.folder("背景", library="backgrounds")
+        other = self.folder("室内", other_root, library="backgrounds")
+        foreign_root = self.folder("其他公司人模", uid=7, **scope)
+        foreign = self.folder("其他公司目录", foreign_root, uid=7, **scope)
+        sha256 = digest("reference")
+        file_id = self.add_file(sha256=sha256)
+        payload = {"folder_ids": [source, root, other, foreign, self.source], "name": "人模.png",
+                   "file_token": self.ticket(file_id, 2)}
+        path = f"{IMAGES}/import-to-folders"
+        results = self.request("POST", path, 2, params=scope, json=payload).json()["results"]
+        self.assertEqual({int(folder_id): result["outcome"] for folder_id, result in results.items()},
+                         {source: "created", root: "error", other: "error", foreign: "error", self.source: "error"})
+        image = results[str(source)]["id"]
+        self.assertEqual(self.import_file(source, file_id, **scope).json()["outcome"], "duplicate")
+        duplicates = self.request("POST", f"{IMAGES}/check-duplicates", 2, params=scope,
+                                  json={"folder_id": source, "sha256s": [sha256]})
+        self.assertEqual(duplicates.json(), {"duplicate_sha256s": [sha256]})
+        self.assertEqual(self.images(source, 2, **scope)["items"][0]["id"], image)
+        move = {"image_ids": [image], "folder_id": target}
+        copy = move | {"source_folder_id": source}
+        for invalid in (other, foreign, self.source):
+            self.assertEqual(self.request("POST", f"{IMAGES}/check-move", 2, params=scope,
+                                          json=move | {"folder_id": invalid}).status_code, 404)
+            self.assertEqual(self.request("PATCH", IMAGES, 2, params=scope,
+                                          json=move | {"folder_id": invalid}).status_code, 404)
+            self.assertEqual(self.request("POST", f"{IMAGES}/copy", 2, params=scope,
+                                          json=copy | {"source_folder_id": invalid}).status_code, 404)
+            self.assertEqual(self.request("POST", f"{IMAGES}/copy", 2, params=scope,
+                                          json=copy | {"folder_id": invalid}).status_code, 404)
+        deletion = f"{IMAGES}/batch-delete"
+        selection = {"image_ids": [image]}
+        self.assertEqual(self.request("POST", deletion, 2, json=selection).status_code, 404)
+        self.assertEqual(self.request("POST", deletion, 7, params=scope, json=selection).status_code, 404)
+        self.assertEqual(self.request("POST", deletion, 4, params=scope, json=selection).status_code, 403)
+        self.assertEqual(self.request("POST", f"{IMAGES}/copy", 2, params=scope, json=copy).json(),
+                         {"created": 1, "duplicate": 0})
+        copied = self.images(target, **scope)["items"][0]["id"]
+        self.assertEqual(self.request("POST", deletion, params=scope, json={"image_ids": [copied]}).json(), {"count": 1})
+        self.assertEqual(self.request("PATCH", IMAGES, 2, params=scope, json=move).json(), {"count": 1})
+        self.assertEqual(self.images(source, **scope)["total"], 0)
+        self.assertEqual(self.images(target, **scope)["items"][0]["id"], image)
 
     def test_folder_levels_and_moving_preserve_descendants(self):
         root = self.folder("ABC")
