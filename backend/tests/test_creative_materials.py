@@ -179,6 +179,45 @@ class CreativeMaterialsTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return result.json()
 
+    def test_folder_image_counts_roll_up_and_are_scoped_to_company_and_library(self):
+        def assert_counts(total, counts, uid=1, library="materials"):
+            response = self.request("GET", FOLDERS, uid, params={"library": library})
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+            self.assertEqual(payload["total_images"], total)
+            self.assertEqual({item["id"]: item["image_count"] for item in payload["items"]}, counts)
+
+        assert_counts(0, dict.fromkeys([self.root, self.branch, self.source, self.destination], 0))
+        assert_counts(0, {}, uid=7)
+        assert_counts(0, {}, library="poses")
+
+        file_id = self.add_file()
+        image_id = self.import_file(self.source, file_id).json()["id"]
+        self.import_file(self.source, self.add_file(), uid=3).raise_for_status()
+        self.assertEqual(self.images(self.source, creator_id=2, page_size=1)["total"], 1)
+        assert_counts(2, {self.root: 2, self.branch: 2, self.source: 2, self.destination: 0})
+
+        for library in ("models", "backgrounds", "poses"):
+            root = self.folder("参考图", library=library)
+            leaf = self.folder("正面", root, library=library)
+            self.import_file(leaf, file_id, library=library).raise_for_status()
+            foreign_root = self.folder("其他公司", uid=7, library=library)
+            foreign_leaf = self.folder("参考图", foreign_root, uid=7, library=library)
+            self.import_file(foreign_leaf, self.add_file(company_id=2), uid=7, library=library).raise_for_status()
+            assert_counts(1, {root: 1, leaf: 1}, uid=2, library=library)
+            assert_counts(1, {foreign_root: 1, foreign_leaf: 1}, uid=7, library=library)
+
+        other_root = self.folder("另一个根目录")
+        self.request("PATCH", f"{FOLDERS}/{self.branch}", json={"parent_id": other_root}).raise_for_status()
+        self.request("POST", f"{IMAGES}/copy", json={"source_folder_id": self.source,
+                     "folder_id": self.destination, "image_ids": [image_id]}).raise_for_status()
+        assert_counts(3, {self.root: 0, other_root: 3, self.branch: 3, self.source: 2, self.destination: 1})
+
+        copied_id = self.images(self.destination)["items"][0]["id"]
+        self.request("POST", f"{IMAGES}/batch-delete", json={"image_ids": [copied_id]}).raise_for_status()
+        self.request("PATCH", IMAGES, json={"folder_id": self.destination, "image_ids": [image_id]}).raise_for_status()
+        assert_counts(2, {self.root: 0, other_root: 2, self.branch: 2, self.source: 1, self.destination: 1})
+
     def test_image_list_includes_creation_metadata_and_preserves_historical_rows(self):
         image_id = self.import_file(self.source, self.add_file(), uid=2).json()["id"]
         created_at = datetime(2026, 11, 23, 8, 49, 53, tzinfo=timezone.utc)

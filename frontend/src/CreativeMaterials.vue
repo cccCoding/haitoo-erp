@@ -9,6 +9,10 @@ import { folderPath, type CreativeFolder, type CreativeLibrary, type CreativeMat
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 import { imageSha256, runMaterialTransfers, transferItem, type MaterialTransferItem, type TransferResult } from './material-transfer'
 
+interface LibraryFolder extends CreativeFolder {
+  image_count: number
+}
+
 interface ImagePlacement extends CreativeMaterialImage {
   created_by_name?: string | null
   can_manage: boolean
@@ -39,10 +43,11 @@ const isCreativeMaterials = computed(() => props.library === 'materials')
 const leafDepth = computed(() => isCreativeMaterials.value ? 3 : 2)
 const leafParentDepth = computed(() => leafDepth.value - 1)
 const leafDirectoryName = computed(() => isCreativeMaterials.value ? '三级目录' : '二级目录')
-const folders = ref<CreativeFolder[]>([])
+const folders = ref<LibraryFolder[]>([])
+const libraryTotal = ref<number | null>(null)
 const foldersById = computed(() => new Map(folders.value.map(folder => [folder.id, folder])))
 const folderGroups = computed(() => {
-  const groups = new Map<number | null, CreativeFolder[]>()
+  const groups = new Map<number | null, LibraryFolder[]>()
   for (const folder of folders.value) {
     const siblings = groups.get(folder.parent_id)
     if (siblings) siblings.push(folder)
@@ -75,7 +80,7 @@ const galleryFolderId = computed(() => galleryFolder.value?.id ?? null)
 const selectedTreeFolderId = computed(() => galleryFolderId.value ?? currentId.value)
 const hasLeaf = computed(() => folders.value.some(folder => folder.depth === leafDepth.value))
 const treeRows = computed(() => {
-  const rows: CreativeFolder[] = []
+  const rows: LibraryFolder[] = []
   function visit(parentId: number | null) {
     for (const folder of folderGroups.value.get(parentId) ?? []) {
       rows.push(folder)
@@ -108,6 +113,16 @@ let initialFolderId = props.initialFolderId
 let galleryRequest = 0
 let disposed = false
 const collator = new Intl.Collator('zh-CN', { numeric: true })
+const imageCountFormat = new Intl.NumberFormat('zh-CN')
+
+function imageCountText(count: number | null | undefined) {
+  return count == null || folderError.value ? '—' : imageCountFormat.format(count)
+}
+
+function countedDirectoryLabel(name: string, count: number | null | undefined) {
+  const text = imageCountText(count)
+  return text === '—' ? undefined : `${name}，${text} 张图片`
+}
 
 function failure(error: unknown, fallback: string) {
   if (!axios.isAxiosError(error)) return fallback
@@ -121,10 +136,11 @@ async function loadFolders() {
   foldersLoading.value = true
   folderError.value = ''
   try {
-    const { data } = await props.api.get<{ items: CreativeFolder[] }>('/creative-materials/folders', requestConfig.value)
+    const { data } = await props.api.get<{ items: LibraryFolder[]; total_images: number }>('/creative-materials/folders', requestConfig.value)
     if (disposed || request !== foldersRequest) return
     const previousPath = path.value
     folders.value = data.items.sort((a, b) => collator.compare(a.name, b.name) || a.id - b.id)
+    libraryTotal.value = data.total_images ?? null
     if (initialFolderId !== null) {
       if (foldersById.value.get(initialFolderId)?.depth === leafDepth.value) browse(initialFolderId)
       else emit('notice', '任务关联的三级目录已不可用')
@@ -298,7 +314,7 @@ watch(copyTargets, async (folderIds, _, onCleanup) => {
   copyChecks.value = {}
   copyCheckFailed.value = false
   checkingCopy.value = false
-  if (!copyAction.value || !folderIds.length) return
+  if (!copyAction.value || !folderIds.length || showingCopyResults.value) return
   const imageIds = copyAction.value.images.map(image => image.id)
   const controller = new AbortController()
   onCleanup(() => controller.abort())
@@ -519,9 +535,7 @@ async function importFiles(items = pendingImports.value) {
     }
     await runMaterialTransfers(items, () => !disposed)
     if (disposed) return
-    if (items.some(item => Object.values(item.destinations).some(result => result.error === '目标目录已不可用'))) {
-      await loadFolders()
-    }
+    await loadFolders()
     if (galleryFolderId.value !== null && importRunTargets.includes(galleryFolderId.value)) await loadGallery()
   } finally {
     busy.value = false
@@ -565,6 +579,7 @@ async function copyFiles() {
         copyResults.value[folderId] = { created: 0, duplicate: 0, error: failure(error, '复制失败，请重试') }
       }
     }
+    if (!disposed) await loadFolders()
   } finally {
     busy.value = false
   }
@@ -607,10 +622,12 @@ async function saveAction() {
         image_ids: movableImages.value.map(row => row.image.id), folder_id: targetId.value,
       }, config)
       notice.value = `已移动 ${data.count} 张图片${skipped ? `，跳过 ${skipped} 张` : ''}`
+      await loadFolders()
       await loadGallery()
     } else if (action.kind === 'delete-images') {
       await props.api.post('/creative-materials/images/batch-delete', { image_ids: action.ids }, config)
       notice.value = `已删除 ${action.ids.length} 张图片`
+      await loadFolders()
       await loadGallery()
     }
     dialog.value = null
@@ -656,16 +673,26 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
   <section class="creative-library" :aria-label="label">
     <div class="library-sidebar" role="region" aria-label="目录导航">
       <div class="sidebar-heading"><strong>目录</strong><button v-if="canManageFolders && currentFolder" type="button" class="secondary compact" @click="openDialog({ kind: 'create', parent: null })">新建一级</button></div>
-      <button type="button" class="tree-root" :aria-current="currentId === null ? 'location' : undefined" @click="browse(null)">全部目录</button>
       <ul class="folder-tree">
+        <li class="folder-tree-root">
+          <button type="button" class="tree-root" :aria-current="currentId === null ? 'location' : undefined"
+            :aria-label="countedDirectoryLabel('全部目录', libraryTotal)" @click="browse(null)">
+            <span class="tree-name">全部目录</span>
+            <span class="tree-count" aria-hidden="true">{{ imageCountText(libraryTotal) }}</span>
+          </button>
+        </li>
         <li v-for="folder in treeRows" :key="folder.id" :style="{ paddingInlineStart: `${(folder.depth - 1) * 15}px` }">
           <button v-if="folderGroups.get(folder.id)?.length" type="button" class="branch-toggle" :aria-expanded="expanded.has(folder.id)"
             :aria-label="`${expanded.has(folder.id) ? '折叠' : '展开'}${folder.name}`" @click="toggleBranch(folder.id)">{{ expanded.has(folder.id) ? '▾' : '▸' }}</button>
           <span v-else class="branch-spacer"></span>
           <button type="button" class="tree-folder" :title="folder.name"
             :class="{ 'tree-folder-context': currentId === folder.id && selectedTreeFolderId !== folder.id, 'tree-folder-leaf': folder.depth === leafDepth }"
+            :aria-label="countedDirectoryLabel(folder.name, folder.image_count)"
             :aria-current="selectedTreeFolderId === folder.id ? 'location' : undefined"
-            @click="folder.depth === leafDepth ? selectFolder(folder.id) : browse(folder.id, true)">{{ folder.name }}</button>
+            @click="folder.depth === leafDepth ? selectFolder(folder.id) : browse(folder.id, true)">
+            <span class="tree-name">{{ folder.name }}</span>
+            <span class="tree-count" aria-hidden="true">{{ imageCountText(folder.image_count) }}</span>
+          </button>
         </li>
       </ul>
     </div>
@@ -703,7 +730,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
             <input type="checkbox" aria-label="全选本页图片" :checked="allSelected"
               :indeterminate="selected.size > 0 && !allSelected" @change="selectPage" /> 全选
           </label>
-          <span>共 {{ total }} 张图片</span>
+          <span v-if="!galleryLoading && !galleryError">{{ creatorId === null ? `共 ${total} 张图片` : `筛选结果 ${total} 张` }}</span>
           <template v-if="selected.size">
             <span>已选 {{ selected.size }} 张</span>
             <button v-if="isCreativeMaterials" type="button" class="primary compact" @click="emit('createAi', selectedImages, galleryFolder.id)">AI 创作</button>
@@ -907,14 +934,16 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
 .sidebar-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 4px 10px; }
 .compact { padding:5px 9px; font-size:12px; }
 .tree-root,.tree-folder,.branch-toggle,.library-path button { border:0; background:transparent; color:var(--erp-text-secondary); cursor:pointer; text-align:left; }
-.tree-root,.tree-folder { width:100%; padding:8px; border-radius:6px; }
-.tree-folder { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tree-root,.tree-folder { display:flex; align-items:baseline; justify-content:space-between; gap:6px; width:100%; min-width:0; padding:8px; border-radius:6px; }
+.tree-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tree-count { flex:none; color:var(--erp-muted); font-size:12px; font-weight:400; font-variant-numeric:tabular-nums; }
 .tree-root:hover,.tree-folder:hover,.library-path button:hover { background:var(--erp-surface-subtle); }
 .tree-root[aria-current],.tree-folder[aria-current],.tree-folder-context { background:var(--erp-surface-subtle); color:var(--erp-text); font-weight:700; }
 .tree-folder-leaf[aria-current] { background:var(--erp-primary-soft); color:var(--erp-primary-hover); }
 .folder-tree,.library-folders,.gallery-grid,.library-transfers { list-style:none; padding:0; margin:0; }
-.folder-tree { max-height:65vh; overflow:auto; }
+.folder-tree { max-height:calc(65vh + 36px); overflow:auto; }
 .folder-tree li { display:flex; align-items:center; gap:2px; }
+.folder-tree-root { position:sticky; top:0; z-index:1; background:var(--erp-surface); }
 .branch-toggle,.branch-spacer { flex:0 0 22px; padding:5px; text-align:center; }
 .library-content { min-height:260px; padding:16px; }
 .library-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding-bottom:14px; border-bottom:1px solid var(--erp-border); }

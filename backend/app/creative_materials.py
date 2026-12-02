@@ -143,10 +143,23 @@ def folder_data(folder: CreativeMaterialFolder) -> dict:
 @router.get("/folders")
 def list_folders(user: User = Depends(company_employee), db: Session = Depends(get_db),
                  library: CreativeLibrary = "materials"):
-    folders = db.scalars(select(CreativeMaterialFolder).where(
-        CreativeMaterialFolder.company_id == user.company_id, CreativeMaterialFolder.library == library
-    ).order_by(CreativeMaterialFolder.id))
-    return {"items": [folder_data(folder) for folder in folders]}
+    rows = db.execute(
+        select(CreativeMaterialFolder, func.count(ImageFile.id))
+        .outerjoin(CreativeMaterialImage, and_(CreativeMaterialImage.folder_id == CreativeMaterialFolder.id,
+                                               CreativeMaterialImage.company_id == CreativeMaterialFolder.company_id))
+        .outerjoin(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id,
+                                   ImageFile.company_id == CreativeMaterialImage.company_id))
+        .where(CreativeMaterialFolder.company_id == user.company_id, CreativeMaterialFolder.library == library)
+        .group_by(CreativeMaterialFolder)
+        .order_by(CreativeMaterialFolder.id)
+    ).all()
+    counts = {folder.id: count for folder, count in rows}
+    total_images = sum(counts.values())
+    for folder, _ in sorted(rows, key=lambda row: row[0].depth, reverse=True):
+        if folder.parent_id in counts:
+            counts[folder.parent_id] += counts[folder.id]
+    return {"items": [folder_data(folder) | {"image_count": counts[folder.id]} for folder, _ in rows],
+            "total_images": total_images}
 
 
 @router.post("/folders", status_code=201)
