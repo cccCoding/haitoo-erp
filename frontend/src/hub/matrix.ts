@@ -5,9 +5,76 @@ export const verificationItems=(run:any)=>(run?.items||[]).filter(needsVerificat
 export const itemDisplayStatus=(item:any)=>needsVerification(item)?'waiting_verification':item?.status
 export const runDisplayStatus=(run:any)=>run?.status==='running'&&verificationItems(run).length?'waiting_verification':run?.status
 export const display=(v:unknown)=>v===null || v===undefined ? '—' : typeof v==='number' ? v.toLocaleString('zh-CN') : String(v)
-export const percent=(v:number|null|undefined)=>v===null || v===undefined ? '—' : `${(v*100).toFixed(2)}%`
+export const percent=(v:number|null|undefined,digits=2)=>v===null || v===undefined ? '—' : `${(v*100).toFixed(digits)}%`
 export const filterParams=(filters:Record<string,unknown>)=>Object.fromEntries(Object.entries(filters).filter(([,value])=>value!==''&&value!==null&&value!==undefined))
 export const shopTypeLabel=(type?:string|null)=>type==='local'?'本土店':type==='cross_border'?'跨境店':'待设置'
+export const collectionStepOptions = [
+ {id:'orders',label:'订单'},
+ {id:'products',label:'商品'},
+ {id:'settlements',label:'结算单'},
+] as const
+export type CollectionStep = typeof collectionStepOptions[number]['id']
+
+export function collectionStepResult(item:any, step:CollectionStep) {
+ const receipt=item.result||{}
+ const completed=step==='orders'?receipt.order_sync:step==='products'?item.collection_status==='committed':receipt.settlement_sync?.complete
+ const savedAt=step==='orders'?receipt.order_sync?.synced_at:step==='products'?receipt.products_saved_at:receipt.settlement_sync?.synced_at
+ const progress=receipt.collection_progress?.[step]
+ const status=completed?'succeeded':progress?.status==='running'&&item.status!=='running'?'failed':progress?.status||'not_requested'
+ return {status,savedAt,error:progress?.error,retryable:!completed&&['failed','partial_success'].includes(item.status)}
+}
+
+export const viewPeriod='近28天'
+export const mixedAnalysisPeriod='各店周期不同'
+export function analysisPeriodLabel(windows:{window_start?:string|null;window_end?:string|null}[]){
+ const periods=new Set(windows.map(({window_start,window_end})=>{
+  const days=(Date.parse(window_end??'')-Date.parse(window_start??''))/86_400_000
+  return Number.isInteger(days)&&days>0?`近${days}天`:'周期未知'
+ }))
+ return periods.size>1?mixedAnalysisPeriod:[...periods][0]??'近30天'
+}
+
+export function productShare(count:number|null|undefined,active:number|null|undefined){
+ return count==null||active==null||active<=0?null:count/active
+}
+
+type SnapshotGmv={gmv?:number|string|null;currency?:string|null;gmv_scope?:string|null}
+export function gmvText(snapshot?:SnapshotGmv|null){
+ return snapshot?.gmv==null?display(null):[display(snapshot.gmv),snapshot.currency].filter(Boolean).join(' ')
+}
+export function gmvScope(snapshot?:SnapshotGmv|null){
+ if(snapshot?.gmv==null)return '尚无 GMV 数据'
+ return snapshot.gmv_scope==='all_products'?'全部商品 GMV':'在售商品已知 GMV 小计'
+}
+
+export type OrderTrendDay={date:string;count:number|null}
+export type OrderTrendCard={key:string;label:string;value:string;note:string;missing:string;accent?:boolean}
+// 订单趋势卡片保留“未统计”的未知态，未覆盖的日期不会被算成 0 单。
+export function orderTrendCards(daily:OrderTrendDay[]|null|undefined):OrderTrendCard[] {
+ const days=daily??[]
+ const range=(size:number)=>{
+  const scope=days.slice(-size)
+  const known=scope.filter(day=>day.count!==null)
+  const total=known.reduce((sum,day)=>sum+(day.count??0),0)
+  const missing=scope.length-known.length
+  return {
+   value:known.length?display(total):'—',
+   note:scope.length?`${scope[0].date.slice(5)} 至 ${scope[scope.length-1].date.slice(5)}`:'—',
+   missing:missing?`${missing} 天未统计`:'',
+  }
+ }
+ const single=(offset:number)=>{
+  const day=days[days.length-1-offset]
+  if(!day)return {value:'—',note:'—',missing:''}
+  return {value:day.count===null?'—':display(day.count),note:day.date.slice(5),missing:day.count===null?'未统计':''}
+ }
+ return [
+  {key:'today',label:'今日订单数',...single(0),accent:true},
+  {key:'yesterday',label:'昨日订单数',...single(1)},
+  {key:'week',label:'近 7 天订单数',...range(7)},
+  {key:'month',label:'近 30 日订单数',...range(30)},
+ ]
+}
 
 // 明细统一按 UTC+8 展示，避免受浏览器所在时区影响。
 export function matrixTime(value:string|null|undefined):string {
@@ -17,34 +84,6 @@ export function matrixTime(value:string|null|undefined):string {
  return new Date(date.getTime()+8*60*60*1000).toISOString().slice(0,19).replace('T',' ')
 }
 
-// 环境列表的两类任务独立展示；任务终态不能抹掉历史完成时间。
-export function operationDisplay(operation:any, kind:'listing'|'collection') {
- const op=operation||{}, at=op.last_success_at
- const full=at?matrixTime(at):''
- const short=full&&full!=='—'?full.slice(5,16):''
- const history=short?`上次${op.last_success_partial?'部分成功':'成功'}：${short}`:''
- const result=(text:string,tone='',detail=history)=>({text,tone,detail,title:[text,full?`上次${op.last_success_partial?'部分成功':'成功'}：${full}`:'',op.error||''].filter(Boolean).join('；')})
- const done=kind==='listing'?op.submission==='confirmed':op.collection_status==='committed'
- if(done){
-  if(op.partial)return result('部分成功','awaiting_attention',short?`完成于 ${short}`:'')
-  return result(short||'已完成','succeeded','')
- }
- if(kind==='listing'&&op.submission==='unknown')return result('结果未知','awaiting_attention')
- if(kind==='listing'&&op.submission==='rejected')return result('平台拒绝','failed')
- if(kind==='collection'&&op.collection_status==='validation_failed')return result('校验失败','failed')
- if(['failed','cancelled','awaiting_attention','partial_success'].includes(op.status))return result(op.status==='partial_success'?'未完成':label(op.status),op.status==='cancelled'?'':'failed')
- if(op.status==='queued')return result('排队中','running')
- if(op.status==='running'){
-  const common:Record<string,string>={checking_environment:'检查环境',starting_environment:'启动环境',connecting_browser:'连接浏览器',environment_ready:'环境已就绪',auto_login:'正在自动登录',login_submitted:'等待登录确认',waiting_login:'等待人工登录',waiting_verification:'等待人工验证'}
-  const listing:Record<string,string>={waiting_supply:'等待货盘',generating_file:'生成文件',file_ready:'文件就绪',downloading_file:'下载文件',file_verified:'等待导入',opening_upload:'打开上传页',logged_in:'等待上传',checking_language:'检查页面语言',switching_language:'切换页面语言',verifying_language:'核对页面语言',language_ready:'等待上传',closing_account_menu:'准备上传',account_menu_closed:'准备上传',upload_parsing:'上传解析中',upload_parsed:'准备导入',submission_pending:'提交中',listing_receipt:'核对回执'}
-  const collection:Record<string,string>={opening_shop:'打开店铺',collecting:'正在采集',collecting_products:'采集商品及SKU',collection_count:'读取商品数量',opening_product_analysis:'打开商品分析',collecting_product_analysis:'采集商品分析',collecting_product_analysis_missing:'补查商品分析',opening_orders:'读取订单',collection_orders:'读取订单',collection_checked:'采集完成',collection_api_diagnostic:'正在采集',uploading:'上传中',validating_collection:'校验中'}
-  let stage=common[op.stage]||(kind==='listing'?listing:collection)[op.stage]
-  if(!stage)stage=kind==='collection'?'等待前置步骤':'执行中'
-  if(kind==='listing'&&op.submission==='request_sent'&&!listing[op.stage]&&!common[op.stage])stage='等待平台结果'
-  return result(stage,op.stage==='waiting_verification'?'awaiting_attention':'running')
- }
- return result(short||(kind==='listing'?'未上品':'未采集'),short?'succeeded':'','')
-}
 
 // 展示校验字段和原因，不回显可能包含凭据的 input 或整个响应体。
 export function matrixRequestError(error:unknown):string {
@@ -109,8 +148,10 @@ export function groupRunEvents(events:any[]){
 
 Object.assign(statusLabels,{
  opening_orders:'打开全部订单',collection_orders:'采集订单总数',
+ collection_reports_skipped:'跳过订单和结算单采集',
  checking_environment:'检查环境权限',starting_environment:'启动环境',connecting_browser:'连接浏览器',
  identity_confirmed:'店铺身份已确认',collection_window:'设置采集窗口',collecting_products:'采集商品和流量',
+ collecting_orders:'采集订单',collecting_settlements:'采集结算单',
  collection_checked:'核对采集结果',validating_collection:'校验采集包',collection_committed:'快照已保存',
  downloading_file:'下载货盘文件',file_verified:'文件校验通过',checking_listing_result:'核对上品结果',
  'manual.resolve':'人工核对记录',expired:'租约已失效',
@@ -137,7 +178,7 @@ export function sortMatrixRows<T>(rows:T[],key:string,direction:'asc'|'desc'|nul
  function value(row:T):string|number|null{
   const raw=key.split('.').reduce((current:any,part)=>current?.[part],row)
   if(raw==null||raw==='')return null
-  if(key==='snapshot.observed_at'){
+  if(key==='snapshot.observed_at'||key==='snapshot.committed_at'){
    const timestamp=Date.parse(String(raw))
    return Number.isFinite(timestamp)?timestamp:null
   }
@@ -166,6 +207,9 @@ Object.assign(statusLabels,{
  downloading_settlement_export:'下载报表',saving_settlement_export:'导入报表','settlements.batch_saved':'结算报表已保存',
  opening_order_export:'打开管理订单',exporting_orders:'导出全部订单',downloading_orders:'下载订单报表',
  saving_orders:'保存订单','orders.saved':'订单报表已保存',
+ opening_upload:'打开上传页',upload_parsed:'准备导入',listing_receipt:'核对上品回执',
+ opening_product_analysis:'打开商品分析',collecting_product_analysis:'采集商品分析',
+ collecting_product_analysis_missing:'补查商品分析',collection_api_diagnostic:'正在采集',
 })
 
 export function listingSummary(listing:any):string {
@@ -183,6 +227,21 @@ const taskNames:Record<string,string>={
  'shop.orders.collect':'同步订单','shop.reports.collect':'同步订单和结算单',
 }
 export const historyTaskName=(tasks:string[]=[])=>Object.keys(taskNames).filter(task=>tasks.includes(task)).map(task=>taskNames[task]).join(' + ')||'—'
+
+type CurrentTask = {tasks:string[];status:string;stage:string;submission:string}
+
+export function currentTaskSummary(tasks:CurrentTask[]=[]){
+ const [latest]=tasks
+ if(!latest)return null
+ const {status,stage,submission}=latest
+ const waitingForUser=status==='running'&&['waiting_login','waiting_verification'].includes(stage)
+ const unknown=submission==='unknown'
+ const needsAttention=status==='awaiting_attention'||waitingForUser||(status==='running'&&unknown)
+ if(!needsAttention&&status!=='failed'&&status!=='partial_success')return null
+ const state=unknown?label('unknown'):waitingForUser?label(stage):status==='failed'?'失败待处理':label(status)
+ const name=historyTaskName(latest.tasks)
+ return {text:`${name==='—'?'矩阵任务':name} · ${state}`,tone:needsAttention||unknown?'awaiting_attention':'failed'}
+}
 
 export function historyStatus(run:any,scope:any){
  if(!scope)return runDisplayStatus(run)

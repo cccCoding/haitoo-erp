@@ -1,19 +1,23 @@
-"""Import the five order fields retained from TikTok's all-orders CSV."""
+"""Import selected fields from TikTok's all-orders CSV."""
 import csv
 import hashlib
 import io
-from datetime import datetime, time
+from collections import Counter, defaultdict
+from datetime import datetime, time, timedelta, timezone
 
 from sqlalchemy import func, select
+from ..models import User
 
 from . import service as s, settlements
-from .models import MatrixItem, MatrixSettlementOrder
+from .models import MatrixEvent, MatrixItem, MatrixRun, MatrixSettlementOrder
 from .schemas import ORDERS_TASK, REPORTS_TASK, OrdersPreviewInput, ReportsPreviewInput
 
 HEADERS = ("Order ID", "Created Time", "Seller SKU", "Quantity", "Order Status")
+SKU_ID_HEADER = "SKU ID"
 MAX_ORDER_BYTES = 64 * 1024 * 1024
 RUN_PREFIX = "orders-sync-"
 REPORTS_PREFIX = "orders-and-settlements-sync-"
+TREND_DAYS = 30
 
 
 def parse_orders(data):
@@ -24,13 +28,20 @@ def parse_orders(data):
         reader.fieldnames = [column.strip() for column in headers]
         if any(reader.fieldnames.count(column) != 1 for column in HEADERS):
             raise ValueError("订单 CSV 的订单 ID、创建时间、卖家 SKU、数量和状态列必须各出现一次")
+        sku_id_columns = reader.fieldnames.count(SKU_ID_HEADER)
+        if sku_id_columns > 1:
+            raise ValueError("订单 CSV 的 SKU ID 列重复")
+        fields = (*HEADERS, SKU_ID_HEADER) if sku_id_columns else HEADERS
         orders = {}
         for index, row in enumerate(reader, 2):
-            if None in row or any(row[column] is None for column in HEADERS) or index > 1_000_001:
+            if None in row or any(row[column] is None for column in fields) or index > 1_000_001:
                 raise ValueError(f"订单 CSV 第 {index} 行结构无效或商品行数超限")
             number, created, sku, quantity, status = (row[column].strip() for column in HEADERS)
+            sku_id = row.get(SKU_ID_HEADER, "").strip()
             if not (number.isascii() and number.isdigit() and len(number) <= 120 and 0 < len(status) <= 120 and len(sku) <= 255):
                 raise ValueError(f"订单 CSV 第 {index} 行的订单 ID、状态或卖家 SKU 无效")
+            if len(sku_id) > 120:
+                raise ValueError(f"订单 CSV 第 {index} 行的 SKU ID 无效")
             try:
                 if not quantity.isascii() or not quantity.isdigit() or len(quantity) > 10 or not 0 < int(quantity) <= 2_147_483_647:
                     raise ValueError
@@ -41,12 +52,32 @@ def parse_orders(data):
             date_value, stored_status, items = orders.setdefault(number, (created_at, status, {}))
             if (date_value, stored_status) != (created_at, status):
                 raise ValueError(f"订单 CSV 第 {index} 行的创建时间或状态与同订单的其他行不一致")
-            items[sku] = items.get(sku, 0) + count
-            if len(orders) > 200_000 or items[sku] > 2_147_483_647:
+            key = sku, sku_id
+            items[key] = items.get(key, 0) + count
+            if len(orders) > 200_000 or items[key] > 2_147_483_647:
                 raise ValueError("订单数量或单 SKU 的数量超过支持范围")
         return orders
     except (UnicodeError, csv.Error):
         raise ValueError("无法读取订单 CSV，请使用 TikTok 的 CSV 导出") from None
+
+
+def order_item_values(items, previous):
+    previous_by_seller = defaultdict(list)
+    for line in previous or []:
+        previous_by_seller[line["seller_sku"]].append(line)
+    identified_sellers = {seller_sku for seller_sku, sku_id in items if sku_id}
+    values = []
+    for (seller_sku, sku_id), quantity in sorted(items.items()):
+        old = previous_by_seller[seller_sku]
+        # 旧报表只提供商家 SKU 合计，数量吻合时保留已识别的规格明细。
+        if not sku_id and seller_sku not in identified_sellers and sum(line["quantity"] for line in old) == quantity:
+            values.extend(old)
+        else:
+            line = {"seller_sku": seller_sku, "quantity": quantity}
+            if sku_id:
+                line["sku_id"] = sku_id
+            values.append(line)
+    return values
 
 
 def save_orders(db, company, owner, env, orders):
@@ -59,8 +90,8 @@ def save_orders(db, company, owner, env, orders):
             *scope, MatrixSettlementOrder.order_number.in_(batch)))}
         for number in batch:
             created_at, status, items = orders[number]
-            values = (created_at, status, [{"seller_sku": sku, "quantity": qty} for sku, qty in sorted(items.items())])
             row = stored.get(number)
+            values = created_at, status, order_item_values(items, row.order_items if row else None)
             if row is None:
                 row = MatrixSettlementOrder(company_id=company, owner_id=owner, environment_id=env.id,
                                             shop_type=env.shop_type, order_number=number)
@@ -74,6 +105,41 @@ def save_orders(db, company, owner, env, orders):
             row.order_created_at, row.order_status, row.order_items = values
         db.flush()
     return counts
+
+
+def product_order_counts(db, actor, env, products):
+    product_ids_by_sku = defaultdict(set)
+    complete_products = set()
+    for product in products:
+        product_id = product["external_id"]
+        sku_ids = [sku.get("external_id") for sku in product.get("skus", [])]
+        if sku_ids and product.get("sku_count") == len(sku_ids) and all(sku_ids):
+            complete_products.add(product_id)
+        for sku_id in filter(None, sku_ids):
+            product_ids_by_sku[sku_id].add(product_id)
+    if not product_ids_by_sku:
+        return {}
+
+    stored = MatrixSettlementOrder
+    query = select(stored.order_items).where(*settlements.scope(stored, actor.company_id, actor.id, env),
+                                            stored.order_created_at.is_not(None)).execution_options(yield_per=500)
+    counts = Counter()
+    has_orders = False
+    complete_orders = True
+    for items in db.scalars(query):
+        has_orders = True
+        matched = set()
+        if not items:
+            complete_orders = False
+        for item in items or []:
+            sku_id = item.get("sku_id")
+            if not sku_id:
+                complete_orders = False
+            matched.update(product_ids_by_sku.get(sku_id, ()))
+        counts.update(matched)
+    if has_orders and complete_orders:
+        return {product_id: counts[product_id] for product_id in complete_products | counts.keys()}
+    return dict(counts)
 
 
 def start_sync(db, actor, identity, key):
@@ -107,8 +173,11 @@ def import_file(db, actor, identity, data):
     return counts
 
 
-def commit_report(db, agent, identity, credentials, data):
-    item, _, _ = settlements.agent_scope(db, agent, identity, credentials, ORDERS_TASK)
+def commit_report(db, agent, identity, credentials, data, *, orders_total=None, observed_at=None):
+    item, run, _ = settlements.agent_scope(db, agent, identity, credentials, ORDERS_TASK)
+    explicit = bool(run.frozen["config"].get("collection_steps"))
+    if explicit and (orders_total is None or observed_at is None or observed_at > datetime.now(timezone.utc) + timedelta(minutes=5)):
+        s.fail("订单采集缺少有效的全部订单总数或采集时间", 422)
     checksum = hashlib.sha256(data).hexdigest()
     receipt = item.result.get("order_sync")
     if receipt:
@@ -117,14 +186,29 @@ def commit_report(db, agent, identity, credentials, data):
         return receipt["counts"]
     db.rollback()
     orders = checked_orders(data)
+    if explicit and orders_total != 0 and not orders:
+        s.fail("全部订单导出为空，请重新采集", 422)
     item, run, env = settlements.agent_scope(db, agent, identity, credentials, ORDERS_TASK)
     receipt = item.result.get("order_sync")
     if receipt:
         if receipt["digest"] != checksum:
             s.fail("已导入的订单报表与重传文件不一致")
         return receipt["counts"]
+    if explicit:
+        previous = latest_order_report(db, db.get(User, run.owner_id), env)
+        if previous and observed_at < datetime.fromisoformat(previous.get("snapshot_at") or previous["synced_at"]):
+            s.fail("旧订单报表不能覆盖更新结果，请重新采集", 422)
     counts = save_orders(db, agent.company_id, run.owner_id, env, orders)
-    item.result = {**item.result, "order_sync": {"digest": checksum, "counts": counts, "synced_at": s.instant(s.utcnow()).isoformat()}}
+    export_started_at = db.scalar(select(MatrixEvent.created_at).where(
+        MatrixEvent.attempt_id == item.attempt_id, MatrixEvent.kind == "progress",
+        MatrixEvent.payload["stage"].as_string() == "exporting_orders",
+    ).order_by(MatrixEvent.seq.desc()).limit(1))
+    synced_at = s.utcnow()
+    receipt = {"digest": checksum, "counts": counts, "synced_at": s.instant(synced_at).isoformat(),
+               "snapshot_at": observed_at.isoformat() if explicit else s.instant(export_started_at or synced_at).isoformat()}
+    if explicit:
+        receipt["orders_total"] = orders_total
+    item.result = {**item.result, "order_sync": receipt}
     s.event(db, item, "orders.saved", counts)
     db.commit()
     return counts
@@ -135,6 +219,57 @@ def order_statuses(db, actor, identity):
     status = MatrixSettlementOrder.order_status
     scope = settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env)
     return db.scalars(select(status).where(*scope, status.is_not(None), status != "").distinct().order_by(status)).all()
+
+
+def latest_order_report(db, actor, env):
+    receipt = MatrixItem.result["order_sync"]
+    saved_at = receipt["synced_at"].as_string()
+    return db.scalar(settlements.run_items(actor, env, RUN_PREFIX, REPORTS_PREFIX, include_collection_reports=True)
+                     .with_only_columns(receipt).where(saved_at.is_not(None))
+                     .order_by(saved_at.desc(), MatrixItem.id.desc()).limit(1))
+
+
+def latest_order_totals(db, actor, environment_ids):
+    if not environment_ids:
+        return {}
+    from .models import MatrixEnvironment, MatrixRun
+    receipt = MatrixItem.result["order_sync"]
+    observed = receipt["snapshot_at"].as_string()
+    total = receipt["orders_total"].as_integer()
+    ranked = select(MatrixItem.environment_id, total.label("total"), observed.label("observed_at"),
+        func.row_number().over(partition_by=MatrixItem.environment_id, order_by=(observed.desc(), MatrixItem.id.desc())).label("position")
+    ).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).join(MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(
+        MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id, MatrixRun.owner_id == actor.id,
+        MatrixItem.environment_id.in_(environment_ids), MatrixItem.shop_type == MatrixEnvironment.shop_type, total.is_not(None),
+        func.coalesce(MatrixEnvironment.override_site, MatrixEnvironment.observed_site) == "MY").subquery()
+    return {row.environment_id: {"total": row.total, "observed_at": row.observed_at}
+            for row in db.execute(select(ranked).where(ranked.c.position == 1))}
+
+
+def order_trend(db, actor, identity):
+    env = settlements.environment(db, actor, identity, require_profile=False)
+    today = s.instant(s.utcnow()).astimezone(settlements.REPORT_ZONE).date()
+    first = today - timedelta(days=TREND_DAYS - 1)
+    created = MatrixSettlementOrder.order_created_at
+    order_day = func.date(created)
+    counts = {str(day): count for day, count in db.execute(
+        select(order_day, func.count()).where(
+            *settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env),
+            created >= datetime.combine(first, time.min),
+            created < datetime.combine(today + timedelta(days=1), time.min),
+        ).group_by(order_day)
+    )}
+    receipt = latest_order_report(db, actor, env)
+    # 全量报表覆盖同步时点之前的全部订单，历史回执使用当时记录的同步时间。
+    covered_through = None
+    if receipt:
+        snapshot_at = receipt.get("snapshot_at") or receipt["synced_at"]
+        covered_through = datetime.fromisoformat(snapshot_at).astimezone(settlements.REPORT_ZONE).date().isoformat()
+    days = [(first + timedelta(days=offset)).isoformat() for offset in range(TREND_DAYS)]
+    return {"daily": [
+        {"date": day, "count": counts.get(day, 0 if covered_through and day <= covered_through else None)}
+        for day in days
+    ]}
 
 
 def list_orders(db, actor, identity, start, end, page, size, *, order_number=None, order_statuses=None):
@@ -164,9 +299,7 @@ def list_orders(db, actor, identity, start, end, page, size, *, order_number=Non
                      "order_status": order.order_status, "items": order.order_items})
     runs = settlements.run_items(actor, env, RUN_PREFIX).order_by(MatrixItem.id.desc())
     item = db.scalar(runs.where(MatrixItem.status.in_(["queued", "running"])).limit(1)) or db.scalar(runs.limit(1))
-    saved_at = MatrixItem.result["order_sync"]["synced_at"].as_string()
-    latest_saved = db.scalar(settlements.run_items(actor, env, RUN_PREFIX, REPORTS_PREFIX, include_collection_reports=True)
-                             .where(saved_at.is_not(None)).order_by(saved_at.desc(), MatrixItem.id.desc()).limit(1))
+    latest_saved = latest_order_report(db, actor, env)
     sync = None
     if item:
         status = s.export_result(item, [ORDERS_TASK], item.status)
@@ -180,17 +313,27 @@ def list_orders(db, actor, identity, start, end, page, size, *, order_number=Non
         receipt = report_item.result.get("settlement_sync", {})
         status = s.export_result(report_item, [REPORTS_TASK], report_item.status)
         orders_saved = bool(report_item.result.get("order_sync"))
+        config = db.get(MatrixRun, report_item.run_id).frozen["config"]
+        selected = [step for step in config.get("collection_steps", []) if step in {"orders", "settlements"}]
+        if selected and all(s.collection_step_done(report_item, step) for step in selected):
+            status = "succeeded"
+        elif selected and status in {"partial_success", "failed"}:
+            status = "partial_success" if orders_saved or receipt.get("batches") else "failed"
         from_collection = report_item.result.get("collect_reports") is True
+        skip_reason = (report_item.result.get("report_skip_reason") if from_collection and status == "succeeded"
+                       and not (orders_saved and receipt.get("complete")) else None)
         if from_collection and status == "partial_success" and not orders_saved:
             status = "failed"
         report_sync = {"id": report_item.run_id, "status": status, "stage": report_item.stage,
                        "error": (report_item.error or "").removeprefix("RuntimeError: ") if status != "succeeded" else None,
                        "orders_saved": orders_saved,
+                       **({"selected_steps": selected} if selected else {}),
+                       "skip_reason": skip_reason,
                        "collection_pending": from_collection and report_item.collection_status != "committed",
                        "saved_batches": len(receipt.get("batches", [])), "total_batches": len(receipt.get("windows", []))}
     return {"orders": rows, "total": total, "site": s.environment_site(env), "shop_type": env.shop_type,
             "environment_revision": env.revision,
             "sync": sync, "settlement": settlements.settlement_status(db, actor, env),
-            "synced_at": latest_saved.result["order_sync"]["synced_at"] if latest_saved else None,
+            "synced_at": latest_saved["synced_at"] if latest_saved else None,
             "sync_supported": settlements.has_capability(db, actor, env, ORDERS_TASK),
             "report_sync": report_sync, "report_sync_supported": settlements.has_capability(db, actor, env, REPORTS_TASK)}

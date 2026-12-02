@@ -37,20 +37,20 @@ class PackageTests(unittest.TestCase):
             'files':{n:hashlib.sha256(b).hexdigest() for n,b in files.items()}}
         m['signature']=base64.b64encode(self.key.sign(canonical(m))).decode();return archive,m
 
-    def test_order_export_retains_only_the_five_requested_fields(self):
+    def test_order_export_retains_platform_sku_id_and_omits_unneeded_fields(self):
         import csv
-        from plugins.orders import HEADERS, retain_order_fields
+        from plugins.orders import HEADERS, SKU_ID_HEADER, retain_order_fields
         source, target = self.root / 'original.csv', self.root / 'orders.csv'
         source.write_text(
-            '\ufeffOrder ID,Order Status,Seller SKU,Quantity,Created Time,Buyer Address,Phone\n'
-            '587326759309116688\t,待发货,SKU-M,1,22/11/2026 19:52:56\t,private,private\n',
+            '\ufeffOrder ID,Order Status,SKU ID,Seller SKU,Quantity,Created Time,Buyer Address,Phone\n'
+            '587326759309116688\t,待发货,1730066930325883700\t,SKU-M,1,22/11/2026 19:52:56\t,private,private\n',
             encoding='utf-8',
         )
         retain_order_fields(source, target)
         with target.open(encoding='utf-8', newline='') as csv_file:
             reader = csv.reader(csv_file)
-            self.assertEqual(tuple(next(reader)), HEADERS)
-            self.assertEqual(next(reader), ['587326759309116688', '22/11/2026 19:52:56', 'SKU-M', '1', '待发货'])
+            self.assertEqual(tuple(next(reader)), (*HEADERS, SKU_ID_HEADER))
+            self.assertEqual(next(reader), ['587326759309116688', '22/11/2026 19:52:56', 'SKU-M', '1', '待发货', '1730066930325883700'])
 
     def test_valid_signed_plugin_and_modified_install_rejected(self):
         archive,m=self.package();verify_manifest(m,self.keys,'macos','arm64')
@@ -245,14 +245,17 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import MagicMock
         from matrix_runtime import MatrixRuntime, REPORTS_TASK
 
-        for local, collect, failure in ((False, False, None), (False, False, 'orders'), (False, True, None),
-                                        (False, True, 'orders'), (False, True, 'settlements'),
-                                        (True, False, None), (True, True, None)):
-            with self.subTest(local=local, collect=collect, failure=failure), tempfile.TemporaryDirectory() as temp:
+        for local, collect, failure, skip_reason in (
+                (False, False, None, None), (False, False, 'orders', None), (False, True, None, None),
+                (False, True, 'orders', None), (False, True, 'settlements', None),
+                (True, False, None, None), (True, True, None, None),
+                (False, True, None, '全部订单总数为 0'), (True, True, None, '全部订单总数为 0')):
+            with self.subTest(local=local, collect=collect, failure=failure, skip_reason=skip_reason), tempfile.TemporaryDirectory() as temp:
                 steps = []
 
                 async def save_products(*args):
                     steps.append('products')
+                    return skip_reason
 
                 async def sync_orders(*args, **kwargs):
                     self.assertEqual(kwargs.get('shop_type'), 'local' if local else None)
@@ -296,7 +299,11 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(runtime,'sync_settlement_reports',side_effect=sync_settlements):
                     await runtime.execute()
                 expected_steps = ['products'] if collect else []
-                expected_steps.extend(['orders'] if failure == 'orders' else ['orders','settlements'])
+                if skip_reason:
+                    browser.new_browser_cdp_session.assert_not_awaited()
+                    runtime.progress.assert_any_await('collection_reports_skipped', f'{skip_reason}，已跳过订单和结算单采集')
+                else:
+                    expected_steps.extend(['orders'] if failure == 'orders' else ['orders','settlements'])
                 self.assertEqual(steps, expected_steps)
                 expected_status = 'succeeded' if not failure else 'partial_success' if collect else 'failed'
                 self.assertEqual(client.post.await_args.kwargs['json']['status'], expected_status)
@@ -365,6 +372,70 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             paths=[call.args[0] for call in client.post.await_args_list]
             self.assertTrue(any(path.endswith('/commit') for path in paths))
             self.assertTrue(paths[-1].endswith('/report'))
+
+    async def test_collection_retries_transient_part_error_and_skips_saved_parts(self):
+        from types import SimpleNamespace
+        import httpx
+        from matrix_runtime import MatrixRuntime
+        with tempfile.TemporaryDirectory() as temp:
+            post = AsyncMock(side_effect=[{'id': 7, 'received_parts': [0]}, {}])
+            request = AsyncMock(side_effect=[httpx.ReadTimeout('lost reply'), {}])
+            runtime = MatrixRuntime(SimpleNamespace(config={}, state={}, client=SimpleNamespace(post=post, request=request)),
+                                    temp, lambda _: None, AsyncMock())
+            runtime.claim = {'item': {'id': 1}, 'claim_token': 'a' * 32, 'fencing': 1}
+            runtime.progress = AsyncMock()
+            runtime.check_stop = AsyncMock()
+            package = {'header': {}, 'products': [{'external_id': str(index)} for index in range(101)]}
+            with patch('matrix_runtime.asyncio.sleep', new_callable=AsyncMock):
+                await runtime.upload_collection(package, 100)
+            self.assertEqual(post.await_args_list[0].kwargs['json']['part_count'], 2)
+            self.assertEqual(post.await_args_list[0].kwargs['json']['part_size'], 100)
+            self.assertEqual(request.await_count, 2)
+            self.assertTrue(all(call.args[1].endswith('/parts/1') for call in request.await_args_list))
+            self.assertTrue(all(call.kwargs['json']['products'] == package['products'][100:] for call in request.await_args_list))
+
+    async def test_selected_collection_continues_after_orders_fail_and_saves_fixed_product_package(self):
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+        with tempfile.TemporaryDirectory() as temp:
+            identity = {'site': 'MY', 'environment_id': 7, 'name': '测试环境'}
+            post = AsyncMock(return_value={'identity': identity})
+            runtime = MatrixRuntime(SimpleNamespace(config={}, state={}, client=SimpleNamespace(post=post)),
+                                    temp, lambda _: None, AsyncMock())
+            runtime.claim = {'item': {'id': 1, 'result': {}}, 'claim_token': 'a' * 32, 'fencing': 1, 'environment': {'site': 'MY'}}
+            runtime.check_stop = AsyncMock()
+            runtime.sync_collection_orders = AsyncMock(side_effect=RuntimeError('订单导出失败'))
+            runtime.sync_settlement_reports = AsyncMock()
+            runtime.upload_collection = AsyncMock()
+            package = {'header': {'identity': identity}, 'products': []}
+            with patch('matrix_runtime.tiktok.open_environment', new_callable=AsyncMock), \
+                 patch('matrix_runtime.tiktok.collect', new_callable=AsyncMock, return_value=package):
+                failures = await runtime.execute_collection_steps(['orders', 'products', 'settlements'], {}, object(), object())
+            self.assertEqual(len(failures), 1)
+            self.assertIn('订单导出失败', failures[0])
+            runtime.upload_collection.assert_awaited_once_with(package, 100)
+            runtime.sync_settlement_reports.assert_awaited_once()
+            fixed = json.loads(runtime.journal().read_text(encoding='utf-8'))
+            self.assertEqual(fixed['collection_part_size'], 100)
+            self.assertEqual(fixed['collection'], package)
+
+    async def test_retransmission_of_verified_zero_completes_without_reports(self):
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+
+        with tempfile.TemporaryDirectory() as temp:
+            client = SimpleNamespace(post=AsyncMock(), request=AsyncMock())
+            runtime = MatrixRuntime(SimpleNamespace(config={}, state={}, client=client), temp, lambda _: None, AsyncMock())
+            runtime.claim = {'item': {'id': 1, 'result': {'retransmit_only': True, 'collect_reports': True}},
+                             'claim_token': 'a'*32, 'fencing': 1, 'tasks': ['shop.collect']}
+            package = {'header': {}, 'products': []}
+            atomic(runtime.journal(), {'collection': package})
+            runtime.upload_collection = AsyncMock(return_value='全部订单总数为 0')
+            with patch('matrix_runtime.async_playwright') as browser:
+                await runtime.execute()
+            browser.assert_not_called()
+            runtime.upload_collection.assert_awaited_once_with(package)
+            self.assertEqual(client.post.await_args.kwargs['json']['status'], 'succeeded')
 
     async def test_claim_conflict_does_not_require_reauthorization(self):
         from types import SimpleNamespace
@@ -467,6 +538,11 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_listing_then_collection_opens_product_page_after_import(self):
         await self.check_builtin_listing(['listing.catalog','shop.collect'])
 
+    async def test_pending_listing_finishes_before_renewal_opens_activity_page(self):
+        from plugins import flash_sales
+
+        await self.check_builtin_listing(['listing.catalog', flash_sales.TASK, 'shop.collect'])
+
     async def test_partial_listing_is_success_and_continues_collection(self):
         await self.check_builtin_listing(['listing.catalog','shop.collect'],partial=True)
 
@@ -490,10 +566,21 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('listing_receipt', journal)
                 self.assertIn('collection', journal)
             if path.endswith('/listing-result'):return {'status':'confirmed'}
+            if path.endswith('/flash-sales/scan'):return {'renewals':[]}
+            if path.endswith('/flash-sales/complete'):return {'complete':True}
             return {}
         async def download(path,credentials,destination,size):destination.write_bytes(content)
         client=SimpleNamespace(post=AsyncMock(side_effect=post),matrix_download=AsyncMock(side_effect=download))
         page=SimpleNamespace(url='about:blank',close=AsyncMock())
+
+        async def prepare_flash(page, _session, _task, _builtin):
+            from plugins import flash_sales
+
+            self.assertTrue(any(call.args[0].endswith('/listing-result') for call in client.post.await_args_list))
+            open_page.assert_not_awaited()
+            page.url = flash_sales.URL
+            return SimpleNamespace(scan=AsyncMock(return_value=[])), None
+
         async def upload(port,destination,**kwargs):
             open_page.assert_not_awaited()
             self.assertIs(kwargs['page'],page)
@@ -519,8 +606,12 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             browser=SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(return_value=page))])
             manager=MagicMock();manager.__aenter__=AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))));manager.__aexit__=AsyncMock(return_value=False)
             hub=SimpleNamespace(environments=AsyncMock(return_value=[{'container_code':'env-7'}]),start=AsyncMock(return_value=9222),bound_account=AsyncMock())
-            with patch('matrix_runtime.HubstudioClient',return_value=hub),patch('matrix_runtime.async_playwright',return_value=manager),patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock) as open_page,patch('matrix_runtime.tiktok.collect',new_callable=AsyncMock,return_value={'header':{'identity':identity},'products':[]}) as collect:
+            with (patch('matrix_runtime.HubstudioClient',return_value=hub), patch('matrix_runtime.async_playwright',return_value=manager),
+                  patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock) as open_page,
+                  patch('matrix_runtime.tiktok.collect',new_callable=AsyncMock,return_value={'header':{'identity':identity},'products':[]}) as collect,
+                  patch.object(runtime,'prepare_flash_page',side_effect=prepare_flash) as open_flash):
                 await runtime.execute()
+            self.assertEqual(open_flash.await_count, int('promotion.flash_sale.renew' in tasks))
             if 'shop.collect' in tasks:
                 open_page.assert_awaited_once();collect.assert_awaited_once();runtime.upload_collection.assert_awaited_once()
             else:
@@ -557,10 +648,134 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.execute()
             open_page.assert_awaited_once()
             adapter.identify.assert_not_called();adapter.verify_identity.assert_not_called()
-            runtime.upload_collection.assert_awaited_once_with(package)
+            runtime.upload_collection.assert_awaited_once_with(package, 100)
             self.assertEqual(client.post.await_args_list[-1].kwargs['json']['status'],'succeeded')
             self.assertFalse(any(c.args[0].endswith('/identity') for c in client.post.await_args_list))
 
+    async def test_flash_tasks_open_activity_page_first_for_both_shop_types(self):
+        from plugins import flash_sales
+
+        for shop_type in ('cross_border', 'local'):
+            for task, manual in ((flash_sales.COLLECT_TASK, False), (flash_sales.TASK, False), (flash_sales.TASK, True)):
+                with self.subTest(shop_type=shop_type, task=task, manual=manual):
+                    config = {'manual_flash_selection': True, 'selected_flash_ids': [7],
+                              'flash_sale_targets': [{'external_id': '700', 'name': '测试活动'}]} if manual else {}
+                    events, report = await self.run_flash_task([task], shop_type=shop_type, config=config)
+                    binding = ['seller:700', 'bind:700'] if shop_type == 'local' else ['bind:environment']
+                    lookup = 'lookup:700' if manual else 'scan:all' if task == flash_sales.COLLECT_TASK else 'scan:ongoing'
+                    self.assertEqual(events, ['activity', *binding, lookup, 'scan', 'complete'])
+                    self.assertEqual(report['status'], 'succeeded')
+
+    async def test_flash_then_collection_skips_confirmed_listing_and_keeps_completed_renewal(self):
+        from plugins import flash_sales
+
+        for tasks in ([flash_sales.TASK, 'shop.collect'], ['listing.catalog', flash_sales.TASK, 'shop.collect']):
+            with self.subTest(tasks=tasks):
+                events, report = await self.run_flash_task(tasks, submission='confirmed', product_failure=True)
+                self.assertEqual(events, ['activity', 'bind:environment', 'scan:ongoing', 'scan', 'complete', 'products'])
+                self.assertEqual(report['status'], 'partial_success')
+
+    async def test_flash_local_binding_rejects_a_different_store_before_scan(self):
+        from plugins import flash_sales
+
+        events, report = await self.run_flash_task([flash_sales.COLLECT_TASK], shop_type='local', reject_binding=True)
+        self.assertEqual(events, ['activity', 'seller:700', 'bind:700'])
+        self.assertEqual(report['status'], 'failed')
+        self.assertIn('与历史绑定不一致', report['message'])
+
+    async def test_signed_flash_plugin_receives_the_logged_in_page_and_original_arguments(self):
+        from plugins import flash_sales
+
+        async def plugin(page, site, config, rpc, check_stop, progress):
+            self.assertEqual(page.url, flash_sales.URL)
+            self.assertEqual(site, 'MY')
+            self.assertEqual(config, {'threshold_hours': 12})
+            await check_stop()
+            return await rpc('complete', {})
+
+        events, report = await self.run_flash_task([flash_sales.TASK], config={'threshold_hours': 12}, plugin=plugin)
+        self.assertEqual(events, ['plugin:activity', 'bind:environment', 'complete'])
+        self.assertEqual(report['status'], 'succeeded')
+
+    async def run_flash_task(self, tasks, *, shop_type='cross_border', config=None, submission='not_started',
+                             reject_binding=False, product_failure=False, plugin=None):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from matrix_runtime import MatrixRuntime
+        from plugins import flash_sales
+
+        events = []
+        async def post(path, *, json):
+            suffix = path.rsplit('/', 1)[-1]
+            if suffix == 'environment-target':
+                events.append('bind:' + json.get('seller_id', 'environment'))
+                if reject_binding:
+                    raise RuntimeError('本土店与历史绑定不一致')
+                return {'identity': {'environment_id': 7}}
+            if suffix in {'scan', 'complete'}:
+                events.append(suffix)
+                return {'renewals': []} if suffix == 'scan' else {'complete': True}
+            self.assertEqual(suffix, 'report')
+            return {}
+
+        async def open_activity(ui):
+            self.assertEqual(ui.shop_type, shop_type)
+            self.assertEqual(ui.login_session.container_code, 'env-7')
+            events.append('activity')
+            ui.page.url = ui.url
+            ui.api_params = {'seller_id': '700'}
+
+        async def open_plugin_activity(ui):
+            self.assertEqual(ui.login_session.container_code, 'env-7')
+            events.append('plugin:activity')
+            ui.page.url = ui.url
+
+        async def confirm_seller(page, _stop, *, params):
+            self.assertEqual(page.url, flash_sales.LOCAL_URL)
+            events.append('seller:' + params['seller_id'])
+            return params['seller_id']
+
+        async def scan(ui, scope='all'):
+            self.assertIsNotNone(ui.api_params)
+            self.assertEqual(ui.sync_only, flash_sales.COLLECT_TASK in tasks)
+            events.append('scan:' + scope)
+            return []
+
+        async def lookup(ui, external_id, name):
+            self.assertIsNotNone(ui.api_params)
+            events.append('lookup:' + external_id)
+            return {'external_id': external_id, 'name': name}
+
+        async def open_products(*args, **kwargs):
+            events.append('products')
+            self.assertTrue(product_failure, '秒杀任务访问了商品管理页')
+            raise RuntimeError('商品管理页不可用')
+
+        with tempfile.TemporaryDirectory() as temp:
+            client = SimpleNamespace(post=AsyncMock(side_effect=post))
+            runtime = MatrixRuntime(SimpleNamespace(config={}, state={}, client=client), temp, lambda _: None, AsyncMock())
+            runtime.claim = {'item': {'id': 7, 'result': {}, 'submission': submission}, 'claim_token': 'a'*32, 'fencing': 1,
+                             'tasks': tasks, 'config': config or {},
+                             'environment': {'id': 7, 'site': 'MY', 'shop_type': shop_type, 'name': '测试环境', 'container_code': 'env-7'}}
+            runtime.progress = AsyncMock()
+            runtime.check_stop = AsyncMock()
+            if plugin:
+                runtime.plugin = SimpleNamespace(CAPABILITIES={flash_sales.TASK: ['MY']}, renew_flash_sales=plugin)
+            page = SimpleNamespace(url='about:blank', close=AsyncMock())
+            browser = SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(return_value=page))])
+            manager = MagicMock()
+            manager.__aenter__ = AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))))
+            hub = SimpleNamespace(environments=AsyncMock(return_value=[{'container_code': 'env-7'}]), start=AsyncMock(return_value=9222))
+            with (patch('matrix_runtime.HubstudioClient', return_value=hub), patch('matrix_runtime.async_playwright', return_value=manager),
+                  patch.object(flash_sales.MerchantFlashPage, 'init_api', autospec=True, side_effect=open_activity),
+                  patch.object(flash_sales.MerchantFlashPage, 'open', autospec=True, side_effect=open_plugin_activity),
+                  patch.object(flash_sales.MerchantFlashPage, 'scan', autospec=True, side_effect=scan),
+                  patch.object(flash_sales.MerchantFlashPage, 'lookup', autospec=True, side_effect=lookup),
+                  patch('matrix_runtime.tiktok.confirm_local_seller', side_effect=confirm_seller),
+                  patch('matrix_runtime.tiktok.open_environment', side_effect=open_products)):
+                await runtime.execute()
+            runtime.upload.assert_not_awaited()
+            return events, client.post.await_args.kwargs['json']
 
     async def test_browser_errors_report_actual_sanitized_cause(self):
         from types import SimpleNamespace
@@ -581,7 +796,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             browser=SimpleNamespace(contexts=[SimpleNamespace(new_page=AsyncMock(return_value=page))],close=AsyncMock())
             manager=MagicMock();manager.__aenter__=AsyncMock(return_value=SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=AsyncMock(return_value=browser))));manager.__aexit__=AsyncMock(return_value=False)
             hub=SimpleNamespace(environments=AsyncMock(return_value=[{'container_code':'env-7'}]),start=AsyncMock(return_value=9222))
-            with patch('matrix_runtime.HubstudioClient',return_value=hub),patch('matrix_runtime.async_playwright',return_value=manager),patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock) as open_page,self.assertLogs('matrix_runtime',level='WARNING') as logs:
+            with patch('matrix_runtime.HubstudioClient',return_value=hub),patch('matrix_runtime.async_playwright',return_value=manager),patch('matrix_runtime.flash_sales.MerchantFlashPage.open',new_callable=AsyncMock) as open_page,self.assertLogs('matrix_runtime',level='WARNING') as logs:
                 await runtime.execute()
             open_page.assert_awaited_once()
             report=client.post.await_args.kwargs['json']

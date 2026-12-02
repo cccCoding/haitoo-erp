@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import {computed, onMounted, onUnmounted, ref} from 'vue'
+import {computed, onMounted, onUnmounted, ref, watch} from 'vue'
 import axios from 'axios'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {financeRangePreset, validateFinanceDateRange} from '../finance'
 import {label, matrixRequestError, matrixTime} from './matrix'
+import MatrixOrderTrend from './MatrixOrderTrend.vue'
 import './matrix-shop-detail.css'
 
 type Amounts = {currency:string; revenue:string; settlement:string}
@@ -14,16 +15,24 @@ type OrderRow = {
   items:{seller_sku:string;quantity:number}[]|null; totals:Amounts[]; statements:Statement[];
 }
 type SyncRun = {id:number; status:string; stage:string; error:string|null; saved_batches?:number; total_batches?:number}
-type ReportRun = SyncRun & {orders_saved:boolean; collection_pending?:boolean}
+type ReportRun = SyncRun & {orders_saved:boolean; collection_pending?:boolean; skip_reason?:string|null; selected_steps?:('orders'|'settlements')[]}
 type ShopType = 'cross_border' | 'local'
 type OrderList = {
-  orders:OrderRow[]; total:number; synced_at:string|null; sync:SyncRun|null;
+  orders:OrderRow[]; total:number; synced_at:string|null; sync:SyncRun|null; sync_supported:boolean;
   site:'MY'|null; shop_type:ShopType|null; environment_revision:number;
-  settlement:{synced_at:string|null; covered_through:string|null; sync:SyncRun|null};
+  settlement:{synced_at:string|null; covered_through:string|null; sync:SyncRun|null; sync_supported:boolean};
   report_sync:ReportRun|null; report_sync_supported:boolean;
 }
+const syncOptions = [
+  {kind:'orders', title:'同步订单', description:'更新订单状态、卖家 SKU 和数量。'},
+  {kind:'settlements', title:'同步结算单', description:'更新订单关联的结算明细和金额。'},
+] as const
+type SyncItem = (typeof syncOptions)[number]['kind']
+const syncPaths = {orders:'orders/sync', settlements:'settlements/sync', both:'orders/sync-all'} as const
+type SyncKind = keyof typeof syncPaths
 type ImportKind = '' | 'orders' | 'settlements'
 type OrderFilters = {start:string; end:string; order_number?:string; order_statuses?:string[]}
+type OrderDay = {date:string; count:number|null}
 
 const props = defineProps<{token:string; installUuid?:string; readOnly?:boolean; environment:{id:number; name:string}}>()
 const emit = defineEmits<{changed:[]; unauthorized:[]}>()
@@ -34,7 +43,11 @@ const auth = () => ({Authorization:`Bearer ${props.token}`, ...(props.installUui
 const pageSizes = [20, 50, 100, 500]
 const pageSize = ref(50), page = ref(1), expanded = ref<number|null>(null)
 const data = ref<OrderList|null>(null), scroll = ref<HTMLElement|null>(null)
+const trend = ref<OrderDay[]|null>(null), trendLoading = ref(false), trendError = ref('')
+let trendRequest:AbortController|undefined
 const loading = ref(false), submitting = ref(false), loadingError = ref(''), submitError = ref(''), notice = ref('')
+const syncDialog = ref(false), syncError = ref('')
+const syncSelection = ref({orders:false, settlements:false})
 const importing = ref(false), uploading = ref(false), importError = ref(''), importKind = ref<ImportKind>('')
 const selectedSite = ref<'MY'|''>(''), selectedShopType = ref<ShopType|''>(''), savingProfile = ref(false)
 const file = ref<File|null>(null), sheets = ref<string[]>([]), sheet = ref('')
@@ -51,19 +64,60 @@ const statusLabel = computed(() => selectedStatuses.value.length > 1
 const dateError = computed(() => validateFinanceDateRange(start.value, end.value))
 const pageCount = computed(() => Math.max(1, Math.ceil((data.value?.total || 0) / pageSize.value)))
 const isActive = (run?:SyncRun|null) => run?.status === 'queued' || run?.status === 'running'
-const legacyOrders = computed(() => data.value?.sync)
-const legacySettlements = computed(() => data.value?.settlement.sync)
+const orderSync = computed(() => data.value?.sync)
+const settlementSync = computed(() => data.value?.settlement.sync)
 const statusRun = computed(() => data.value?.report_sync)
-const anyActive = computed(() => isActive(statusRun.value) || isActive(legacyOrders.value) || isActive(legacySettlements.value))
-const showLegacy = computed(() => !statusRun.value || isActive(legacyOrders.value) || isActive(legacySettlements.value))
-const reportFailed = computed(() => ['failed','partial_success','awaiting_attention'].includes(statusRun.value?.status || ''))
+const anyActive = computed(() => isActive(statusRun.value) || isActive(orderSync.value) || isActive(settlementSync.value))
+const visibleRuns = computed(() => {
+  const runs = [
+    {kind:'both', title:'订单和结算单', run:statusRun.value},
+    {kind:'orders', title:'订单', run:orderSync.value},
+    {kind:'settlements', title:'结算单', run:settlementSync.value},
+  ].flatMap(({run, ...entry}) => run ? [{...entry, run}] : []).sort((a,b) => b.run.id - a.run.id)
+  return runs.filter(({kind, run}, index) => {
+    if (index === 0 || isActive(run)) return true
+    if (!['failed','partial_success','awaiting_attention'].includes(run.status)) return false
+    if (kind === 'both') return run.id > (orderSync.value?.id ?? 0) || run.id > (settlementSync.value?.id ?? 0)
+    return run.id > (statusRun.value?.id ?? 0)
+  })
+})
+const visibleReport = computed(() => visibleRuns.value.some(entry => entry.kind === 'both') ? statusRun.value : null)
+const hasSyncStatus = computed(() => !!visibleRuns.value.length || !!data.value?.synced_at || !!data.value?.settlement.covered_through)
 const profileReady = computed(() => !!(data.value?.site && data.value.shop_type))
+const syncSupported = computed(() => ({
+  both:!!data.value?.report_sync_supported,
+  orders:!!data.value?.sync_supported,
+  settlements:!!data.value?.settlement.sync_supported,
+}))
+const syncAvailable = computed(() => Object.values(syncSupported.value).some(Boolean))
+const selectedSyncKind = computed<SyncKind|null>(() => {
+  const {orders, settlements} = syncSelection.value
+  if (orders && settlements) return 'both'
+  return orders ? 'orders' : settlements ? 'settlements' : null
+})
+const selectionSupported = computed(() => !!selectedSyncKind.value && syncSupported.value[selectedSyncKind.value])
+const canSync = computed(() => !props.readOnly && profileReady.value && !submitting.value && !anyActive.value && syncAvailable.value)
+function syncItemAvailable(kind:SyncItem) {
+  return syncSupported.value[kind] || syncSupported.value.both
+}
+watch(syncSupported, () => {
+  for (const {kind} of syncOptions) {
+    if (!syncItemAvailable(kind)) syncSelection.value[kind] = false
+  }
+})
 const canSaveProfile = computed(() => !!(data.value && (data.value.site || selectedSite.value) && (data.value.shop_type || selectedShopType.value)))
 const importConfig = computed(() => importKind.value === 'orders'
   ? {ext:'.csv', format:'CSV', max:64, source:'管理订单'}
   : {ext:'.xlsx', format:'XLSX', max:20, source:data.value?.shop_type === 'local' ? '财务 → 交易 → 已结算' : '财务 → 结算单'})
-let disposed = false, request = 0, syncKey = ''
+let disposed = false, request = 0
+const pendingSync:Partial<Record<SyncKind,{key:string; previousRun?:number}>> = {}
 let timer:ReturnType<typeof setInterval> | undefined
+
+function syncRun(kind:SyncKind, current:OrderList|null) {
+  if (kind === 'orders') return current?.sync
+  if (kind === 'settlements') return current?.settlement.sync
+  return current?.report_sync
+}
 
 function amount(value:string) {
   const [whole, decimal = ''] = value.split('.')
@@ -99,13 +153,36 @@ async function load(quiet = false) {
     }})
     if (disposed || id !== request) return
     const wasActive = anyActive.value
+    const previous = data.value
     data.value = response.data
+    for (const kind of Object.keys(pendingSync) as SyncKind[]) {
+      const attempt = pendingSync[kind]
+      const run = syncRun(kind, response.data)
+      if (attempt && run && run.id !== attempt.previousRun) delete pendingSync[kind]
+    }
     loadingError.value = ''
     if (wasActive && !anyActive.value) emit('changed')
+    if ((previous && previous.synced_at !== data.value.synced_at) || (wasActive && !anyActive.value)) void loadTrend()
   } catch (cause) {
     if (!disposed && id === request && (!quiet || !data.value)) loadingError.value = failure(cause)
   } finally {
     if (id === request) loading.value = false
+  }
+}
+
+async function loadTrend() {
+  trendRequest?.abort()
+  const controller = new AbortController()
+  trendRequest = controller
+  trendLoading.value = true
+  trendError.value = ''
+  try {
+    const {data:result} = await api.get<{daily:OrderDay[]}>(`${endpoint}/orders/trend`, {headers:auth(), signal:controller.signal})
+    if (!controller.signal.aborted) trend.value = result.daily
+  } catch (cause) {
+    if (!controller.signal.aborted && !axios.isCancel(cause)) trendError.value = failure(cause)
+  } finally {
+    if (!controller.signal.aborted) trendLoading.value = false
   }
 }
 
@@ -171,22 +248,41 @@ async function saveProfile() {
   }
 }
 
+function openSync() {
+  if (!canSync.value) return
+  syncSelection.value = {orders:syncItemAvailable('orders'), settlements:false}
+  syncError.value = ''
+  syncDialog.value = true
+}
+
+function closeSync() {
+  if (!submitting.value) syncDialog.value = false
+}
+
 async function synchronize() {
-  if (props.readOnly || !profileReady.value || submitting.value || anyActive.value || !data.value?.report_sync_supported) return
+  const kind = selectedSyncKind.value
+  if (!syncDialog.value || !canSync.value || !kind || !selectionSupported.value) return
   submitting.value = true
-  submitError.value = notice.value = ''
-  syncKey ||= crypto.randomUUID()
+  syncError.value = submitError.value = notice.value = ''
+  const attempt = pendingSync[kind] ??= {key:crypto.randomUUID(), previousRun:syncRun(kind, data.value)?.id}
   try {
-    const response = await api.post<{run_id:number}>(`${endpoint}/orders/sync-all`, {}, {headers:{...auth(), 'Idempotency-Key':syncKey}})
+    const response = await api.post<{run_id:number}>(`${endpoint}/${syncPaths[kind]}`, {}, {headers:{...auth(), 'Idempotency-Key':attempt.key}})
     if (disposed) return
-    syncKey = ''
-    if (data.value) data.value.report_sync = {id:response.data.run_id, status:'queued', stage:'queued', error:null, orders_saved:false}
+    delete pendingSync[kind]
+    const run = {id:response.data.run_id, status:'queued', stage:'queued', error:null}
+    if (data.value) {
+      if (kind === 'orders') data.value.sync = run
+      else if (kind === 'settlements') data.value.settlement.sync = run
+      else data.value.report_sync = {...run, orders_saved:false}
+    }
+    syncDialog.value = false
     emit('changed')
     await load(true)
   } catch (cause) {
     if (!disposed) {
-      if (axios.isAxiosError(cause) && cause.response) syncKey = ''
-      submitError.value = failure(cause)
+      const status = axios.isAxiosError(cause) ? cause.response?.status : undefined
+      if (status && status < 500) delete pendingSync[kind]
+      syncError.value = failure(cause)
     }
   } finally {
     submitting.value = false
@@ -241,6 +337,10 @@ async function upload() {
       ignored = adjustments.length ? `，另有 ${counts.ignored} 条非订单记录，合计 ${adjustments.join('、')}` : `，忽略 ${counts.ignored} 条非订单记录`
     }
     notice.value = `导入完成，新增 ${counts.created}、更新 ${counts.updated}、未变化 ${counts.unchanged} ${unit}${ignored}。`
+    if (kind === 'orders') {
+      emit('changed')
+      void loadTrend()
+    }
     changePage(1)
   } catch (cause) {
     if (disposed) return
@@ -260,45 +360,53 @@ async function upload() {
 onMounted(() => {
   document.addEventListener('pointerdown', closeStatusFilterOutside)
   void load()
+  void loadTrend()
   timer = setInterval(() => {
-    if (!loading.value && !submitting.value && !uploading.value && !savingProfile.value && (anyActive.value || !data.value?.report_sync_supported || syncKey)) void load(true)
+    if (!loading.value && !submitting.value && !uploading.value && !savingProfile.value && (anyActive.value || !syncSupported.value.both || Object.keys(pendingSync).length)) void load(true)
   }, 5000)
 })
 onUnmounted(() => {
   disposed = true
+  trendRequest?.abort()
   document.removeEventListener('pointerdown', closeStatusFilterOutside)
   if (timer) clearInterval(timer)
 })
 </script>
 
 <template>
-  <div :inert="importing">
-    <div v-if="statusRun || legacyOrders || legacySettlements || data?.synced_at || data?.settlement.covered_through" class="order-status" role="status">
-      <div class="mx-shop-meta order-sync-meta">
-        <span v-if="statusRun" class="order-sync-summary">
-          <span class="order-pill" :data-tone="tone(statusRun.status)">{{statusRun.status === 'succeeded' ? '同步成功' : label(statusRun.status)}}</span>
-          #{{statusRun.id}}
-        </span>
-        <template v-if="showLegacy">
-          <span v-if="legacyOrders" class="order-sync-summary">订单 #{{legacyOrders.id}} <span class="order-pill" :data-tone="tone(legacyOrders.status)">{{label(legacyOrders.status)}}</span></span>
-          <span v-if="legacySettlements" class="order-sync-summary">结算单 #{{legacySettlements.id}} <span class="order-pill" :data-tone="tone(legacySettlements.status)">{{label(legacySettlements.status)}}</span>
-            <span v-if="legacySettlements.total_batches && legacySettlements.status !== 'succeeded'">已保存 {{legacySettlements.saved_batches}} / {{legacySettlements.total_batches}} 批</span>
+  <div :inert="importing || syncDialog">
+    <div v-if="hasSyncStatus || !readOnly" class="mx-shop-topbar order-topbar">
+      <div v-if="hasSyncStatus" class="order-status" role="status">
+        <div class="mx-shop-meta order-sync-meta">
+          <span v-for="{kind,title,run} in visibleRuns" :key="kind" class="order-sync-summary">
+            <span>{{kind==='both'&&visibleReport?.selected_steps?.length===1?(visibleReport.selected_steps[0]==='orders'?'订单':'结算单'):title}}同步 #{{run.id}}</span>
+            <span v-if="kind === 'both' && visibleReport?.skip_reason" class="order-pill" :title="visibleReport.skip_reason">已跳过</span>
+            <span v-else class="order-pill" :data-tone="tone(run.status)">{{label(run.status)}}</span>
+            <span v-if="kind === 'settlements' && run.total_batches && run.status !== 'succeeded'">已保存 {{run.saved_batches}} / {{run.total_batches}} 批</span>
           </span>
+          <span v-if="data?.synced_at">订单同步于 {{matrixTime(data.synced_at)}}</span>
+          <span v-if="data?.settlement.covered_through">结算覆盖至 {{data.settlement.covered_through}}</span>
+        </div>
+        <div v-if="visibleReport && visibleReport.status !== 'succeeded'" class="order-sync-progress">
+          <span v-if="visibleReport.collection_pending">店铺采集完成后同步订单和结算单</span>
+          <template v-else>
+            <span v-if="!visibleReport.selected_steps||visibleReport.selected_steps.includes('orders')">订单 {{visibleReport.orders_saved ? '已保存' : visibleReport.status === 'queued' ? '待处理' : visibleReport.status === 'running' ? '正在同步' : '未完成'}}</span>
+            <span v-if="!visibleReport.selected_steps||visibleReport.selected_steps.includes('settlements')">结算单 {{visibleReport.total_batches ? `已保存 ${visibleReport.saved_batches} / ${visibleReport.total_batches} 批` : visibleReport.stage==='collecting_settlements'&&visibleReport.status==='running'?'正在同步':visibleReport.status==='queued'||visibleReport.status==='running'?'待处理':'未完成'}}</span>
+          </template>
+          <span v-if="visibleReport.status === 'running' && visibleReport.stage !== visibleReport.status">{{label(visibleReport.stage)}}</span>
+        </div>
+        <template v-for="{kind,title,run} in visibleRuns" :key="kind">
+          <p v-if="run.error" class="order-sync-error">{{title}}同步 #{{run.id}} · {{run.error}}</p>
         </template>
-        <span v-if="data?.synced_at">订单同步于 {{matrixTime(data.synced_at)}}</span>
-        <span v-if="data?.settlement.covered_through">结算覆盖至 {{data.settlement.covered_through}}</span>
       </div>
-      <div v-if="statusRun && statusRun.status !== 'succeeded'" class="order-sync-progress">
-        <span v-if="statusRun.collection_pending">店铺采集完成后同步订单和结算单</span>
-        <template v-else>
-          <span>订单 {{statusRun.orders_saved ? '已保存' : statusRun.status === 'queued' ? '待处理' : statusRun.status === 'running' ? '正在同步' : '未完成'}}</span>
-          <span>结算单 {{statusRun.total_batches ? `已保存 ${statusRun.saved_batches} / ${statusRun.total_batches} 批` : statusRun.orders_saved ? statusRun.status === 'running' ? '正在同步' : '未完成' : '待处理'}}</span>
-        </template>
-        <span v-if="statusRun.status === 'running' && statusRun.stage !== statusRun.status">{{label(statusRun.stage)}}</span>
+      <div v-if="!readOnly" class="order-actions">
+        <button type="button" class="mx-shop-button" :disabled="!profileReady" aria-haspopup="dialog" @click="openImport">导入</button>
+        <button type="button" class="primary mx-shop-button" :disabled="!canSync" aria-haspopup="dialog" @click="openSync">
+          {{submitting || anyActive ? '同步中…' : '同步'}}
+        </button>
       </div>
-      <p v-if="reportFailed && statusRun?.error" class="order-sync-error">{{statusRun.error}}</p>
-      <p v-if="showLegacy && (legacyOrders?.error || legacySettlements?.error)" class="order-sync-error">{{[legacyOrders?.error,legacySettlements?.error].filter(Boolean).join('。')}}</p>
     </div>
+    <MatrixOrderTrend :daily="trend" :loading="trendLoading" :error="trendError" @retry="loadTrend"/>
     <div :id="dateLayer"></div>
     <div class="mx-shop-toolbar order-toolbar">
       <form class="order-filters" aria-label="订单筛选" @submit.prevent="applyFilters">
@@ -327,12 +435,6 @@ onUnmounted(() => {
         </div>
         <button type="submit" class="mx-shop-button" :disabled="loading || !!dateError">查询</button>
       </form>
-      <div v-if="!readOnly" class="order-actions">
-        <button type="button" class="mx-shop-button" :disabled="!profileReady" aria-haspopup="dialog" @click="openImport">导入</button>
-        <button type="button" class="primary mx-shop-button" :disabled="!profileReady || submitting || anyActive || !data?.report_sync_supported" @click="synchronize">
-          {{submitting || anyActive ? '同步中…' : '同步'}}
-        </button>
-      </div>
     </div>
 
     <form v-if="data && !readOnly && !profileReady" class="order-profile" @submit.prevent="saveProfile">
@@ -352,8 +454,7 @@ onUnmounted(() => {
       </label>
       <button type="submit" class="mx-shop-button" :disabled="!canSaveProfile || savingProfile">保存设置</button>
     </form>
-    <p v-else-if="data && !readOnly && !data.report_sync_supported" class="order-hint">请更新或重启连接器以使用订单和结算单同步。</p>
-    <p v-else-if="data && !readOnly && !data.settlement.covered_through && !anyActive" class="order-hint">首次同步结算单时覆盖最近 90 天（含当天），更早的数据可通过「导入」补录。</p>
+    <p v-else-if="data && !readOnly && !syncAvailable" class="order-hint">请更新或重启连接器以使用订单和结算单同步。</p>
 
     <p v-if="loadingError" class="order-message order-error" role="alert">{{loadingError}} <button type="button" class="order-link" :disabled="loading" @click="load()">重试</button></p>
     <p v-if="submitError" class="order-message order-error" role="alert">{{submitError}}</p>
@@ -405,6 +506,35 @@ onUnmounted(() => {
     </footer>
   </div>
   <Teleport to="body">
+    <div v-if="syncDialog" class="modal-backdrop order-sync-backdrop" @click.self="closeSync">
+      <section v-dialog-focus="{close:closeSync,busy:submitting}" class="modal-card order-sync-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-order-sync-title" aria-describedby="matrix-order-sync-shop">
+        <header class="order-sync-header">
+          <div>
+            <h2 id="matrix-order-sync-title">同步店铺数据</h2>
+            <p id="matrix-order-sync-shop">{{environment.name}}</p>
+          </div>
+          <button type="button" class="mx-shop-button order-sync-close" :disabled="submitting" aria-label="关闭同步弹窗" @click="closeSync">×</button>
+        </header>
+        <form class="order-sync-form" @submit.prevent="synchronize">
+          <fieldset :disabled="submitting || anyActive">
+            <legend>选择同步范围</legend>
+            <label v-for="option in syncOptions" :key="option.kind" class="order-sync-choice"
+              :class="{selected:syncSelection[option.kind], unavailable:!syncItemAvailable(option.kind)}">
+              <span><strong>{{option.title}}</strong><small>{{syncItemAvailable(option.kind) ? option.description : '当前连接器暂不支持此同步方式'}}</small></span>
+              <input v-model="syncSelection[option.kind]" type="checkbox" :aria-label="option.title" :disabled="!syncItemAvailable(option.kind)" @change="syncError=''">
+            </label>
+          </fieldset>
+          <p v-if="syncSelection.settlements" class="order-sync-note">首次同步结算单时覆盖最近 90 天（含当天），更早的数据可通过「导入」补录。</p>
+          <p v-if="syncError" class="order-message order-error" role="alert">{{syncError}}</p>
+          <p v-else-if="anyActive" class="order-message" role="status">当前店铺已有同步任务，请等待完成。</p>
+          <p v-else-if="selectedSyncKind && !selectionSupported" class="order-message" role="status">{{selectedSyncKind === 'both' ? '当前连接器暂不支持同时同步，请选择一项。' : '当前连接器仅支持同时同步，请勾选两项。'}}</p>
+          <footer class="order-sync-footer">
+            <button type="button" class="mx-shop-button" :disabled="submitting" @click="closeSync">取消</button>
+            <button type="submit" class="primary mx-shop-button" :disabled="!canSync || !selectionSupported">{{submitting ? '提交中…' : '开始同步'}}</button>
+          </footer>
+        </form>
+      </section>
+    </div>
     <div v-if="importing" class="modal-backdrop order-import-backdrop" @click.self="closeImport">
       <section v-dialog-focus="{close:closeImport,busy:uploading}" class="modal-card order-import" role="dialog" aria-modal="true" aria-labelledby="matrix-order-import-title">
         <header class="order-import-header">
@@ -443,9 +573,11 @@ onUnmounted(() => {
 <style scoped>
 .order-import-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .order-import-header h2{margin:0;font-size:19px;line-height:1.35}
-.order-status{margin-bottom:14px}
+.order-topbar{flex-wrap:wrap}
+.order-status{flex:1 1 320px;min-width:0}
+.order-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-left:auto}
 .order-toolbar{align-items:flex-end}
-.order-filters,.order-actions{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
+.order-filters{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
 .order-number-filter{display:grid;gap:5px;width:184px;max-width:100%;margin:0;color:var(--erp-text-secondary);font-size:12px}
 .order-number-filter input{width:100%;min-width:0;height:34px;margin:0;padding:6px 12px;border:1px solid #dfe3ef;border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
 .order-number-filter input:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
@@ -510,13 +642,48 @@ onUnmounted(() => {
 .order-import-field input::file-selector-button{margin-right:8px;padding:5px 9px;border:1px solid var(--erp-control-border);border-radius:5px;background:var(--erp-surface-subtle);color:var(--erp-text-secondary);font:inherit;cursor:pointer}
 .order-import-form>.order-message{margin:12px 0 0}
 .order-import-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.order-sync-backdrop{z-index:100}
+.order-sync-dialog{
+  width:min(460px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;overflow:auto;
+  color:var(--erp-text);background:var(--erp-surface);border:1px solid var(--erp-border);border-radius:16px;
+  box-shadow:0 20px 64px rgb(var(--erp-shadow-rgb) / 22%);
+}
+.order-sync-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:22px 24px 16px;border-bottom:1px solid var(--erp-border)}
+.order-sync-header h2{margin:0;font-size:21px;line-height:1.35}
+.order-sync-header p{margin:5px 0 0;color:var(--erp-muted);font-size:13px;overflow-wrap:anywhere}
+.order-sync-close{flex:none;width:34px;padding:0;border-color:transparent;background:var(--erp-surface-subtle);font-size:21px;line-height:1}
+.order-sync-close:hover:not(:disabled){color:var(--erp-primary);background:var(--erp-primary-soft)}
+.order-sync-form{padding:16px 24px 20px}
+.order-sync-form fieldset{display:grid;gap:8px;min-width:0;margin:0;padding:0;border:0}
+.order-sync-form legend{padding:0;margin:0 0 10px;color:var(--erp-text-secondary);font-size:13px;font-weight:600}
+.order-sync-form legend small{margin-inline-start:4px;color:var(--erp-muted);font-size:12px;font-weight:400}
+.order-sync-choice{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;margin:0;padding:10px 12px;
+  border:1px solid var(--erp-control-border);border-radius:10px;cursor:pointer;
+}
+.order-sync-choice:hover:not(.unavailable){background:var(--erp-surface-subtle);border-color:var(--erp-primary-border)}
+.order-sync-choice.selected:not(.unavailable){border-color:var(--erp-primary);background:var(--erp-primary-soft)}
+.order-sync-choice:has(input:focus-visible){outline:2px solid var(--erp-primary);outline-offset:2px}
+.order-sync-choice strong,.order-sync-choice small{display:block;line-height:1.5}
+.order-sync-choice strong{font-size:14px}
+.order-sync-choice small{margin-top:2px;color:var(--erp-muted);font-size:12px;font-weight:400}
+.order-sync-choice input{width:16px;height:16px;margin:0;accent-color:var(--erp-primary)}
+.order-sync-choice.unavailable,.order-sync-form fieldset:disabled .order-sync-choice{cursor:default}
+.order-sync-choice.unavailable{background:var(--erp-surface-subtle);color:var(--erp-muted)}
+.order-sync-note{
+  margin:12px 0 0;padding:9px 11px;border-inline-start:3px solid var(--erp-primary-border);border-radius:6px;
+  background:var(--erp-surface-subtle);color:var(--erp-text-secondary);font-size:12px;line-height:1.65;
+}
+.order-sync-form>.order-message{margin:12px 0 0}
+.order-sync-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.order-sync-footer button{min-height:38px;padding-inline:16px;font-size:13px}
 @media(max-width:700px){
   .order-filters{width:100%;min-width:0}
   .order-date{width:auto;flex:1 1 170px}
-  .order-actions{margin-left:auto}
 }
 @media(max-width:520px){
   .order-filters{display:grid;grid-template-columns:minmax(0,1fr) auto}
   .order-number-filter,.order-status-filter{grid-column:1 / -1}
+  .order-sync-header,.order-sync-form{padding-inline:16px}
 }
 </style>

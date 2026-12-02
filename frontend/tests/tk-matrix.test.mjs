@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {operationDisplay,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError} from '../src/hub/matrix.ts'
+import {currentTaskSummary,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
 
 test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
  assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
@@ -51,6 +51,30 @@ test('matrix filters omit an unset collected value and preserve explicit boolean
  }
 })
 test('unknown values remain different from real zero',()=>{assert.equal(display(null),'—');assert.equal(display(0),'0');assert.equal(percent(null),'—');assert.equal(percent(0),'0.00%')})
+test('order trend cards split today, yesterday and rolling windows while keeping unknown days',()=>{
+ const daily=Array.from({length:30},(_,index)=>({
+  date:new Date(Date.UTC(2026,10,7+index)).toISOString().slice(0,10),
+  count:index===29?3:index===28?null:index===27?2:0,
+ }))
+ const cards=orderTrendCards(daily)
+ assert.deepEqual(cards.map(({label,value})=>[label,value]),[
+  ['今日订单数','3'],['昨日订单数','—'],['近 7 天订单数','5'],['近 30 日订单数','5'],
+ ])
+ assert.equal(cards[0].note,'12-06')
+ assert.equal(cards[0].accent,true)
+ assert.equal(cards[0].missing,'')
+ assert.equal(cards[1].note,'12-05')
+ assert.equal(cards[1].missing,'未统计')
+ assert.equal(cards[2].note,'11-30 至 12-06')
+ assert.equal(cards[2].missing,'1 天未统计')
+ assert.equal(cards[3].note,'11-07 至 12-06')
+ assert.equal(cards[3].missing,'1 天未统计')
+ const covered=orderTrendCards(Array.from({length:7},(_,index)=>({date:`2026-12-0${index+1}`,count:index===0?0:1})))
+ assert.equal(covered[2].value,'6')
+ assert.equal(covered[2].note,'12-01 至 12-07')
+ assert.equal(covered[2].missing,'')
+ assert.deepEqual(orderTrendCards(null).map(card=>card.value),['—','—','—','—'])
+})
 test('traffic cards combine markets in the same window without country prefixes',()=>{
  const windows=[{site:'MY',impressions:100,clicks:10},{site:'ID',impressions:900,clicks:0}]
  assert.equal(windowBuckets(windows,'impressions'),'1,000')
@@ -143,27 +167,19 @@ test('verification reminders follow active stages and clear on resume or termina
  assert.equal(runDisplayStatus(run),'failed')
  assert.equal(itemDisplayStatus(item),'failed')
 })
-
-test('operation cells show history independently and keep it during queued, failed and cancelled attempts',()=>{
- const last_success_at='2026-11-15T10:30:00Z'
- assert.equal(operationDisplay(null,'listing').text,'未上品')
- assert.equal(operationDisplay(null,'collection').text,'未采集')
- assert.equal(operationDisplay({last_success_at},'listing').text,'11-15 18:30')
- for(const [status,text] of [['queued','排队中'],['failed','失败'],['cancelled','已取消'],['awaiting_attention','待人工处理']]){
-  const cell=operationDisplay({status,last_success_at},'collection')
-  assert.equal(cell.text,text)
-  assert.equal(cell.detail,'上次成功：11-15 18:30')
-  assert.match(cell.title,/2026-11-15 18:30:00/)
+test('current task hint appears only when the latest execution needs intervention',()=>{
+ const failed={tasks:['promotion.flash_sale.renew'],status:'failed',stage:'failed',submission:'not_started'}
+ const waiting={tasks:['shop.collect'],status:'running',stage:'waiting_verification',submission:'not_started'}
+ const unknown={tasks:['listing.catalog'],status:'awaiting_attention',stage:'awaiting_attention',submission:'unknown'}
+ assert.deepEqual(currentTaskSummary([waiting,failed]),{text:'店铺采集 · 等待人工验证',tone:'awaiting_attention'})
+ assert.deepEqual(currentTaskSummary([unknown,waiting]),{text:'自动上品 · 结果未知',tone:'awaiting_attention'})
+ assert.equal(currentTaskSummary([failed,unknown]).text,'秒杀续期 · 失败待处理')
+ assert.equal(currentTaskSummary([{...waiting,stage:'waiting_login'}]).text,'店铺采集 · 等待人工登录')
+ assert.equal(currentTaskSummary([{...waiting,status:'awaiting_attention'}]).text,'店铺采集 · 待人工处理')
+ assert.equal(currentTaskSummary([{...failed,tasks:['listing.catalog','shop.collect'],status:'partial_success'}]).text,'自动上品 + 店铺采集 · 部分成功')
+ for(const status of ['queued','running','succeeded','cancelled']){
+  const latest={tasks:['shop.orders.collect'],status,stage:'downloading_orders',submission:'not_started'}
+  assert.equal(currentTaskSummary([latest,unknown,failed]),null)
  }
-})
-test('operation cells show only their own stages and completed business results override whole-task failures',()=>{
- assert.equal(operationDisplay({status:'running',stage:'waiting_supply'},'listing').text,'等待货盘')
- assert.equal(operationDisplay({status:'running',stage:'waiting_supply'},'collection').text,'等待前置步骤')
- assert.equal(operationDisplay({status:'running',stage:'collecting_products'},'collection').text,'采集商品及SKU')
- assert.equal(operationDisplay({status:'running',stage:'validating_collection',collection_status:'staged'},'collection').text,'校验中')
- assert.equal(operationDisplay({status:'failed',submission:'confirmed',last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'11-15 18:30')
- assert.equal(operationDisplay({status:'partial_success',submission:'confirmed',partial:true,last_success_at:'2026-11-15T10:30:00Z'},'listing').text,'部分成功')
- assert.equal(operationDisplay({status:'running',submission:'unknown'},'listing').text,'结果未知')
- assert.equal(operationDisplay({status:'running',stage:'waiting_verification'},'collection').text,'等待人工验证')
- assert.equal(operationDisplay({status:'failed',collection_status:'committed',last_success_at:'2026-11-15T10:30:00Z'},'collection').text,'11-15 18:30')
+ assert.equal(currentTaskSummary(),null)
 })

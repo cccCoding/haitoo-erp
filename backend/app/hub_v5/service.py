@@ -18,6 +18,17 @@ from .schemas import COLLECTION_REPORTS_CAPABILITY, ORDERS_TASK, REPORTS_TASK, S
 
 ACTIVE = ("queued", "running", "awaiting_attention")
 TERMINAL = ("succeeded", "partial_success", "failed", "cancelled")
+TASK_LABELS = {
+    "shop.collect": "店铺采集",
+    "listing.catalog": "自动上品",
+    "promotion.flash_sale.renew": "秒杀续期",
+    "promotion.flash_sale.collect": "同步秒杀活动",
+    SETTLEMENT_TASK: "同步结算单",
+    ORDERS_TASK: "同步订单",
+    REPORTS_TASK: "同步订单和结算单",
+}
+COLLECTION_TASKS = {"orders": ORDERS_TASK, "products": "shop.collect", "settlements": SETTLEMENT_TASK}
+COLLECTION_LABELS = {"orders": "订单", "products": "商品", "settlements": "结算单"}
 MARKETS = {"MY", "ID"}
 SHOP_TYPES = {"cross_border": "跨境店", "local": "本土店"}
 PROFILE_KEYS = {("MY", "cross_border"): "MY", ("MY", "local"): "MY:local"}
@@ -35,6 +46,19 @@ def profile_key(target):
 def device_supports(device, task, key, container_code):
     pilot = device.update_state.get('my_local_pilot_environment') if key == 'MY:local' else None
     return key in device.capabilities.get(task, []) and (not pilot or pilot == container_code)
+
+
+def execution_tasks(config, steps=None):
+    selected = steps if steps is not None else config.get("collection_steps")
+    if selected:
+        others = () if steps is not None else (task for task in config["tasks"] if task != "shop.collect")
+        return [*others, *(COLLECTION_TASKS[step] for step in selected)]
+    return config["tasks"]
+
+
+def collection_steps_supported(device, steps, key, container_code):
+    return device.update_state.get("collection_steps") and all(
+        device_supports(device, COLLECTION_TASKS[step], key, container_code) for step in steps)
 
 
 def environment_site(env):
@@ -225,20 +249,25 @@ def own_snapshot(db, actor, shop_id):
         .order_by(MatrixCollection.committed_at.desc(), MatrixCollection.id.desc()).limit(1))
 
 
+def environment_items(db, environment_ids, actor):
+    query = select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).join(
+        MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(
+        MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id,
+        MatrixItem.shop_type == MatrixEnvironment.shop_type,
+        MatrixRun.owner_id == actor.id, MatrixItem.environment_id.in_(environment_ids))
+    if agent_id := db.info.get("matrix_local_agent_id"):
+        query = query.where(MatrixItem.agent_id == agent_id)
+    return query
+
+
 def operation_views(db, environment_ids, actor):
     """按任务类型读取最近进度和历史成功记录，按当前账号与本机设备隔离。"""
     views = {identity: {} for identity in environment_ids}
     if not views:
         return views
     for name, task in (("listing", "listing.catalog"), ("collection", "shop.collect")):
-        base = select(MatrixItem.id).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).join(
-            MatrixEnvironment, MatrixEnvironment.id == MatrixItem.environment_id).where(
-            MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id,
-            MatrixItem.shop_type == MatrixEnvironment.shop_type,
-            MatrixRun.owner_id == actor.id, MatrixItem.environment_id.in_(environment_ids),
+        base = environment_items(db, environment_ids, actor).where(
             MatrixRun.frozen["config"]["tasks"].cast(String).contains('"' + task + '"'))
-        if db.info.get("matrix_local_agent_id"):
-            base = base.where(MatrixItem.agent_id == db.info["matrix_local_agent_id"])
         success = MatrixItem.submission == "confirmed" if name == "listing" else MatrixItem.collection_status == "committed"
         for historical in (False, True):
             if historical:
@@ -280,9 +309,11 @@ def env_view(db, env, actor, operations=None):
         MatrixAccess.available.is_(True), HubAgent.company_id == actor.company_id, HubAgent.is_active.is_(True),
         HubAgent.user_id == actor.id,
         HubAgent.id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True)).all()
-    item = db.scalar(select(MatrixItem).where(MatrixItem.environment_id == env.id, MatrixItem.shop_type == env.shop_type,
-        MatrixItem.agent_id == db.info["matrix_local_agent_id"] if db.info.get("matrix_local_agent_id") else True,
-        MatrixItem.run_id.in_(select(MatrixRun.id).where(MatrixRun.owner_id == actor.id))).order_by(MatrixItem.id.desc()).limit(1))
+    # 先取最近一次执行，成功或取消也会遮蔽更早的异常。
+    latest = db.execute(environment_items(db, [env.id], actor)
+        .with_only_columns(MatrixItem, MatrixRun.frozen["config"]["tasks"])
+        .order_by(MatrixItem.id.desc()).limit(1)).one_or_none()
+    item, tasks = latest if latest else (None, None)
     shop = db.get(MatrixShop, env.shop_id) if env.shop_id else None
     snap = own_snapshot(db, actor, shop.id) if shop else None
     return {"id": env.id, "name": env.name, "container_code": env.container_code, "serial": env.serial, "group": env.group_name,
@@ -291,6 +322,8 @@ def env_view(db, env, actor, operations=None):
         "account_names": env.account_names, "hub_identity": env.hub_identity, "observed_at": instant(env.observed_at),
         "shop": {"id": shop.id, "external_id": shop.external_id, "name": shop.name} if shop else None,
         "devices": [device_view(db, a) for a in agents], "latest_item": item_view(item) if item else None,
+        "current_tasks": [{"tasks": tasks or [], "status": item.status, "stage": item.stage,
+                           "submission": item.submission}] if item else [],
         "snapshot": snapshot_view(db, snap) if snap else None,
         "operations": operations if operations is not None else operation_views(db, [env.id], actor)[env.id]}
 
@@ -331,7 +364,7 @@ def save_operation(db, actor, payload, identity=None):
     guard(db, actor.company_id); enabled(db, actor.company_id)
     operation = get_operation(db, actor, identity) if identity else None
     if operation and operation.revision != payload.expected_revision: fail("操作方案已修改，请刷新后重试")
-    config = payload.model_dump(exclude={"name", "expected_revision"})
+    config = payload.model_dump(exclude={"name", "expected_revision"}, exclude_none=True)
     validate_operation(db, actor, config)
     from .scheduling import daily_times, maximum_gap, RENEW_TASK
     linked_plans = list(db.scalars(select(MatrixPlan).where(MatrixPlan.company_id==actor.company_id, MatrixPlan.owner_id==actor.id, MatrixPlan.deleted.is_(False)))) if operation else []
@@ -470,6 +503,10 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     if device.paused or device.local_paused:errors.append('执行设备已暂停领取')
     if config.get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
         errors.append('执行设备需要更新连接器才能手动续期所选活动')
+    elif config.get("manual_flash_recheck") and not device.update_state.get("manual_flash_recheck"):
+        errors.append('执行设备需要更新连接器才能逐条复核所选活动')
+    if config.get("products_only") and not device.update_state.get("products_only"):
+        errors.append('请更新本机连接器后再同步商品')
     for env in envs:
         site = environment_site(env)
         key = PROFILE_KEYS.get((site, env.shop_type))
@@ -479,11 +516,11 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
         if env.hub_identity != device.hub_identity: errors.append(f"{env.name}：Hub身份不匹配")
         access=db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id==agent.id,MatrixAccess.environment_id==env.id))
         if not access or access.seen_at<utcnow()-timedelta(minutes=5):errors.append(f'{env.name}：目录已过期，请同步环境')
-        for task in config["tasks"]:
+        if key and config.get("collection_steps") and not collection_steps_supported(device, config["collection_steps"], key, env.container_code):
+            errors.append(f"{env.name}：请更新连接器以执行所选采集步骤")
+        for task in execution_tasks(config):
             if key and not device_supports(device, task, key, env.container_code):
-                action = {"shop.collect": "店铺采集", "listing.catalog": "自动上品", "promotion.flash_sale.renew": "秒杀续期",
-                    "promotion.flash_sale.collect": "同步秒杀活动", SETTLEMENT_TASK: "同步结算单",
-                    ORDERS_TASK: "同步订单", REPORTS_TASK: "同步订单和结算单"}[task]
+                action = TASK_LABELS[task]
                 market = '马来西亚本土店的' if env.shop_type == 'local' else '马来西亚站'
                 errors.append(f"{env.name}：连接器暂未提供{market}{action}能力，请更新或重启连接器后重试")
         if key and "listing.catalog" in config["tasks"]:
@@ -501,18 +538,20 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
         "parameters": {field: value["parameters"][field]
                        for field in ("template_id", "category_catalog_id", "link_count")}}
         for key, value in strategies.items()}
-    frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation.name if operation else "临时执行", "agent_id": agent_id, "strategies": strategy_refs, "errors": errors,
+    operation_name = operation.name if operation else "同步商品" if config.get("products_only") else "临时执行"
+    frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation_name, "agent_id": agent_id, "strategies": strategy_refs, "errors": errors,
         "executor": {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}}
     row = MatrixPreview(company_id=actor.company_id, owner_id=actor.id, plan_id=plan.id if plan else None, revision=revision,
         token_hash=digest(raw), payload=frozen, expires_at=utcnow() + timedelta(minutes=5))
     db.add(row)
     if commit: db.commit()
-    return {"preview_token": raw, "plan_id": plan.id if plan else None, "operation_id": operation.id if operation else None, "operation_name": operation.name if operation else "临时执行", "revision": revision, "environments": summaries, "errors": errors,
+    return {"preview_token": raw, "plan_id": plan.id if plan else None, "operation_id": operation.id if operation else None, "operation_name": operation_name, "revision": revision, "environments": summaries, "errors": errors,
         "strategies": {key: {"name": value["name"], **value["parameters"],
             "title_mode": value["title_selection"]["mode"],
             "selected_titles": [row["title"] for row in value["title_selection"].get("titles", [])]}
             for key, value in strategies.items()}, "tasks": config["tasks"],
-        "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id}
+        "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id,
+        "collection_steps": config.get("collection_steps")}
 
 
 def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True, request_context=None):
@@ -552,15 +591,19 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
             shop_type=env.get('shop_type', 'cross_border')))
     audit(db, actor, "run.create", run.id, {"plan_revision": revision, "count": len(pv.payload["environments"])})
     if commit: db.commit()
+    else: db.flush()
     return run_view(db, run)
 
 
-def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_selection=False, commit=True):
+def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_selection=False, manual_flash_recheck=False, products_only=False, commit=True):
     from .schemas import PreviewInput
     guard(db, actor.company_id); enabled(db, actor.company_id)
     config = {"tasks": payload.tasks, "strategies": payload.strategies if "listing.catalog" in payload.tasks else {}, "flash_sale": payload.flash_sale.model_dump()}
+    if payload.collection_steps is not None: config["collection_steps"] = payload.collection_steps
     if selected_flash_ids is not None: config["selected_flash_ids"] = selected_flash_ids
     if manual_flash_selection: config["manual_flash_selection"] = True
+    if manual_flash_recheck: config["manual_flash_recheck"] = True
+    if products_only: config["products_only"] = True
     validate_operation(db, actor, config, require_strategy=False)
     query = environment_query(db, actor, payload.filters.model_dump())
     if not payload.all_filtered: query = query.where(MatrixEnvironment.id.in_(payload.environment_ids))
@@ -582,13 +625,17 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
             access, agent, device = choice
             ready = bool(agent.last_seen_at and agent.last_seen_at>now-timedelta(seconds=45) and device.hub_connected and not device.paused and not device.local_paused
                 and (not manual_flash_selection or device.update_state.get("manual_flash_selection"))
-                and access.seen_at>now-timedelta(minutes=5) and all(device_supports(device, t, key, env.container_code) for t in config["tasks"]))
+                and (not manual_flash_recheck or device.update_state.get("manual_flash_recheck"))
+                and (not products_only or device.update_state.get("products_only"))
+                and (not config.get("collection_steps") or device.update_state.get("collection_steps"))
+                and access.seen_at>now-timedelta(minutes=5) and all(device_supports(device, t, key, env.container_code) for t in execution_tasks(config)))
             return (not ready, agent.id not in groups, agent.id)
         _, agent, _ = min(choices, key=rank)
         groups.setdefault(agent.id, []).append(env.id)
     batches = [preview(db, actor, None, PreviewInput(environment_ids=ids), manual_config=config, manual_agent_id=agent_id, commit=False) for agent_id, ids in groups.items()]
     if commit: db.commit()
-    return {"batches": batches, "tasks": config["tasks"], "errors": [error for batch in batches for error in batch["errors"]], "environment_count": len(envs)}
+    return {"batches": batches, "tasks": config["tasks"], "errors": [error for batch in batches for error in batch["errors"]],
+        "environment_count": len(envs), "collection_steps": config.get("collection_steps")}
 
 
 def manual_runs(db, actor, payload, key):
@@ -664,7 +711,7 @@ def run_view(db, run, item_ids=None, *, frozen=None):
         "plan_name": version.payload.get("name") if version else None, "operation_name": frozen.get("operation_name"), "trigger": "scheduled" if scheduled else "manual", "device_name": agent.name if agent else None,
         "owner_name": owner.name if owner else None,
         "executor": {key: executor.get(key) for key in ("agent_version", "plugin_version", "plugin_digest")},
-        "tasks": frozen["config"]["tasks"], "items": views}
+        "tasks": frozen["config"]["tasks"], "collection_steps": frozen["config"].get("collection_steps"), "items": views}
 
 
 def event(db, item, kind, payload, source_id=None):
@@ -693,11 +740,53 @@ def recompute(db, run):
 
 
 def release_guard(db, item):
+    from . import flash_sales
     env = db.get(MatrixEnvironment, item.environment_id)
     lock = hub.runtime_guard(db, item.company_id, env.container_code)
     if lock and lock.matrix_item_id == item.id:
-        lock.matrix_item_id = None
+        lock.matrix_item_id = flash_sales.pending_lock_item_id(
+            db, env, excluding=item.id, preferred=item.result.get("previous_flash_lock_item_id"))
         if lock.task_id == item.upload_task_id: lock.task_id = None
+
+
+def collection_step_done(item, step):
+    if step == "products":
+        return item.collection_status == "committed"
+    if step == "orders":
+        return bool(item.result.get("order_sync"))
+    return bool(item.result.get("settlement_sync", {}).get("complete"))
+
+
+def require_collection_step(item, run, step):
+    selected = run.frozen["config"].get("collection_steps")
+    if selected is not None and (step not in selected or step not in item.result.get("collection_retry_steps", selected)):
+        fail("本次执行未选择该采集步骤", 403)
+
+
+def has_saved_result(item):
+    return bool(item.submission == "confirmed" or item.collection_status == "committed"
+        or item.result.get("flash_sale", {}).get("complete") or item.result.get("settlement_sync", {}).get("batches")
+        or item.result.get("order_sync"))
+
+
+def collection_result(db, item, run, message):
+    config = run.frozen["config"]
+    pending = [step for step in config["collection_steps"] if not collection_step_done(item, step)]
+    states = dict(item.result.get("collection_progress", {}))
+    for step in pending:
+        if states.get(step, {}).get("status") == "running":
+            states[step] = {"status": "failed", "error": message}
+    item.result = {**item.result, "collection_progress": states}
+    listing_result = item.result.get("listing", {})
+    listing_done = "listing.catalog" not in config["tasks"] or (
+        item.submission == "confirmed" and not listing_result.get("rejected")
+        and (listing_result.get("accepted_count") is None or listing_result["accepted_count"] == listing_result.get("imported_count")))
+    from . import flash_sales
+    flash_done = not set(config["tasks"]) & {flash_sales.TASK, flash_sales.COLLECT_TASK} or (
+        item.result.get("flash_sale", {}).get("complete") and not flash_sales.has_failures(db, item.id))
+    if not pending and listing_done and flash_done:
+        return "succeeded"
+    return "partial_success" if has_saved_result(item) else "failed"
 
 
 def export_result(item, tasks, status):
@@ -731,6 +820,27 @@ def sweep(db, company_id=None):
         if item.status != "running" or attempt.lease_until > utcnow(): continue
         run = db.get(MatrixRun, item.run_id)
         tasks = run.frozen["config"]["tasks"]
+        if (run.frozen["config"].get("collection_steps")
+                and (not item.upload_task_id or item.submission == "confirmed")
+                and item.submission not in {"request_sent", "unknown"}):
+            from . import flash_sales
+            if not flash_sales.has_unresolved(db, item.id):
+                message = "连接器失联，已保存的数据可继续使用"
+                result = collection_result(db, item, run, message)
+                item.status = item.stage = attempt.status = result
+                item.error = None if result == "succeeded" else message
+                release_guard(db, item)
+                event(db, item, "lease.expired", {"status": result, "message": item.error or "采集结果已保存"})
+                recompute(db, run)
+                continue
+        if run.frozen["config"].get("products_only"):
+            committed = item.collection_status == "committed"
+            item.status = item.stage = attempt.status = "succeeded" if committed else "failed"
+            item.error = None if committed else "连接器失联，请重新同步商品"
+            release_guard(db, item)
+            event(db, item, "lease.expired", {"status": item.status, "message": item.error or "商品快照已保存"})
+            recompute(db, run)
+            continue
         if tasks in ([SETTLEMENT_TASK], [ORDERS_TASK], [REPORTS_TASK]):
             item.status = item.stage = attempt.status = export_result(item, tasks, "failed")
             item.error = None if item.status == "succeeded" else "连接器失联，已保存的报表可继续使用，请重试同步"
@@ -748,6 +858,24 @@ def sweep(db, company_id=None):
                 event(db, item, "lease.expired", {"status": item.status, "message": item.error})
                 recompute(db, run)
                 continue
+        if run.frozen["config"].get("manual_flash_recheck"):
+            from . import flash_sales
+            renewals = flash_sales.rows(db, item.id, lock=True)
+            if all(row.stage in flash_sales.TERMINAL for row in renewals):
+                env = db.get(MatrixEnvironment, item.environment_id)
+                if item.result.get("previous_flash_lock_item_id") or flash_sales.pending_lock_item_id(db, env, excluding=item.id):
+                    summary = item.result.get("flash_sale", {})
+                    has_failures = summary.get("blocked") or any(row.stage in {"failed", "cancelled"} for row in renewals)
+                    if summary.get("complete") and not has_failures:
+                        result = "succeeded"
+                    else:
+                        result = "partial_success" if any(row.stage == "published" for row in renewals) else "failed"
+                    item.status = item.stage = attempt.status = result
+                    item.error = None if result == "succeeded" else "复核任务失联，请查看已保存的活动结果"
+                    release_guard(db, item)
+                    event(db, item, "lease.expired", {"status": result, "message": item.error or "复核结果已保存"})
+                    recompute(db, run)
+                    continue
         item.status, item.stage, item.error = "awaiting_attention", "connection_lost", "执行器失联，请核对提交及采集状态"
         attempt.status = "awaiting_attention"
         if item.submission == "request_sent": item.submission = "unknown"
@@ -774,22 +902,32 @@ def claim(db, agent, item_id):
     target = frozen_target(run, item)
     key = profile_key(target)
     if not retransmit and not key: fail('站点或店铺类型不受支持', 422)
-    tasks = run.frozen["config"]["tasks"]
+    config = run.frozen["config"]
+    tasks = config["tasks"]
+    collection_retry = item.result.get("collection_retry_steps")
+    steps = collection_retry or config.get("collection_steps")
     expected_executor = item.result.get("attention_executor") or run.frozen.get("executor")
     actual_executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
     if not retransmit and expected_executor and expected_executor != actual_executor: reject_queued(db, item, "执行器或插件版本已变化，请重新预览创建运行")
     if run.frozen["config"].get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
         reject_queued(db, item, "执行设备需要更新连接器才能手动续期所选活动")
+    if run.frozen["config"].get("manual_flash_recheck") and not device.update_state.get("manual_flash_recheck"):
+        reject_queued(db, item, "执行设备需要更新连接器才能逐条复核所选活动")
+    products_only = run.frozen["config"].get("products_only") is True
+    if not retransmit and products_only and not device.update_state.get("products_only"):
+        reject_queued(db, item, "请更新本机连接器后重新同步商品")
     if not retransmit and env.revision != target["revision"]: reject_queued(db, item, "环境已变化，请重新创建运行")
     access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
     if not retransmit and (not access or access.seen_at < utcnow() - timedelta(minutes=5)): fail("目录已过期，请先完整同步")
-    for task in tasks:
+    if not retransmit and steps and not collection_steps_supported(device, steps, key, target["container_code"]):
+        reject_queued(db, item, "请更新连接器以执行所选采集步骤")
+    for task in execution_tasks(config, collection_retry):
         if not retransmit and not device_supports(device, task, key, target['container_code']): fail("设备能力已变化，请更新连接器或重新预览")
-    collect_reports = (not retransmit and "shop.collect" in tasks
+    collect_reports = (not retransmit and not products_only and not steps and "shop.collect" in tasks
                        and device_supports(device, COLLECTION_REPORTS_CAPABILITY, key, target["container_code"]))
     if not retransmit and item.result.get("collect_reports") and not collect_reports:
         fail("继续同步订单和结算单需要更新连接器")
-    if not retransmit and "listing.catalog" in tasks:
+    if not retransmit and not collection_retry and "listing.catalog" in tasks:
         enabled(db, agent.company_id, True)
         strategy = run.frozen.get('strategies', {}).get(key)
         if not strategy or not strategy.get('strategy_id'):
@@ -802,7 +940,18 @@ def claim(db, agent, item_id):
         if check.agent_id == agent.id or check.company_id == agent.company_id and db.get(MatrixEnvironment, checked_item.environment_id).container_code == env.container_code:
             fail('设备或环境正在进行只读检查')
     lock = hub.runtime_guard(db, agent.company_id, env.container_code, create=True)
-    if lock.task_id or lock.matrix_item_id: fail("环境已被其他任务占用")
+    from . import flash_sales
+    if lock.task_id:
+        fail("环境已被其他任务占用")
+    previous_id = lock.matrix_item_id or flash_sales.pending_lock_item_id(db, env, excluding=item.id)
+    if previous_id:
+        if not flash_sales.can_take_flash_lock(db, previous_id, item, run):
+            if lock.matrix_item_id is None:
+                # 旧版本可能已丢失环境锁，领取任务前按待核对台账补回。
+                lock.matrix_item_id = previous_id
+                db.commit()
+            fail("环境已被其他任务占用")
+        item.result = {**item.result, "previous_flash_lock_item_id": previous_id}
     raw = secrets.token_urlsafe(32)
     lock.fencing += 1
     attempt = MatrixAttempt(item_id=item.id, agent_id=agent.id, number=(db.scalar(select(func.max(MatrixAttempt.number)).where(MatrixAttempt.item_id == item.id)) or 0)+1,
@@ -815,7 +964,6 @@ def claim(db, agent, item_id):
     run.status = "running"
     event(db, item, "claimed", {"stage": item.stage, **actual_executor})
     db.commit()
-    from . import flash_sales
     config=copy.deepcopy(run.frozen['config'])
     if config.get('selected_flash_ids') is not None:
         config['flash_sale_targets']=[{'external_id':a.external_id,'name':a.name} for a in db.scalars(
@@ -926,10 +1074,14 @@ def report(db, agent, item_id, payload):
     from . import flash_sales
     if flash_sales.has_unresolved(db, item.id): requested = "awaiting_attention"
     if item.submission in {"request_sent", "unknown"}: requested = "awaiting_attention"
-    if requested == "succeeded":
-        if (ORDERS_TASK in tasks or REPORTS_TASK in tasks or collect_reports) and not item.result.get("order_sync"):
+    explicit = run.frozen["config"].get("collection_steps")
+    if explicit and requested not in {"awaiting_attention", "cancelled"}:
+        requested = collection_result(db, item, run, payload.message)
+    if requested == "succeeded" and not explicit:
+        require_collection_reports = collect_reports and not item.result.get("report_skip_reason")
+        if (ORDERS_TASK in tasks or REPORTS_TASK in tasks or require_collection_reports) and not item.result.get("order_sync"):
             fail("订单报表尚未保存")
-        if (SETTLEMENT_TASK in tasks or REPORTS_TASK in tasks or collect_reports) and not item.result.get("settlement_sync", {}).get("complete"):
+        if (SETTLEMENT_TASK in tasks or REPORTS_TASK in tasks or require_collection_reports) and not item.result.get("settlement_sync", {}).get("complete"):
             fail("结算单同步尚未完整提交")
         if any(t in tasks for t in ("promotion.flash_sale.renew","promotion.flash_sale.collect")):
             if not item.result.get("flash_sale", {}).get("complete"): fail("秒杀续期缺少完整扫描及完成回执")
@@ -945,9 +1097,7 @@ def report(db, agent, item_id, payload):
             from .models import MatrixCollection
             snap = db.scalar(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.status == "committed").order_by(MatrixCollection.id.desc()))
             if snap and snap.quality.get("optional_errors"): requested = "partial_success"
-    if requested == "partial_success" and not (item.submission == "confirmed" or item.collection_status == "committed"
-            or item.result.get("flash_sale", {}).get("complete") or item.result.get("settlement_sync", {}).get("batches")
-            or item.result.get("order_sync")):
+    if requested == "partial_success" and not has_saved_result(item):
         requested = "failed"
     message=payload.message
     if requested == "succeeded" and tasks in ([ORDERS_TASK], [SETTLEMENT_TASK], [REPORTS_TASK]):

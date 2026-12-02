@@ -12,6 +12,8 @@ SETTLEMENT_TASK = "shop.settlements.collect"
 ORDERS_TASK = "shop.orders.collect"
 REPORTS_TASK = "shop.reports.collect"
 COLLECTION_REPORTS_CAPABILITY = "shop.collect.reports"
+CollectionStep = Literal["orders", "products", "settlements"]
+CollectionSelection = Annotated[list[CollectionStep], Field(min_length=1, max_length=3)]
 
 
 class Input(BaseModel):
@@ -104,6 +106,7 @@ class OperationInput(Input):
     tasks: list[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"]] = Field(min_length=1, max_length=4)
     strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
+    collection_steps: CollectionSelection | None = None
     expected_revision: int | None = Field(default=None, ge=1)
 
     @field_validator("tasks")
@@ -112,6 +115,16 @@ class OperationInput(Input):
         if len(value) != len(set(value)):
             raise ValueError("不能重复选择")
         return value
+
+    @model_validator(mode="after")
+    def validate_collection_steps(self):
+        check_collection_selection(self.tasks, self.collection_steps)
+        return self
+
+
+def check_collection_selection(tasks, steps):
+    if steps is not None and ("shop.collect" not in tasks or len(steps) != len(set(steps))):
+        raise ValueError("仅店铺采集可设置子步骤，每个子步骤只能选择一次")
 
 
 class PlanInput(Input):
@@ -201,12 +214,18 @@ class ManualPreviewInput(PreviewInput):
     tasks: list[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"]] = Field(min_length=1, max_length=4)
     strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
+    collection_steps: CollectionSelection | None = None
 
     @field_validator("tasks", "environment_ids")
     @classmethod
     def distinct(cls, value):
         if len(value) != len(set(value)): raise ValueError("不能重复选择")
         return value
+
+    @model_validator(mode="after")
+    def validate_collection_steps(self):
+        check_collection_selection(self.tasks, self.collection_steps)
+        return self
 
 
 class RunInput(Input):
@@ -285,6 +304,17 @@ class Report(AttemptInput):
     message: str = Field(default="", max_length=500)
 
 
+class CollectionStepUpdate(AttemptInput):
+    step: CollectionStep
+    status: Literal["running", "failed"]
+    message: str = Field(default="", max_length=500)
+
+
+class CollectionRetry(Input):
+    item_id: int | None = Field(default=None, gt=0)
+    step: CollectionStep | None = None
+
+
 class Resolve(Input):
     action: Literal["confirm-submitted", "confirm-not-submitted", "retry", "retransmit", "cancel"]
     evidence: str = Field(default="", max_length=1000)
@@ -338,12 +368,14 @@ class ProductAnalysisHeader(CollectionHeader):
 
 class CollectionInput(AttemptInput):
     content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
-    part_count: int = Field(ge=1, le=500)
+    part_count: int = Field(ge=1, le=1000)
     header: ProductAnalysisHeader | ProductManagementHeader | CollectionHeader
+    part_size: Literal[100, 200] | None = None
 
 
 class ProductSKU(Input):
     external_id: str | None = Field(default=None, min_length=1, max_length=120)
+    # 兼容旧连接器的采集包摘要，提交快照时去除规格名称。
     name: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None, max_length=500)
     seller_sku: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None, max_length=500)
     stock: int = Field(ge=0)
@@ -388,6 +420,7 @@ class FlashObservation(Input):
     status: Literal["ongoing", "expired", "scheduled", "terminated", "unknown"]
     starts_at: AwareDatetime | None = None
     ends_at: AwareDatetime
+    # 兼容仍随活动回报商品数的连接器。
     product_count: int | None = Field(default=None, ge=0)
 
 
@@ -395,6 +428,8 @@ class FlashScan(AttemptInput):
     activities: list[FlashObservation] = Field(max_length=5000)
     complete: Literal[True]
     scope: Literal['all', 'ongoing', 'selected'] = 'all'
+    lookup_errors: dict[Annotated[str, StringConstraints(min_length=1, max_length=120)],
+                        Annotated[str, StringConstraints(min_length=1, max_length=500)]] = Field(default_factory=dict, max_length=1000)
 
     @field_validator("activities")
     @classmethod
@@ -449,6 +484,14 @@ class FlashResolve(Input):
 
 class FlashRecheck(AttemptInput):
     activity: FlashObservation
+
+
+class FlashReview(AttemptInput):
+    outcome: Literal['completed', 'not-executed', 'terminated', 'unknown']
+    message: str = Field(min_length=1, max_length=500)
+    new_activity_id: str | None = Field(default=None, min_length=1, max_length=120)
+    starts_at: AwareDatetime | None = None
+    ends_at: AwareDatetime | None = None
 
 
 class AttentionTarget(Input):

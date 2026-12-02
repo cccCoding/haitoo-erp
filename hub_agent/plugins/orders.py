@@ -14,19 +14,25 @@ URL = "https://seller.tiktokshopglobalselling.com/order?shop_region=MY&selected_
 LOCAL_URL = "https://seller-my.tiktok.com/order?selected_sort=6&tab=all"
 FILE_NAME = re.compile(r"^全部\s*订单[-_].*\.csv$", re.I)
 HEADERS = ("Order ID", "Created Time", "Seller SKU", "Quantity", "Order Status")
+SKU_ID_HEADER = "SKU ID"
 
 
 def retain_order_fields(source, destination):
     with source.open(encoding="utf-8-sig", newline="") as raw, destination.open("w", encoding="utf-8", newline="") as change:
         reader = csv.DictReader(raw, strict=True)
-        if any((reader.fieldnames or []).count(key) != 1 for key in HEADERS):
+        reader.fieldnames = [key.strip() for key in reader.fieldnames or []]
+        if any(reader.fieldnames.count(key) != 1 for key in HEADERS):
             raise RuntimeError("TikTok CSV 缺少订单 ID、创建时间、卖家 SKU、数量或状态")
-        writer = csv.DictWriter(change, fieldnames=HEADERS)
+        sku_id_columns = reader.fieldnames.count(SKU_ID_HEADER)
+        if sku_id_columns > 1:
+            raise RuntimeError("TikTok 订单 CSV 的 SKU ID 列重复")
+        fields = (*HEADERS, SKU_ID_HEADER) if sku_id_columns else HEADERS
+        writer = csv.DictWriter(change, fieldnames=fields)
         writer.writeheader()
         for row in reader:
-            if None in row or any(row[key] is None for key in HEADERS):
+            if None in row or any(row[key] is None for key in fields):
                 raise RuntimeError("TikTok 订单 CSV 的商品行结构不完整")
-            writer.writerow({key: row[key].strip() for key in HEADERS})
+            writer.writerow({key: row[key].strip() for key in fields})
 
 
 async def download_orders(page, site, login, destination, check_stop, progress, *, shop_type="cross_border", bind_seller=None):

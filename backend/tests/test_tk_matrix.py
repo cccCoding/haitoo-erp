@@ -6,7 +6,7 @@ import hashlib
 import json
 import unittest
 from datetime import date,datetime,timedelta,timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 from unittest.mock import patch
 from sqlalchemy import select
 from tests.test_supply_catalog import SupplyFixture
@@ -394,6 +394,82 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(bounds(today, db.scalar(select(MatrixSettlementSync))),
                              [{'start': '2026-11-18', 'end': '2026-11-24'}])
 
+    def test_order_trend_distinguishes_zero_from_unknown(self):
+        path = f'/hub-v5/environments/{self.env}/orders'
+        header = 'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+        imported = (header + '100,25/11/2026 00:00:00,A,7,已完成\n').encode()
+        self.assertEqual(self.request('POST', path + '/import', files={'file': ('orders.csv', imported)}).status_code, 200)
+
+        def daily_counts(now=datetime(2026, 12, 5, 18)):
+            with patch.object(s, 'utcnow', return_value=now):
+                response = self.request('GET', path + '/trend', params={'order_number': 'not-a-filter-for-the-chart'})
+            self.assertEqual(response.status_code, 200, response.text)
+            daily = response.json()['daily']
+            self.assertEqual(len(daily), 30)
+            today = (now + timedelta(hours=8)).date()
+            self.assertEqual((daily[0]['date'], daily[-1]['date']), ((today - timedelta(days=29)).isoformat(), today.isoformat()))
+            return {row['date']: row['count'] for row in daily}
+
+        before_sync = daily_counts()
+        self.assertEqual(before_sync['2026-11-25'], 1)
+        self.assertIsNone(before_sync['2026-11-26'])
+        self.assertIsNone(before_sync['2026-12-03'])
+
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY']}
+            db.commit()
+        run = self.client.post(path + '/sync', json={}, headers={
+            'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': 'orders-trend-coverage',
+        })
+        self.assertEqual(run.status_code, 200, run.text)
+        item, creds = self.claim(self.request('GET', f"/hub-v5/runs/{run.json()['run_id']}").json())
+        with self.sessions() as db:
+            event = s.event(db, db.get(MatrixItem, item), "progress", {"stage": "exporting_orders"})
+            event.created_at = datetime(2026, 12, 5, 15, 59)
+            db.commit()
+        report = (header + '101,01/12/2026 06:00:00,A,1,已完成\n'
+                  '102,04/12/2026 12:00:00,A,2,已取消\n'
+                  '102,04/12/2026 12:00:00,B,3,已取消\n').encode()
+        saved = self.ar('POST', f'/agent/items/{item}/orders/report', data=creds, files={'file': ('orders.csv', report)})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        daily = daily_counts()
+        self.assertEqual(daily['2026-11-30'], 0)
+        self.assertEqual([daily[f'2026-12-{day:02d}'] for day in range(1, 7)], [1, 0, 0, 1, 0, None])
+        with self.sessions() as db:
+            stored = db.get(MatrixItem, item)
+            receipt = dict(stored.result['order_sync'])
+            self.assertEqual(receipt.pop('snapshot_at'), '2026-12-05T15:59:00+00:00')
+            receipt.update(synced_at='2026-12-06T08:43:48+00:00', covered_from='2026-12-02', covered_through='2026-12-05')
+            stored.result = {**stored.result, 'order_sync': receipt}
+            db.commit()
+        legacy = daily_counts(datetime(2026, 12, 6, 16))
+        self.assertEqual(legacy['2026-11-30'], 0)
+        self.assertEqual(legacy['2026-12-06'], 0)
+        self.assertIsNone(legacy['2026-12-07'])
+        self.assertEqual(self.request('GET', path + '/trend', uid=2).status_code, 404)
+
+    def test_order_trend_fills_zero_for_an_empty_full_report(self):
+        path = f'/hub-v5/environments/{self.env}/orders'
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY']}
+            db.commit()
+        run = self.client.post(path + '/sync', json={}, headers={
+            'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': 'empty-orders-trend',
+        })
+        self.assertEqual(run.status_code, 200, run.text)
+        item, creds = self.claim(self.request('GET', f"/hub-v5/runs/{run.json()['run_id']}").json())
+        data = b'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+        saved = self.ar('POST', f'/agent/items/{item}/orders/report', data=creds, files={'file': ('orders.csv', data)})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        with self.sessions() as db:
+            synced_at = datetime.fromisoformat(db.get(MatrixItem, item).result['order_sync']['synced_at']).replace(tzinfo=None)
+        with patch.object(s, 'utcnow', return_value=synced_at):
+            response = self.request('GET', path + '/trend')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row['count'] for row in response.json()['daily']], [0] * 30)
+
     def test_order_export_joins_settlements_and_keeps_unsettled_orders(self):
         from app.hub_v5.schemas import ORDERS_TASK
         scope = f'/hub-v5/environments/{self.env}'
@@ -608,6 +684,53 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         for p in data['products']:p.update(impressions=100,clicks=5,sales_count=1)
         return data
 
+    def test_collection_reports_are_skipped_only_when_all_orders_total_is_zero(self):
+        from app.hub_v5.schemas import COLLECTION_REPORTS_CAPABILITY
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, COLLECTION_REPORTS_CAPABILITY: ['MY']}
+            db.commit()
+
+        for has_products, orders_total, verified in (
+                (False, 0, True), (False, 2, True), (False, None, True), (False, 0, False),
+                (True, 0, True), (True, 2, True), (True, None, True)):
+            with self.subTest(has_products=has_products, orders_total=orders_total, verified=verified):
+                expected_reason = '全部订单总数为 0' if orders_total == 0 and verified else None
+                run, _ = self.make_run(key=f'collection-reports-{has_products}-{orders_total}-{verified}')
+                item, creds = self.claim(run)
+                agent = f'/agent/items/{item}'
+                bound = self.ar('POST', agent + '/environment-target', json=creds)
+                self.assertEqual(bound.status_code, 200, bound.text)
+                data = self.analysis_package() if has_products else self.management_package(0)
+                data['header']['identity'] = bound.json()['identity']
+                if not verified:
+                    data['header']['empty_verified'] = False
+                if orders_total is not None:
+                    data['header']['sections']['metrics'] = 'completed'
+                    data['header']['metrics']['orders_total'] = orders_total
+                cid, snapshot = self.upload(item, creds, data)
+                if not verified:
+                    self.assertEqual(snapshot.status_code, 422, snapshot.text)
+                else:
+                    self.assertEqual(snapshot.status_code, 200, snapshot.text)
+                    self.assertEqual(snapshot.json()['report_skip_reason'], expected_reason)
+                    if expected_reason:
+                        replayed = self.ar('POST', agent + f'/collections/{cid}/commit', json=creds)
+                        self.assertEqual(replayed.json()['report_skip_reason'], expected_reason)
+                result = self.ar('POST', agent + '/report', json={**creds, 'status': 'succeeded'})
+                if expected_reason:
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(result.json()['status'], 'succeeded')
+                    orders = self.request('GET', f'/hub-v5/environments/{self.env}/orders').json()
+                    self.assertEqual(orders['report_sync']['skip_reason'], expected_reason)
+                    self.assertFalse(orders['report_sync']['orders_saved'])
+                    self.assertIsNone(orders['settlement']['covered_through'])
+                else:
+                    self.assertEqual(result.status_code, 409, result.text)
+                    self.assertIn('订单报表尚未保存', result.text)
+                    stopped = self.ar('POST', agent + '/report', json={**creds, 'status': 'failed'})
+                    self.assertEqual(stopped.status_code, 200, stopped.text)
+
     def test_analysis_snapshot_merges_thirty_day_traffic_and_management_skus(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         data=self.analysis_package()
@@ -752,7 +875,8 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertIsNone(snapshot['with_impressions'])
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'}).status_code,200)
         detail=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()
-        self.assertEqual(detail['products'][0]['skus'],data['products'][0]['skus'])
+        self.assertEqual(detail['products'][0]['skus'],[
+            {key:value for key,value in sku.items() if key!='name'} for sku in data['products'][0]['skus']])
         metrics=self.request('GET','/hub-v5/shops/metrics').json()
         self.assertEqual(metrics['active'],2);self.assertEqual(metrics['views'],21);self.assertEqual(metrics['sku_count'],4)
         self.assertEqual(metrics['windows'],[]);self.assertIsNone(metrics['zero_impressions'])
@@ -1445,6 +1569,144 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET','/hub-v5/shops/metrics').json()['windows'][0]['ctr'],.1)
         with self.sessions() as db:self.assertIsNone(db.scalar(select(HubRuntimeLock)).matrix_item_id)
 
+    def start_selected_collection(self, steps):
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.update_state = {**device.update_state, 'collection_steps': True}
+            device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY'], 'shop.settlements.collect': ['MY']}
+            db.commit()
+        preview = self.direct_manual_preview(collection_steps=steps)
+        self.assertEqual(preview['errors'], [])
+        queued = self.direct_manual_run(preview, str(uuid4()))
+        self.assertEqual(queued.status_code, 200, queued.text)
+        return queued.json()['items'][0]
+
+    def test_selected_orders_publish_total_without_product_snapshot_and_retry_whole_run(self):
+        old = self.direct_manual_preview(collection_steps=['orders'])
+        self.assertTrue(any('更新连接器' in message for message in old['errors']))
+        run = self.start_selected_collection(['orders'])
+        item, creds = self.claim(run)
+        path = f'/agent/items/{item}'
+        retry = f"/hub-v5/runs/{run['id']}/collection-retry"
+        self.assertEqual(self.ar('POST', path + '/settlements/prepare', json=creds).status_code, 403)
+        failed = self.ar('POST', path + '/report', json={**creds, 'status': 'failed'})
+        self.assertEqual(failed.json()['status'], 'failed')
+        self.assertEqual(self.request('POST', retry, uid=2, json={}).status_code, 404)
+        self.assertEqual(self.request('POST', retry, json={}).json(), {'queued': 1})
+        self.assertEqual(self.request('POST', retry, json={}).status_code, 409)
+        item, creds = self.claim(run)
+        self.assertEqual(self.ar('POST', path + '/environment-target', json=creds).status_code, 200)
+        file = {'file': ('orders.csv', b'Order ID,Created Time,Seller SKU,Quantity,Order Status\n')}
+        metadata = {**creds, 'orders_total': 0, 'observed_at': datetime.now(timezone.utc).isoformat()}
+        for _ in range(2):
+            saved = self.ar('POST', path + '/orders/report', data=metadata, files=file)
+            self.assertEqual(saved.status_code, 200, saved.text)
+        finalized = self.ar('POST', path + '/report', json={**creds, 'status': 'failed', 'message': '回包丢失'})
+        self.assertEqual(finalized.json()['status'], 'succeeded')
+        run_path = f"/hub-v5/runs/{run['id']}"
+        detail = self.request('GET', run_path, params={'item_id': item, 'include_flash_results': True}).json()
+        self.assertEqual(detail['collection_steps'], ['orders'])
+        self.assertEqual(detail['items'][0]['status'], 'succeeded')
+        self.assertEqual(detail['items'][0]['collection_status'], 'not_requested')
+        self.assertEqual(detail['items'][0]['result']['order_sync']['orders_total'], 0)
+        history = self.request('GET', '/hub-v5/runs', params={'environment_id': self.env}).json()['items']
+        saved_run = next(row for row in history if row['id'] == run['id'])
+        self.assertEqual(saved_run['collection_steps'], ['orders'])
+        self.assertEqual(saved_run['items'][0]['result']['order_sync'], detail['items'][0]['result']['order_sync'])
+        environment = next(row for row in self.request('GET', '/hub-v5/environments').json()['items'] if row['id'] == self.env)
+        self.assertEqual(environment['order_summary']['total'], 0)
+        self.assertIsNone(environment['snapshot'])
+        report = self.request('GET', f'/hub-v5/environments/{self.env}/orders').json()['report_sync']
+        self.assertEqual(report['selected_steps'], ['orders'])
+        self.assertEqual(report['status'], 'succeeded')
+
+    def test_selected_settlement_completes_and_product_retry_resumes_existing_parts(self):
+        run = self.start_selected_collection(['products', 'settlements'])
+        item, creds = self.claim(run)
+        path = f'/agent/items/{item}'
+        shop = self.ar('POST', path + '/environment-target', json=creds).json()
+        package = self.package(count=101)
+        package['header']['identity'] = shop['identity']
+        draft = {'content_hash': digest(package), 'part_count': 2, 'part_size': 100, 'header': package['header']}
+        started = self.ar('POST', path + '/collections', json={**creds, **draft})
+        self.assertEqual(started.status_code, 200, started.text)
+        collection = f"{path}/collections/{started.json()['id']}"
+        first = self.ar('PUT', collection + '/parts/0', json={**creds, 'products': package['products'][:100]})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.ar('POST', path + '/collection-step', json={**creds, 'step': 'products', 'status': 'failed', 'message': '上传中断'})
+        plan = self.ar('POST', path + '/settlements/prepare', json=creds)
+        self.assertEqual(plan.status_code, 200, plan.text)
+        window = plan.json()['windows'][0]
+        xlsx = self.settlement_report([[window['end'].replace('-', '/'), 's1', 'MYR', '订单', '10000001', 'sku1', '1', '2']],
+                                      window=(window['start'], window['end']))
+        saved = self.ar('POST', path + '/settlements/batches/0', data=creds, files=xlsx)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(self.ar('POST', path + '/report', json={**creds, 'status': 'failed'}).json()['status'], 'partial_success')
+        retry = f"/hub-v5/runs/{run['id']}/collection-retry"
+        self.assertEqual(self.request('POST', retry, json={'item_id': item, 'step': 'products'}).json(), {'queued': 1})
+        item, creds = self.claim(run)
+        self.assertEqual(self.ar('POST', path + '/settlements/prepare', json=creds).status_code, 403)
+        resumed = self.ar('POST', path + '/collections', json={**creds, **draft})
+        self.assertEqual(resumed.json()['received_parts'], [0])
+        self.assertEqual(resumed.json()['id'], started.json()['id'])
+        self.assertEqual(self.ar('PUT', collection + '/parts/1', json={**creds, 'products': package['products'][100:]}).status_code, 200)
+        self.assertEqual(self.ar('POST', collection + '/commit', json=creds).status_code, 200)
+        outcome = self.ar('POST', path + '/report', json={**creds, 'status': 'succeeded'}).json()
+        self.assertEqual(outcome['status'], 'succeeded')
+        self.assertTrue(outcome['result']['settlement_sync']['complete'])
+
+    def test_product_page_sync_from_empty_shop_and_retry_after_disconnect(self):
+        path = f'/hub-v5/environments/{self.env}/products'
+        self.assertEqual(self.request('GET', path).json(), {'snapshot':None, 'products':[], 'total':0})
+        headers = {'Authorization':f'Bearer {self.tokens[1]}', 'X-Matrix-Install-UUID':str(UUID(int=1))}
+
+        def start(key):
+            return self.client.post(path + '/sync', json={}, headers={**headers, 'Idempotency-Key':key})
+
+        old_agent = start('product-sync-test')
+        self.assertEqual(old_agent.status_code, 422, old_agent.text)
+        self.assertIn('更新本机连接器', old_agent.json()['detail'])
+        beat = self.ar('POST', '/agent/heartbeat', json={
+            'install_uuid':str(UUID(int=1)), 'version':'5.6.2', 'hub_identity':'team-1', 'hub_connected':True,
+            'capabilities':{'shop.collect':['MY'], 'shop.collect.reports':['MY']}, 'update_state':{'products_only':True},
+        })
+        self.assertEqual(beat.status_code, 200, beat.text)
+        for committed in (False, True):
+            queued = start(str(uuid4()))
+            self.assertEqual(queued.status_code, 200, queued.text)
+            self.assertEqual(queued.json()['status'], 'queued')
+            self.assertEqual(start('another-click').json(), queued.json())
+            run_id = queued.json()['id']
+            self.assertEqual(self.client.get(path + '/sync', headers=headers).json(), queued.json())
+            self.assertEqual(self.request('GET', path + '/sync', uid=2).status_code, 404)
+            run = self.request('GET', f'/hub-v5/runs/{run_id}').json()
+            item = run['items'][0]['id']
+            claim = self.ar('POST', f'/agent/items/{item}/claim', json={})
+            self.assertEqual(claim.status_code, 200, claim.text)
+            data = claim.json()
+            self.assertTrue(data['config']['products_only'])
+            self.assertNotIn('collect_reports', data['item']['result'])
+            if committed:
+                creds = {key:data[key] for key in ('claim_token','fencing')}
+                target = self.ar('POST', f'/agent/items/{item}/environment-target', json=creds)
+                self.assertEqual(target.status_code, 200, target.text)
+                package = self.analysis_package()
+                package['header']['identity'] = target.json()['identity']
+                package['products'][0]['gmv'] = '3.50'
+                snapshot_id, result = self.upload(item, creds, package)
+                self.assertEqual(result.status_code, 200, result.text)
+                products = self.request('GET', path).json()
+                self.assertEqual(products['snapshot']['id'], snapshot_id)
+                self.assertEqual(next(product['gmv'] for product in products['products'] if product['external_id'] == '0'), '3.50')
+            with self.sessions() as db:
+                db.get(MatrixAttempt, data['attempt_id']).lease_until = s.utcnow() - timedelta(seconds=1)
+                db.commit()
+                s.sweep(db)
+                self.assertIsNone(db.scalar(select(HubRuntimeLock)).matrix_item_id)
+            finished = self.client.get(path + '/sync', headers=headers).json()
+            self.assertEqual(finished['status'], 'succeeded' if committed else 'failed')
+            self.assertEqual(finished['snapshot_committed'], committed)
+
     def test_store_collection_saves_order_and_settlement_reports_after_products(self):
         from app.hub_v5.schemas import COLLECTION_REPORTS_CAPABILITY
         from app.hub_v5.settlements import bounds
@@ -1658,6 +1920,41 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(found['products'],first['products'])
         self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/export').status_code,404)
 
+    def test_shop_history_counts_distinct_orders_by_platform_sku_in_current_environment(self):
+        run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
+        package=self.analysis_package()
+        sku_a,sku_b,sku_c,sku_d=('1730066930325883700','1730066930325883701','1730066930325883702','1730066930325883703')
+        for product,sku_ids in zip(package['products'],((sku_a,sku_b),(sku_c,sku_d))):
+            for sku,sku_id in zip(product['skus'],sku_ids):
+                sku['external_id']=sku_id
+        self.assertEqual(self.upload(item,creds,package)[1].status_code,200)
+        other_env=self.sync(2,[{'container_code':'other-env','name':'另一环境','site':'MY'}])[0]
+        with self.sessions() as db:
+            db.get(MatrixEnvironment,other_env).shop_id=shop
+            db.commit()
+        snapshot=f'/hub-v5/shops/{shop}/snapshots'
+        def products(env=self.env, **params):
+            response=self.request('GET',snapshot,params={'environment_id':env,**params})
+            self.assertEqual(response.status_code,200,response.text)
+            return [p['historical_order_count'] for p in response.json()['products']]
+        def import_orders(env, text, *, with_ids=True):
+            header='Order ID,Created Time,Seller SKU,Quantity,Order Status'+(',SKU ID' if with_ids else '')
+            response=self.request('POST',f'/hub-v5/environments/{env}/orders/import',
+                files={'file':('orders.csv',(header+'\n'+text).encode())})
+            self.assertEqual(response.status_code,200,response.text)
+            return response.json()
+        self.assertEqual(products(),[None,None])
+        full=f'100,22/11/2026 19:52:56,SHARED,1,已完成,{sku_a}\n100,22/11/2026 19:52:56,SHARED,2,已完成,{sku_b}\n101,23/11/2026 19:52:56,SHARED,3,待发货,{sku_b}\n'
+        self.assertEqual(import_orders(self.env,full)['created'],2)
+        self.assertEqual(import_orders(self.env,full)['unchanged'],2)
+        import_orders(other_env,f'100,22/11/2026 19:52:56,SHARED,1,已完成,{sku_c}\n')
+        self.assertEqual(products(),[2,0])
+        self.assertEqual(products(other_env),[0,1])
+        self.assertEqual(products(sort_by='historical_order_count',sort_order='asc',page_size=1),[0])
+        self.assertEqual(import_orders(self.env,'100,22/11/2026 19:52:56,SHARED,3,已完成\n',with_ids=False)['unchanged'],1)
+        import_orders(self.env,'102,24/11/2026 19:52:56,SHARED,1,已完成\n',with_ids=False)
+        self.assertEqual(products(),[2,None])
+
     def test_shop_details_sort_all_products_before_paging_with_unknowns_last(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         package=self.analysis_package()
@@ -1676,6 +1973,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 product['clicks']=(1,33,0,None,33)[index]
                 products.append(product)
             products.append({**products[0], 'external_id':'other-product', 'name':'另一款商品', 'sales_count':500})
+            products.append({**products[0], 'external_id':'inactive-product', 'active':False, 'sales_count':1000})
             part.payload=products;db.commit()
         expected={
             'sales_count':([1,4,0,2,3], [2,0,1,4,3]),
@@ -1826,7 +2124,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('PUT',path+'/parts/0',json={**creds,'products':[]}).status_code,409)
         self.assertEqual(self.ar('POST',path+'/commit',json=creds).status_code,422)
 
-    def test_collection_preserves_product_and_sku_whitespace_across_three_parts(self):
+    def test_collection_strips_legacy_sku_specs_after_validating_three_parts(self):
         run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
         package=self.package(count=426)
         product=package['products'][412]
@@ -1842,9 +2140,14 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(response.status_code,200,response.text)
         response=self.ar('POST',path+'/commit',json=creds)
         self.assertEqual(response.status_code,200,response.text)
+        response=self.ar('PUT',path+'/parts/2',json={**creds,'products':package['products'][400:]})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.ar('POST',path+'/commit',json=creds).status_code,200)
         with self.sessions() as db:
             saved=db.scalar(select(MatrixPart).where(MatrixPart.kind=='collection',MatrixPart.parent_id==cid,MatrixPart.number==2)).payload[12]
-            self.assertEqual(saved,product)
+            expected=copy.deepcopy(product)
+            del expected['skus'][0]['name']
+            self.assertEqual(saved,expected)
             self.assertEqual(db.get(MatrixCollection,cid).status,'committed')
 
     def finish_listing_fixture(self, db, item_id, *, key="stub", size=100, days=7):
@@ -2708,6 +3011,45 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         listed=self.request('GET','/hub-v5/environments').json()['items'][0]['operations']
         self.assertNotIn('listing',listed)
         self.assertNotIn('last_success_at',listed['collection'])
+
+    def test_environment_current_task_uses_latest_run_across_types_within_scope(self):
+        def insert(db, tasks, status, stage=None, owner=1, agent=1, shop_type='cross_border'):
+            run = MatrixRun(company_id=1, owner_id=owner, agent_id=agent, plan_revision=1,
+                idempotency_key=str(uuid4()), request_hash='a'*64, frozen={'config': {'tasks': tasks}}, status=status)
+            db.add(run)
+            db.flush()
+            item = MatrixItem(company_id=1, run_id=run.id, agent_id=agent, environment_id=self.env,
+                shop_type=shop_type, status=status, stage=stage or status)
+            db.add(item)
+            db.flush()
+            return item.id
+
+        with self.sessions() as db:
+            insert(db, ['promotion.flash_sale.renew'], 'awaiting_attention')
+            insert(db, [s.REPORTS_TASK], 'failed')
+            latest_id = insert(db, ['listing.catalog', 'shop.collect'], 'partial_success')
+            insert(db, ['shop.collect'], 'queued', owner=3)
+            insert(db, ['shop.collect'], 'failed', shop_type='local')
+            db.commit()
+
+        row = self.request('GET', '/hub-v5/environments').json()['items'][0]
+        self.assertEqual(row['latest_item']['id'], latest_id)
+        self.assertEqual(row['current_tasks'], [{'tasks': ['listing.catalog', 'shop.collect'],
+            'status': 'partial_success', 'stage': 'partial_success', 'submission': 'not_started'}])
+
+        with self.sessions() as db:
+            newest_id = insert(db, [s.ORDERS_TASK], 'succeeded', agent=2)
+            db.commit()
+            actor, env = db.get(User, 1), db.get(MatrixEnvironment, self.env)
+            db.info['matrix_local_agent_id'] = 1
+            self.assertEqual(s.env_view(db, env, actor)['current_tasks'], row['current_tasks'])
+            db.info['matrix_local_agent_id'] = 2
+            self.assertEqual(s.env_view(db, env, actor)['current_tasks'][0]['status'], 'succeeded')
+
+        row = self.request('GET', '/hub-v5/environments').json()['items'][0]
+        self.assertEqual(row['latest_item']['id'], newest_id)
+        self.assertEqual(row['current_tasks'], [{'tasks': [s.ORDERS_TASK], 'status': 'succeeded',
+            'stage': 'succeeded', 'submission': 'not_started'}])
 
     def test_collected_filter_matches_saved_snapshots_across_list_metrics_and_exports(self):
         own,_=self.make_run();item,creds=self.claim(own);shop=self.bind(item,creds)

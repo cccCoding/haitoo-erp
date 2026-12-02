@@ -350,7 +350,6 @@ class MatrixFlashActivity(TenantRow, Base):
     starts_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     present: Mapped[bool] = mapped_column(Boolean, default=True)
     ends_at: Mapped[datetime] = mapped_column(DateTime, index=True)
-    product_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime)
     source_item_id: Mapped[int] = mapped_column(Integer, index=True)
     dismissed_by: Mapped[list] = mapped_column(JSON, default=list)  # 保留旧库的非空列

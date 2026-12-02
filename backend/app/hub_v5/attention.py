@@ -222,13 +222,16 @@ def settle(db, item, run):
                    'awaiting_attention': sum(r.stage not in flash.TERMINAL for r in rows), 'skipped': sum(r.stage == 'skipped' for r in rows)}
         item.result = {**item.result, 'flash_sale': summary}
     listing_done = 'listing.catalog' not in tasks or item.submission == 'confirmed'
-    collect_done = 'shop.collect' not in tasks or item.collection_status == 'committed'
+    steps = run.frozen['config'].get('collection_steps')
+    collect_done = all(s.collection_step_done(item, step) for step in steps) if steps else (
+        'shop.collect' not in tasks or item.collection_status == 'committed')
     reports_done = not item.result.get('collect_reports') or (
         item.result.get('order_sync') and item.result.get('settlement_sync', {}).get('complete'))
     flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
     rejected = bool(item.result.get('listing', {}).get('rejected'))
     optional_errors = any(c.quality.get('optional_errors') for c in db.scalars(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.status == 'committed'))) if 'shop.collect' in tasks else False
-    completed_any = item.submission == 'confirmed' or item.collection_status == 'committed' or any(r.stage == 'published' for r in rows)
+    completed_any = s.has_saved_result(item) if steps else (
+        item.submission == 'confirmed' or item.collection_status == 'committed' or any(r.stage == 'published' for r in rows))
     if waiting or item.submission in {'request_sent', 'unknown'}:
         item.status = 'awaiting_attention'
     elif listing_done and collect_done and flash_done and reports_done:
@@ -248,14 +251,7 @@ def report(db, agent, identity, payload):
     outcome = payload.outcome
     if row:
         if outcome == 'completed':
-            if not payload.new_activity_id or payload.new_activity_id == db.get(flash.Activity, row.activity_id).external_id or not payload.starts_at or not payload.ends_at: s.fail('检查回报缺少唯一活动及时间', 422)
-            start, end = flash.utc(payload.starts_at), flash.utc(payload.ends_at)
-            if end-start != timedelta(hours=72): s.fail('检查回报的活动时长不一致', 422)
-            if row.new_activity_id and row.new_activity_id != payload.new_activity_id or row.starts_at and row.starts_at != start or row.ends_at and row.ends_at != end: s.fail('检查结果与已保存活动不一致')
-            if db.scalar(select(flash.Renewal.id).where(flash.Renewal.id != row.id, flash.Renewal.new_activity_id == payload.new_activity_id, flash.Renewal.activity_id.in_(select(flash.Activity.id).where(flash.Activity.environment_id == item.environment_id, flash.Activity.shop_type == s.frozen_target(run, item).get('shop_type', 'cross_border'))))): s.fail('活动已关联其他续期')
-            row.new_activity_id, row.starts_at, row.ends_at, row.stage, row.error = payload.new_activity_id, start, end, 'published', None
-            row.evidence = payload.message
-            row.updated_at = s.utcnow()
+            flash.confirm_successor(db, item, row, payload)
             remember(db, item, row, 'completed', 'system', check.actor_id)
             settle(db, item, run)
         elif outcome in {'not-executed', 'terminated'}:
@@ -340,7 +336,9 @@ def decide(db, actor, item_id, payload):
                     'plugin_digest': device.update_state.get('plugin_digest', 'builtin')}
         tasks = run.frozen['config']['tasks']
         flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
-        retransmit = local_collection and 'shop.collect' in tasks and item.collection_status != 'committed' and not row and flash_done and ('listing.catalog' not in tasks or item.submission == 'confirmed')
+        retransmit = (not run.frozen['config'].get('collection_steps') and local_collection and 'shop.collect' in tasks
+            and item.collection_status != 'committed' and not row and flash_done
+            and ('listing.catalog' not in tasks or item.submission == 'confirmed'))
         item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor,
                        'attention_direct_resume': bool(row and flash.is_unstarted(item, row)), 'retransmit_only': retransmit}
         item.status, item.stage, item.error = 'queued', 'queued', None

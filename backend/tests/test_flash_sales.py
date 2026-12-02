@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from unittest.mock import patch
 from sqlalchemy import select
 from test_tk_matrix import MatrixTests
+from app.models import HubRuntimeLock
 from app.hub_v5.models import MatrixDevice, MatrixFlashActivity, MatrixFlashRenewal, MatrixFlashSnapshot, MatrixItem, MatrixRun, MatrixPlan, MatrixFire
 from app.hub_v5 import service as s
 
@@ -42,7 +43,7 @@ class FlashSaleTests(MatrixTests):
     def allow_manual_selection(self):
         with self.sessions() as db:
             device = db.get(MatrixDevice, 1)
-            device.update_state = {**device.update_state, 'manual_flash_selection': True}
+            device.update_state = {**device.update_state, 'manual_flash_selection': True, 'manual_flash_recheck': True}
             db.commit()
 
     def test_threshold_type_and_full_scan(self):
@@ -85,7 +86,24 @@ class FlashSaleTests(MatrixTests):
         self.assertEqual(self.step_flash(item,creds,rid,'published',evidence='平台ID及起止时间已核对',**valid).status_code,200)
         result=self.finish_flash(item,creds);self.assertEqual(result.status_code,200,result.text)
         self.assertEqual(result.json()['status'],'succeeded')
-        with self.sessions() as db:self.assertEqual(len(list(db.scalars(select(MatrixFlashRenewal)))),1)
+        path=f"/hub-v5/runs/{run['id']}"
+        self.assertNotIn('flash_sale_results',self.request('GET',path).json()['items'][0])
+        with self.sessions() as db:
+            self.assertEqual(len(list(db.scalars(select(MatrixFlashRenewal)))),1)
+            # 旧版连接器没有保存创建名称，可按相同店铺类型和后继 ID 查询同步记录。
+            for shop_type, name in [('local','另一店铺类型的活动'),('cross_border','同步得到的新活动')]:
+                db.add(MatrixFlashActivity(company_id=1,environment_id=self.env,source_item_id=item,
+                    external_id='new',shop_type=shop_type,name=name,status='scheduled',
+                    ends_at=end.replace(tzinfo=None),observed_at=datetime.utcnow()))
+            db.commit()
+        detail=self.request('GET',f'{path}?include_flash_results=true&item_id={item}')
+        self.assertEqual(detail.status_code,200,detail.text)
+        outcome=detail.json()['items'][0]['flash_sale_results'][0]
+        self.assertEqual((outcome['name'],outcome['status'],outcome['new_activity_name'],outcome['new_activity_id']),
+                         ('测试秒杀','succeeded','同步得到的新活动','new'))
+        activities=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales').json()
+        original=next(row for row in activities['items'] if row['external_id']=='old')
+        self.assertEqual(original['renewal']['new_activity_name'],'同步得到的新活动')
 
     def test_expired_activity_can_renew_after_scan_completion_and_explicit_selection(self):
         run,item,creds=self.flash_run()
@@ -106,13 +124,30 @@ class FlashSaleTests(MatrixTests):
         headers={'Authorization':f'Bearer {self.tokens[1]}','Idempotency-Key':str(uuid4())}
         created=self.client.post('/hub-v5/manual/runs',json=payload,headers=headers)
         again=self.client.post('/hub-v5/manual/runs',json=payload,headers=headers)
-        self.assertEqual(created.json()['items'][0]['id'],again.json()['items'][0]['id'])
-        item,creds=self.claim(created.json()['items'][0])
+        manual=created.json()['items'][0]
+        self.assertEqual(manual['id'],again.json()['items'][0]['id'])
+        queued=self.request('GET',expired_path).json()['renewal_run']
+        self.assertEqual((queued['id'],queued['status'],queued['activity_count']),(manual['id'],'queued',1))
+        item,creds=self.claim(manual)
+        event=self.ar('POST',f'/agent/items/{item}/events',json={**creds,'source_id':'verification','stage':'waiting_verification','message':'等待验证'})
+        self.assertEqual(event.status_code,200,event.text)
+        running=self.request('GET',expired_path).json()['renewal_run']
+        self.assertEqual((running['item_id'],running['status'],running['stage']),(item,'running','waiting_verification'))
         records=self.scan_flash(item,creds,[self.observation('expired',-1,'expired'),self.observation('unselected',-2,'expired')])
         self.assertEqual([r['external_id'] for r in records],['expired'])
         self.assertEqual(self.step_flash(item,creds,records[0]['id'],'terminate_intent').status_code,409)
         self.assertEqual(self.step_flash(item,creds,records[0]['id'],'copy_intent').status_code,200)
-        self.assertEqual(self.request('POST','/hub-v5/flash-sales/preview',json={'activity_ids':[aid]}).status_code,409)
+        self.assertEqual(self.request('POST','/hub-v5/flash-sales/preview',json={'activity_ids':[aid]}).status_code,200)
+        rid=records[0]['id']
+        start=datetime.now(timezone.utc)+timedelta(minutes=5)
+        published={'new_activity_id':'new','starts_at':start.isoformat(),'ends_at':(start+timedelta(hours=72)).isoformat()}
+        for stage, fields in [('draft_confirmed',{'new_activity_id':'new'}),('publish_intent',published),
+                              ('published',{**published,'evidence':'已核对'})]:
+            result=self.step_flash(item,creds,rid,stage,**fields)
+            self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(self.finish_flash(item,creds).json()['status'],'succeeded')
+        completed=self.request('GET',expired_path).json()['renewal_run']
+        self.assertEqual((completed['id'],completed['status'],completed['succeeded']),(manual['id'],'succeeded',1))
 
     def test_unknown_result_cannot_be_retried_or_cancelled_blindly(self):
         run,item,creds=self.flash_run();rid=self.scan_flash(item,creds,[self.observation()])[0]['id']
@@ -132,12 +167,15 @@ class FlashSaleTests(MatrixTests):
 
     def test_recheck_expired_moves_to_user_choice(self):
         run,item,creds=self.flash_run();rid=self.scan_flash(item,creds,[self.observation()])[0]['id']
-        recheck=self.ar('POST',f'/agent/items/{item}/flash-sales/{rid}/recheck',json={**creds,'activity':self.observation(hours=-1,status='expired')})
+        observation={**self.observation(hours=-1,status='expired'),'product_count':0}
+        recheck=self.ar('POST',f'/agent/items/{item}/flash-sales/{rid}/recheck',json={**creds,'activity':observation})
+        self.assertEqual(recheck.status_code,200,recheck.text)
         self.assertFalse(recheck.json()['eligible'])
         self.assertEqual(self.step_flash(item,creds,rid,'skipped',evidence='等待用户选择').status_code,200)
         self.assertEqual(self.finish_flash(item,creds).status_code,200)
         expired=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales?status=expired').json()
         self.assertEqual(expired['total'],1)
+        self.assertNotIn('product_count',expired['items'][0])
         self.assertTrue(expired['items'][0]['can_renew'])
 
     def test_permissions_stop_fencing_and_missing_receipt(self):
@@ -212,6 +250,7 @@ class FlashSaleTests(MatrixTests):
         self.assertEqual(self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales',uid=5).status_code,404)
         run,headers=self.readonly_sync()
         self.assertEqual(run['tasks'],['promotion.flash_sale.collect'])
+        self.assertEqual(self.request('GET',f'/hub-v5/runs?environment_id={self.env}&task={TASK}').json()['items'],[])
         repeated=self.client.post(f'/hub-v5/environments/{self.env}/flash-sales/sync',json={},headers=headers)
         self.assertEqual(repeated.json()['id'],run['id'])
         another,_=self.readonly_sync();self.assertEqual(another['id'],run['id'])
@@ -233,6 +272,40 @@ class FlashSaleTests(MatrixTests):
             result=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales?status={status}').json()
             self.assertEqual(result['total'],1);self.assertTrue(result['items'][0]['can_renew'])
 
+    def test_store_activity_groups_follow_the_server_clock_without_another_scan(self):
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        end = start + timedelta(hours=1)
+        window = {'starts_at': start.isoformat(), 'ends_at': end.isoformat()}
+        self.scan_flash(item, creds, [
+            {**self.observation('timed', status='scheduled'), **window},
+            {**self.observation('stopped', status='terminated'), **window},
+            {**self.observation('uncertain', status='unknown'), **window},
+            self.observation('older', -90, 'expired'),
+        ])
+        self.finish_flash(item, creds)
+        path = f'/hub-v5/environments/{self.env}/flash-sales'
+
+        for status, instant in (
+            ('scheduled', start - timedelta(seconds=1)), ('ongoing', start),
+            ('ongoing', end - timedelta(seconds=1)), ('expired', end),
+        ):
+            with self.subTest(status=status, instant=instant), patch.object(s, 'utcnow', return_value=instant.replace(tzinfo=None)):
+                response = self.request('GET', path, params={'status':status, 'page_size':1})
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                self.assertEqual(data['total'], 1)
+                self.assertEqual((data['items'][0]['external_id'], data['items'][0]['status']), ('timed', status))
+                expected = {'scheduled': 0, 'ongoing': 0, 'expired': 1, 'terminated': 1, 'unknown': 1}
+                expected[status] += 1
+                self.assertEqual(data['counts'], expected)
+                self.assertEqual(datetime.fromisoformat(data['as_of']), instant)
+
+        with self.sessions() as db:
+            stored = db.scalar(select(MatrixFlashActivity).where(MatrixFlashActivity.external_id == 'timed'))
+            self.assertEqual(stored.status, 'scheduled')
+
     def test_local_shop_can_renew_without_pilot_after_confirming_seller(self):
         from app.hub_v5.flash_sales import COLLECT_TASK
 
@@ -243,7 +316,7 @@ class FlashSaleTests(MatrixTests):
         heartbeat=self.ar('POST','/agent/heartbeat',json={
             'install_uuid':str(UUID(int=1)), 'version':'5.5.22', 'hub_connected':True,
             'capabilities':{task:['MY','MY:local'] for task in (TASK,COLLECT_TASK)},
-            'update_state':{'manual_flash_selection':True}})
+            'update_state':{'manual_flash_selection':True,'manual_flash_recheck':True}})
         self.assertEqual(heartbeat.status_code,200,heartbeat.text)
 
         headers={'Authorization':f'Bearer {self.tokens[1]}','Idempotency-Key':str(uuid4())}
@@ -334,8 +407,8 @@ class FlashSaleTests(MatrixTests):
             step = self.step_flash(item, creds, rid, stage)
             self.assertEqual(step.status_code, 200, step.text)
         duplicate = self.request('POST', path, json=selected)
-        self.assertEqual(duplicate.status_code, 409, duplicate.text)
-        self.assertIn('以下活动', duplicate.json()['detail'])
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        self.assertEqual(duplicate.json()['errors'], [])
 
     def test_complete_empty_sync_replaces_current_data_and_failed_scan_preserves_it(self):
         run,_=self.readonly_sync();item,creds=self.claim(run)
@@ -526,18 +599,38 @@ class FlashSaleTests(MatrixTests):
         result=self.step_flash(item,creds,rid,'created',new_activity_id='platform-new')
         self.assertEqual(result.status_code,200,result.text)
         self.assertEqual(result.json()['new_activity_id'],'platform-new')
+        path=f'/hub-v5/environments/{self.env}/flash-sales?status=scheduled'
+        self.assertEqual(self.request('GET',path).json()['total'],0)
         result=self.step_flash(item,creds,rid,'published',new_activity_id='platform-new',evidence='已核对接口商品价格和时间',**times)
         self.assertEqual(result.status_code,200,result.text)
         self.assertTrue(result.json()['terminated'])
+        published=self.request('GET',path).json()
+        self.assertEqual(published['counts']['scheduled'],1)
+        self.assertEqual(published['snapshot']['count'],1)
+        activity=published['items'][0]
+        self.assertEqual((activity['external_id'],activity['name'],activity['status']),
+                         ('platform-new',preparation['promotion_name'],'scheduled'))
+        self.assertNotIn('product_count',activity)
+        replay=self.step_flash(item,creds,rid,'published',new_activity_id='platform-new',evidence='已核对接口商品价格和时间',**times)
+        self.assertEqual(replay.status_code,200,replay.text)
+        self.assertEqual([row['id'] for row in self.request('GET',path).json()['items']],[activity['id']])
         self.assertEqual(self.finish_flash(item,creds).json()['status'],'succeeded')
+
+        sync, _ = self.readonly_sync()
+        sync_item, sync_creds = self.claim(sync)
+        self.scan_flash(sync_item, sync_creds,[{**self.observation('platform-new', status='terminated'),
+            **times,'name':'平台改名后的活动'}])
+        ended=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales?status=terminated').json()['items']
+        self.assertEqual([(row['id'],row['name']) for row in ended],[(activity['id'],'平台改名后的活动')])
+        self.assertEqual(self.request('GET',path).json()['total'],0)
 
     def test_renewal_number_tracks_published_activity_ids_across_legacy_and_new_names(self):
         external = 'original'
         for expected in (1, 2, 3):
             with self.subTest(expected=expected):
                 _, item, creds = self.flash_run()
-                # 平台名称可由用户修改，编号以活动 ID 关联为准。
-                activity = {**self.observation(external), 'name': '测试秒杀[HT-99]'}
+                # 平台名称可由用户修改，已发布链仍为续期编号提供下限。
+                activity = {**self.observation(external), 'name': '测试秒杀[HT-R99]'}
                 record = self.scan_flash(item, creds, [activity])[0]
                 self.assertEqual(record['renewal_number'], expected)
                 rid = record['id']
@@ -558,6 +651,49 @@ class FlashSaleTests(MatrixTests):
                 response = self.step_flash(item, creds, rid, 'published', new_activity_id=external, evidence='平台已核对', **times)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(self.finish_flash(item, creds).json()['status'], 'succeeded')
+
+    def test_numbered_source_without_published_history_advances_after_review(self):
+        activity = {**self.observation('expired', -1, 'expired'), 'name': '测试秒杀[HT-1]'}
+        _, item, creds = self.flash_run()
+        self.assertEqual(self.scan_flash(item, creds, [activity]), [])
+        self.finish_flash(item, creds)
+        path = f'/hub-v5/environments/{self.env}/flash-sales?status=expired'
+        activity_id = self.request('GET', path).json()['items'][0]['id']
+        self.allow_manual_selection()
+
+        def claim_selection():
+            preview = self.request('POST', '/hub-v5/flash-sales/preview', json={'activity_ids': [activity_id]}).json()
+            previews = [{'preview_token': batch['preview_token'], 'expected_revision': batch['revision']}
+                        for batch in preview['batches']]
+            response = self.client.post('/hub-v5/manual/runs', json={'previews': previews},
+                headers={'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': str(uuid4())})
+            self.assertEqual(response.status_code, 200, response.text)
+            item, creds = self.claim(response.json()['items'][0])
+            scan = self.ar('POST', f'/agent/items/{item}/flash-sales/scan',
+                json={**creds, 'complete': True, 'scope': 'selected', 'activities': [activity]})
+            self.assertEqual(scan.status_code, 200, scan.text)
+            return item, creds, scan.json()
+
+        old_item, old_creds, old_scan = claim_selection()
+        old_record = old_scan['renewals'][0]
+        self.assertEqual(old_record['renewal_number'], 2)
+        renewal_id = old_record['id']
+        failed = self.step_flash(old_item, old_creds, renewal_id, 'failed', error='平台读取失败')
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.finish_flash(old_item, old_creds)
+
+        item, creds, scan = claim_selection()
+        self.assertEqual([row['id'] for row in scan['reviews']], [renewal_id])
+        reviewed = self.ar('POST', f'/agent/items/{item}/flash-sales/{renewal_id}/review',
+            json={**creds, 'outcome': 'not-executed', 'message': '已核对没有创建新活动'})
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        self.assertEqual(reviewed.json()['renewal']['renewal_number'], 2)
+        preparation = {'promotion_name': activity['name'], 'type_detail': 9, 'promotion_limit_dimension': 4,
+            'flash_sale_products': [{'product_id': '100', 'flash_sale_price': '23.45'}]}
+        self.assertEqual(self.step_flash(item, creds, renewal_id, 'prepared', preparation=preparation).status_code, 422)
+        preparation['promotion_name'] = '测试秒杀[HT-2]'
+        response = self.step_flash(item, creds, renewal_id, 'prepared', preparation=preparation)
+        self.assertEqual(response.status_code, 200, response.text)
 
     def test_unsent_or_rejected_requests_can_fail_but_uncertain_requests_cannot(self):
         run,item,creds=self.flash_run();rid=self.scan_flash(item,creds,[self.observation()])[0]['id']
@@ -631,6 +767,191 @@ class FlashSaleTests(MatrixTests):
         with self.sessions() as db:
             row=db.get(MatrixFlashRenewal,old['id'])
             self.assertEqual((row.item_id,row.stage),(item,'unknown'))
+
+    def test_selected_review_handles_previous_results_individually_under_the_environment_lock(self):
+        self.sessions.configure(autoflush=False)
+        old_run,old_item,old_creds=self.flash_run()
+        sources={name:self.observation(name) for name in ('safe','confirmed','uncertain','already')}
+        sources.update({name:self.observation(name,-1,'expired') for name in ('fresh','unavailable')})
+        original={r['external_id']:r for r in self.scan_flash(old_item,old_creds,list(sources.values()))}
+        start=datetime.now(timezone.utc)+timedelta(minutes=5)
+        times={'starts_at':start.isoformat(),'ends_at':(start+timedelta(hours=72)).isoformat()}
+        for name,row in original.items():
+            rid=row['id']
+            prepare={'promotion_name':f'秒杀[HT-R{rid}]','type_detail':9,'promotion_limit_dimension':4,
+                'flash_sale_products':[{'product_id':'100','flash_sale_price':'23.45'}]}
+            self.assertEqual(self.step_flash(old_item,old_creds,rid,'prepared',preparation=prepare).status_code,200)
+            for stage in ('terminate_intent','terminated'):
+                self.assertEqual(self.step_flash(old_item,old_creds,rid,stage).status_code,200)
+            self.assertEqual(self.step_flash(old_item,old_creds,rid,'publish_intent',**times).status_code,200)
+            if name=='safe':
+                self.assertEqual(self.step_flash(old_item,old_creds,rid,'failed',request_outcome='not_sent',error='请求未发出').status_code,200)
+            elif name=='already':
+                self.assertEqual(self.step_flash(old_item,old_creds,rid,'published',new_activity_id='already-new',evidence='已核对',**times).status_code,200)
+            else:
+                self.assertEqual(self.step_flash(old_item,old_creds,rid,'unknown',error='发布请求结果不明确').status_code,200)
+        self.assertEqual(self.finish_flash(old_item,old_creds).json()['status'],'awaiting_attention')
+
+        self.allow_manual_selection()
+        activities=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales').json()['items']
+        self.assertIn('already-new',{row['external_id'] for row in activities})
+        preview=self.request('POST','/hub-v5/flash-sales/preview',json={
+            'activity_ids':[row['id'] for row in activities if row['external_id'] in sources],
+        })
+        self.assertEqual(preview.status_code,200,preview.text)
+        self.assertEqual(preview.json()['errors'],[])
+        def create():
+            return self.client.post('/hub-v5/manual/runs',json={'previews':[
+                {'preview_token':b['preview_token'],'expected_revision':b['revision']} for b in preview.json()['batches']]},
+                headers={'Authorization':f'Bearer {self.tokens[1]}','Idempotency-Key':str(uuid4())}).json()['items'][0]
+        new_run=create()
+        item,creds=self.claim(new_run)
+        second=create()['items'][0]['id']
+        self.assertEqual(self.ar('POST',f'/agent/items/{second}/claim',json={}).status_code,409)
+        scan=self.ar('POST',f'/agent/items/{item}/flash-sales/scan',json={**creds,'complete':True,'scope':'selected',
+            'activities':[dict(row,status='terminated') if name in original else row for name,row in sources.items() if name!='unavailable'],
+            'lookup_errors':{'unavailable':'未找到唯一活动'}})
+        self.assertEqual(scan.status_code,200,scan.text)
+        self.assertEqual({r['external_id'] for r in scan.json()['reviews']},{'safe','confirmed','uncertain'})
+        reviewed_records={r['external_id']:r for r in scan.json()['reviews']}
+        fresh=scan.json()['renewals'][0]
+        self.assertEqual(fresh['external_id'],'fresh')
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/flash-sales/complete',json=creds).status_code,409)
+
+        def review(name,outcome,**extra):
+            rid=original[name]['id']
+            response=self.ar('POST',f'/agent/items/{item}/flash-sales/{rid}/review',
+                json={**creds,'outcome':outcome,'message':'已复核平台',**extra})
+            self.assertEqual(response.status_code,200,response.text)
+            return response.json()['renewal']
+        resumed=review('safe','terminated')
+        self.assertEqual(review('safe','terminated'),resumed)
+        self.assertEqual((resumed['id'],resumed['stage'],resumed['preparation']),
+            (original['safe']['id'],'terminated',reviewed_records['safe']['preparation']))
+        self.assertIsNone(review('confirmed','completed',new_activity_id='verified-new',**times))
+        self.assertIsNone(review('uncertain','terminated'))
+        self.assertEqual(self.step_flash(item,creds,original['uncertain']['id'],'publish_intent',**times).status_code,404)
+        self.assertEqual(self.step_flash(item,creds,resumed['id'],'publish_intent',**times).status_code,200)
+        self.assertEqual(self.step_flash(item,creds,resumed['id'],'published',new_activity_id='safe-new',evidence='已核对',**times).status_code,200)
+        self.assertEqual(self.step_flash(item,creds,fresh['id'],'skipped').status_code,200)
+        self.assertEqual(self.finish_flash(item,creds).json()['status'],'partial_success')
+        results=self.request('GET',f'/hub-v5/run-items/{item}/flash-sales').json()['outcomes']
+        self.assertEqual({r['external_id']:(r['stage'],r.get('new_activity_id')) for r in results},
+            {'unavailable':('unknown',None),'uncertain':('unknown',None),
+             'already':('published','already-new'),'confirmed':('published','verified-new')})
+        detail=self.request('GET',f"/hub-v5/runs/{new_run['id']}?include_flash_results=true")
+        self.assertEqual(detail.status_code,200,detail.text)
+        by_id={r['external_id']:r for r in detail.json()['items'][0]['flash_sale_results']}
+        self.assertEqual({identity:row['status'] for identity,row in by_id.items()},
+            {'safe':'succeeded','fresh':'skipped','already':'already_renewed','confirmed':'already_renewed',
+             'unavailable':'awaiting_attention','uncertain':'awaiting_attention'})
+        for identity in ('safe','already','confirmed'):
+            self.assertEqual(by_id[identity]['new_activity_name'],f"秒杀[HT-R{original[identity]['id']}]")
+        store=self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales').json()
+        self.assertEqual((store['renewal_run']['id'],store['renewal_run']['status']), (second,'queued'))
+        safe=next(row for row in store['items'] if row['external_id']=='safe')
+        self.assertEqual(safe['renewal']['new_activity_name'],by_id['safe']['new_activity_name'])
+        history=self.request('GET',f'/hub-v5/runs?environment_id={self.env}&task={TASK}').json()
+        self.assertIn(new_run['id'],{row['id'] for row in history['items']})
+        self.assertIn('未找到唯一活动',by_id['unavailable']['reason'])
+        previous=self.request('GET',f"/hub-v5/runs/{old_run['id']}?include_flash_results=true").json()
+        self.assertEqual(previous['status'],'awaiting_attention')
+        prior_safe=next(row for row in previous['items'][0]['flash_sale_results'] if row['external_id']=='safe')
+        self.assertEqual((prior_safe['status'],prior_safe['reason'],prior_safe['continued_run_id']),
+                         ('failed','请求未发出',new_run['id']))
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixFlashRenewal,original['uncertain']['id']).item_id,old_item)
+            self.assertEqual(len(list(db.scalars(select(MatrixFlashRenewal)))),5)
+            self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), old_item)
+
+    def test_failed_or_disconnected_recheck_restores_unresolved_environment_lock(self):
+        from app.hub_v5.models import MatrixAttempt
+
+        self.sessions.configure(autoflush=False)
+        _, old_item, old_creds = self.flash_run()
+        old, = self.scan_flash(old_item, old_creds, [self.observation('uncertain'), self.observation('unrelated', -1, 'expired')])
+        self.assertEqual(self.step_flash(old_item, old_creds, old['id'], 'terminate_intent').status_code, 200)
+        self.assertEqual(self.step_flash(old_item, old_creds, old['id'], 'unknown').status_code, 200)
+        old_report = self.ar('POST', f'/agent/items/{old_item}/report', json={**old_creds, 'status': 'failed'})
+        self.assertEqual(old_report.json()['status'], 'awaiting_attention')
+
+        self.allow_manual_selection()
+        activities = self.request('GET', f'/hub-v5/environments/{self.env}/flash-sales').json()['items']
+        unrelated = next(row['id'] for row in activities if row['external_id'] == 'unrelated')
+        normal_run, _ = self.make_run()
+        normal_claim = f"/agent/items/{normal_run['items'][0]['id']}/claim"
+
+        def claim_recheck(activity_id=unrelated):
+            preview = self.request('POST', '/hub-v5/flash-sales/preview', json={'activity_ids': [activity_id]})
+            self.assertEqual(preview.json()['errors'], [])
+            return self.claim(self.direct_manual_run(preview.json(), str(uuid4())).json()['items'][0])
+
+        def expire(item):
+            with self.sessions() as db:
+                attempt = db.get(MatrixAttempt, db.get(MatrixItem, item).attempt_id)
+                attempt.lease_until = s.utcnow() - timedelta(seconds=1)
+                db.commit()
+                s.sweep(db)
+
+        def confirm_published(renewal_id, successor_id):
+            start = datetime.now(timezone.utc)
+            resolved = self.request('POST', f'/hub-v5/flash-sales/{renewal_id}/resolve', json={
+                'action': 'confirm-published', 'new_activity_id': successor_id,
+                'starts_at': start.isoformat(), 'ends_at': (start + timedelta(hours=72)).isoformat(),
+                'evidence': '测试中已核对平台活动',
+            })
+            self.assertEqual(resolved.status_code, 200, resolved.text)
+
+        for outcome in ('failed', 'cancelled', 'disconnected'):
+            with self.subTest(outcome=outcome):
+                item, creds = claim_recheck()
+                with self.sessions() as db:
+                    self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), item)
+                if outcome == 'disconnected':
+                    expire(item)
+                else:
+                    reply = self.ar('POST', f'/agent/items/{item}/report', json={**creds, 'status': outcome})
+                    self.assertEqual(reply.status_code, 200, reply.text)
+                with self.sessions() as db:
+                    lock = db.scalar(select(HubRuntimeLock))
+                    self.assertEqual(lock.matrix_item_id, old_item)
+                    self.assertEqual(lock.fencing, creds['fencing'])
+                    self.assertEqual(db.get(MatrixItem, old_item).status, 'awaiting_attention')
+                    self.assertEqual(db.get(MatrixItem, item).status, 'failed' if outcome == 'disconnected' else outcome)
+                self.assertEqual(self.ar('POST', normal_claim, json={}).status_code, 409)
+                self.assertEqual(self.ar('POST', f'/agent/items/{item}/renew', json=creds).status_code, 409)
+
+        # 修复前已丢失的锁在下一次领取时也应补回。
+        with self.sessions() as db:
+            db.scalar(select(HubRuntimeLock)).matrix_item_id = None
+            db.commit()
+        self.assertEqual(self.ar('POST', normal_claim, json={}).status_code, 409)
+        with self.sessions() as db:
+            self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), old_item)
+
+        item, creds = claim_recheck()
+        scan = self.ar('POST', f'/agent/items/{item}/flash-sales/scan', json={
+            **creds, 'complete': True, 'scope': 'selected', 'activities': [self.observation('unrelated', -1, 'expired')],
+        })
+        self.assertEqual(scan.status_code, 200, scan.text)
+        new, = scan.json()['renewals']
+        self.assertEqual(self.step_flash(item, creds, new['id'], 'copy_intent').status_code, 200)
+        expire(item)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixItem, item).status, 'awaiting_attention')
+            self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), item)
+        confirm_published(new['id'], 'new-verified-successor')
+        with self.sessions() as db:
+            self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), old_item)
+        self.assertEqual(self.ar('POST', normal_claim, json={}).status_code, 409)
+
+        item, creds = claim_recheck(old['activity_id'])
+        confirm_published(old['id'], 'old-verified-successor')
+        with self.sessions() as db:
+            self.assertEqual(db.scalar(select(HubRuntimeLock.matrix_item_id)), item)
+        reply = self.ar('POST', f'/agent/items/{item}/report', json={**creds, 'status': 'failed'})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(self.ar('POST', normal_claim, json={}).status_code, 200)
 
     def test_active_or_other_owner_records_cannot_be_adopted(self):
         from app.hub_v5.models import MatrixAttempt

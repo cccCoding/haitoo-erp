@@ -12,7 +12,9 @@ from plugins.tiktok import collect,collect_order_count,open_environment,PRODUCTS
 class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.playwright=await async_playwright().start()
+        self.addAsyncCleanup(self.playwright.stop)
         self.browser=await self.playwright.chromium.launch(channel=os.getenv('HAITOO_BROWSER_CHANNEL') or 'chrome')
+        self.addAsyncCleanup(self.browser.close)
         self.context=await self.browser.new_context();self.page=await self.context.new_page()
         self.count=3;self.missing=False;self.truncated=False;self.partial=False;self.declared=None
         self.challenge=False;self.mid_challenge=False;self.abbreviated=False;self.triggered=False;self.duplicate=False
@@ -21,9 +23,6 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.events=[];self.messages={};self.progress_calls=[];self.bulk_queries=[];self.sku_queries=[];self.abort_bulk=0
         self.order_count='1,791';self.order_list_count=None;self.order_delay=0;self.order_requests=[]
         await self.context.route('**/*',self.route)
-
-    async def asyncTearDown(self):
-        await self.browser.close();await self.playwright.stop()
 
     def skus(self,pid):
         return [{'id':f'sku-{pid}-{i}','seller_sku':f'S{pid}-{i}','base_price':{'region':'MY','currency':'MYR','sale_price':'109.00','promotion_price':'39.99'},
@@ -113,9 +112,18 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.events.append(stage)
         self.messages[stage]=message
         self.progress_calls.append((stage,message))
-    async def package(self):
+    async def package(self, **kwargs):
         await open_environment(self.page,'MY',self.check,self.progress)
-        return await collect(self.page,'MY',{'site':'MY','environment_id':7,'name':'所选环境'},self.check,self.progress)
+        return await collect(self.page,'MY',{'site':'MY','environment_id':7,'name':'所选环境'},self.check,self.progress,**kwargs)
+
+    async def test_product_page_sync_reads_products_and_analysis_without_opening_orders(self):
+        data=await self.package(products_only=True)
+        self.assertEqual(data['header']['metrics'], {'gmv':'6.69'})
+        self.assertEqual(data['header']['sections']['traffic'], 'completed')
+        self.assertEqual([product['sku_count'] for product in data['products']], [2,2,2])
+        self.assertEqual(self.analysis_requests[0]['shortcut'], ['last30days'])
+        self.assertEqual(self.order_requests, [])
+        self.assertNotIn('opening_orders', self.events)
 
     async def test_full_pagination_and_skus_are_read_without_expanding_any_product(self):
         data=await self.package()
@@ -123,7 +131,7 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['header']['on_sale_count'],3)
         self.assertEqual(sum(p['views'] for p in data['products']),60)
         self.assertEqual(sum(p['sku_count'] for p in data['products']),6)
-        self.assertEqual(data['products'][0]['skus'][0],{'external_id':'sku-1-1','name':'Color 1 - 1','seller_sku':'S1-1','stock':999,'price':'109.00','sale_price':'39.99','currency':'MYR'})
+        self.assertEqual(data['products'][0]['skus'][0],{'external_id':'sku-1-1','seller_sku':'S1-1','stock':999,'price':'109.00','sale_price':'39.99','currency':'MYR'})
         self.assertIsNotNone(data['header']['window_start']);self.assertEqual(data['products'][0]['impressions'],100)
         self.assertEqual(data['header']['sections']['traffic'],'completed')
         self.assertEqual(data['products'][0]['gmv'],'1.23')
@@ -204,9 +212,20 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError,'仅支持'):await open_environment(self.page,'ID',self.check,self.progress)
         self.assertEqual(self.page.url,'about:blank')
 
-    async def test_true_empty_on_sale_list_has_explicit_zero(self):
+    async def test_empty_on_sale_list_skips_analysis_and_keeps_historical_order_count(self):
         self.count=0;data=await self.package()
-        self.assertEqual(data['header']['on_sale_count'],0);self.assertTrue(data['header']['empty_verified']);self.assertEqual(data['products'],[])
+        header=data['header']
+        self.assertEqual(header['on_sale_count'],0)
+        self.assertTrue(header['empty_verified'])
+        self.assertEqual(data['products'],[])
+        self.assertEqual(header['collection_kind'],'product_management')
+        self.assertEqual(header['sections']['traffic'],'unsupported')
+        self.assertIsNone(header['window_start'])
+        self.assertEqual(header['sections']['metrics'],'completed')
+        self.assertEqual(header['metrics']['orders_total'],1791)
+        self.assertNotIn('gmv',header['metrics'])
+        self.assertEqual(self.analysis_requests,[])
+        self.assertEqual([request['tab'] for request in self.order_requests],[['all']])
 
     async def test_analysis_missing_on_sale_product_is_unknown_without_id_lookup(self):
         self.analysis_missing=True

@@ -363,7 +363,9 @@ def platform_run(db, actor, identity):
 
 @platform_router.get("/companies/{company_id}/runs/{identity}")
 def platform_run_detail(company_id:int, identity:int, actor=Depends(platform_actor), db=Depends(get_db)):
-    return s.run_view(db, platform_run(db, actor, identity))
+    from . import flash_sales
+    detail = s.run_view(db, platform_run(db, actor, identity))
+    return flash_sales.add_run_results(db, detail, company_id)
 
 
 @platform_router.get("/companies/{company_id}/runs/{identity}/events")

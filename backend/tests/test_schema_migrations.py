@@ -14,6 +14,37 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_flash_sale_product_count_removal_preserves_activity_and_renewal(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261201_95")
+            connection.execute(text(
+                "INSERT INTO matrix_flash_activities "
+                "(id, company_id, environment_id, external_id, name, status, ends_at, product_count, "
+                "observed_at, source_item_id, dismissed_by) "
+                "VALUES (10, 1, 2, 'old', '旧活动', 'expired', CURRENT_TIMESTAMP, 8, CURRENT_TIMESTAMP, 3, '[]')"
+            ))
+            connection.execute(text(
+                "INSERT INTO matrix_flash_renewals "
+                "(id, company_id, activity_id, item_id, stage, new_activity_id, terminated, evidence, updated_at) "
+                "VALUES (11, 1, 10, 3, 'published', 'new', 0, '已核对', CURRENT_TIMESTAMP)"
+            ))
+
+            command.upgrade(config, "20261206_96")
+            table = "matrix_flash_activities"
+            self.assertNotIn("product_count", {column["name"] for column in inspect(connection).get_columns(table)})
+            self.assertEqual(connection.execute(text(
+                "SELECT name, status FROM matrix_flash_activities WHERE id=10"
+            )).one(), ("旧活动", "expired"))
+            self.assertEqual(connection.execute(text(
+                "SELECT activity_id, new_activity_id FROM matrix_flash_renewals WHERE id=11"
+            )).one(), (10, "new"))
+
+            command.downgrade(config, "20261201_95")
+            self.assertIsNone(connection.execute(text(
+                "SELECT product_count FROM matrix_flash_activities WHERE id=10"
+            )).scalar_one())
+
     def test_creative_libraries_preserve_existing_folders_images_and_tasks(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)

@@ -5,10 +5,11 @@ import json
 import logging
 import math
 import os
+import shutil
 import tempfile
 import time
 import uuid
-from functools import partial
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 import httpx
@@ -25,6 +26,8 @@ logger=logging.getLogger(__name__)
 MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, flash_sales.TASK, 'attention.check'})
 REPORTS_TASK = 'shop.reports.collect'
 COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
+COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'settlements': '结算单'}
+PRODUCTS_PER_PART = 100
 
 
 def digest(value):
@@ -114,7 +117,8 @@ class MatrixRuntime:
             'local_paused':bool(self.host.state.get('paused')),
             **({'my_local_pilot_environment':self.local_pilot_environment} if self.typed_shop_profiles and self.local_pilot_environment else {}),
             'update_state':{**(self.updater.reported_state() if self.updater else {}),'plugin_version':getattr(self.adapter(),'VERSION','builtin'),
-                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True}}
+                'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True,'manual_flash_recheck':True,
+                'products_only':True,'collection_steps':True}}
         try:
             result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
         except ERPRequestError as error:
@@ -206,16 +210,42 @@ class MatrixRuntime:
         self.host.state['status']=message
         await self.client.post(self.path('events'),json={**self.credentials(),'source_id':str(uuid.uuid4()),'stage':stage,'message':message})
 
-    async def upload_collection(self,package):
-        header=package['header'];products=package['products'];count=max(1,math.ceil(len(products)/200))
-        await self.progress('uploading',f'开始同步采集包：{len(products)} 个商品，共 {count} 个分片')
-        row=await self.client.post(self.path('collections'),json={**self.credentials(),'content_hash':digest(package),'part_count':count,'header':header})
-        for n in range(count):
+    async def upload_request(self, method, path, **kwargs):
+        async def send():
+            if method == 'POST':
+                return await self.client.post(path, **kwargs)
+            return await self.client.request(method, path, **kwargs)
+        return await self.retry_upload(send)
+
+    async def retry_upload(self, send):
+        for attempt in range(3):
             await self.check_stop()
-            await self.client.request('PUT',self.path(f"collections/{row['id']}/parts/{n}"),json={**self.credentials(),'products':products[n*200:(n+1)*200]})
-            await self.progress('uploading',f'采集包分片 {n+1}/{count} 已上传')
+            try:
+                return await send()
+            except (httpx.TransportError, ERPRequestError) as error:
+                if attempt == 2 or isinstance(error, ERPRequestError) and error.status not in {408, 429, 502, 503, 504}:
+                    raise
+                await asyncio.sleep(2 ** attempt)
+
+    async def upload_collection(self,package,part_size=None):
+        size = part_size or 200
+        header=package['header'];products=package['products'];count=max(1,math.ceil(len(products)/size))
+        await self.progress('uploading',f'开始同步采集包：{len(products)} 个商品，共 {count} 个分片')
+        payload = {**self.credentials(), 'content_hash': digest(package), 'part_count': count, 'header': header}
+        if part_size:
+            payload['part_size'] = part_size
+        row = await self.upload_request('POST', self.path('collections'), json=payload)
+        received = set(row.get('received_parts', ()))
+        for n in range(count):
+            if n in received or row.get('status') == 'committed':
+                continue
+            await self.upload_request('PUT',self.path(f"collections/{row['id']}/parts/{n}"),
+                json={**self.credentials(),'products':products[n*size:(n+1)*size]})
+            if (n + 1) % 10 == 0 or n + 1 == count:
+                await self.progress('uploading',f'采集包分片 {n+1}/{count} 已上传')
         await self.progress('validating_collection','分片上传完成，正在校验商品分页、SKU数量、流量窗口和执行环境' if header.get('collection_kind') in {'product_management','product_analysis'} else '分片上传完成，正在校验完整性、执行环境和数据窗口')
-        await self.client.post(self.path(f"collections/{row['id']}/commit"),json=self.credentials())
+        snapshot = await self.upload_request('POST', self.path(f"collections/{row['id']}/commit"),json=self.credentials())
+        return snapshot.get('report_skip_reason')
 
     async def sync_settlement_reports(self, page, site, login, *, bind_seller=None, **profile_args):
         if bind_seller:
@@ -257,6 +287,97 @@ class MatrixRuntime:
             await self.check_stop()
             await self.sync_settlement_reports(page, site, login, **profile_args)
 
+    def fixed_order_directory(self):
+        return self.journal().with_suffix('.orders')
+
+    async def sync_collection_orders(self, page, site, login, bind_seller, **profile_args):
+        fixed = self.fixed_order_directory()
+        if not fixed.is_dir():
+            if profile_args:
+                tiktok.capture_context(page, site, 'local')
+            total = await tiktok.collect_order_count(page, site, self.check_stop, self.progress,
+                lambda: login.wait(page, self.check_stop, self.progress), bind_seller=bind_seller, **profile_args)
+            observed_at = datetime.now(timezone.utc).isoformat()
+            fixed.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=fixed.parent, prefix='orders-') as directory:
+                staged = Path(directory)
+                retained = staged / 'orders.csv'
+                if total == 0:
+                    retained.write_text(','.join(orders.HEADERS) + '\n', encoding='utf-8')
+                else:
+                    source = staged / 'original.csv'
+                    await orders.download_orders(page, site, login, source, self.check_stop, self.progress, bind_seller=bind_seller, **profile_args)
+                    await asyncio.to_thread(orders.retain_order_fields, source, retained)
+                    source.unlink()
+                atomic(staged / 'metadata.json', {'orders_total': total, 'observed_at': observed_at})
+                staged.replace(fixed)
+        metadata = json.loads((fixed / 'metadata.json').read_text(encoding='utf-8'))
+        await self.progress('saving_orders', '正在保存订单、SKU 和状态')
+
+        async def submit():
+            with (fixed / 'orders.csv').open('rb') as stream:
+                return await self.client.post(self.path('orders/report'), data={**self.credentials(), **metadata},
+                    files={'file': ('orders.csv', stream, 'text/csv')})
+
+        try:
+            await self.retry_upload(submit)
+        except ERPRequestError as error:
+            if error.status == 422:
+                shutil.rmtree(fixed)
+            raise
+        shutil.rmtree(fixed)
+
+    async def execute_collection_steps(self, selected, journal, page=None, login=None, **profile_args):
+        item = self.claim['item']
+        site = self.claim['environment']['site']
+        local = profile_args.get('shop_type') == 'local'
+        done = {'orders': item['result'].get('order_sync'), 'products': item.get('collection_status') == 'committed',
+                'settlements': item['result'].get('settlement_sync', {}).get('complete')}
+
+        async def bind_seller(seller_id=None):
+            payload = {**self.credentials(), **({'seller_id': seller_id} if seller_id else {})}
+            target = await self.client.post(self.path('environment-target'), json=payload)
+            return target['identity']
+
+        failures = []
+        for step, label in COLLECTION_STEP_LABELS.items():
+            if step not in selected or done[step]:
+                continue
+            await self.upload_request('POST', self.path('collection-step'), json={**self.credentials(), 'step': step, 'status': 'running'})
+            try:
+                if step == 'products':
+                    if 'collection' not in journal:
+                        await tiktok.open_environment(page, site, self.check_stop, self.progress, login_session=login, **profile_args)
+                        seller = await tiktok.confirm_local_seller(page, self.check_stop) if local else None
+                        identity = await bind_seller(seller)
+                        package = await tiktok.collect(page, site, identity, self.check_stop, self.progress, products_only=True, **profile_args)
+                        journal.update(identity=identity, collection=package, collection_part_size=PRODUCTS_PER_PART)
+                        atomic(self.journal(), journal)
+                    try:
+                        await self.upload_collection(journal['collection'], journal.get('collection_part_size'))
+                    except ERPRequestError as error:
+                        if error.status == 422:
+                            journal.pop('collection', None)
+                            journal.pop('collection_part_size', None)
+                            atomic(self.journal(), journal)
+                        raise
+                elif step == 'orders':
+                    if not local and not self.fixed_order_directory().is_dir():
+                        await bind_seller()
+                    await self.sync_collection_orders(page, site, login, bind_seller if local else None, **profile_args)
+                else:
+                    if not local:
+                        await bind_seller()
+                    await self.sync_settlement_reports(page, site, login, bind_seller=bind_seller if local else None, **profile_args)
+            except Exception as error:
+                if self.lost_lease:
+                    raise
+                message = execution_error(error, 440)
+                failures.append(f'{label}：{message}')
+                await self.upload_request('POST', self.path('collection-step'), json={**self.credentials(),
+                    'step': step, 'status': 'failed', 'message': message})
+        return failures
+
     async def run_next(self):
         if not self.enabled or self.host.state.get('matrix_paused'):return False
         if await self.run_attention():return True
@@ -285,10 +406,31 @@ class MatrixRuntime:
             logger.warning('矩阵领取暂不可用：%s',detail)
             return False
 
+    async def prepare_flash_page(self, page, login_session, flash_task, builtin, *, shop_type='cross_border'):
+        ui = flash_sales.MerchantFlashPage(page, self.check_stop, self.progress, shop_type=shop_type,
+                                          sync_only=flash_task == flash_sales.COLLECT_TASK, login_session=login_session)
+        await self.progress('flash_scan', '正在打开秒杀活动管理页')
+        if builtin:
+            await ui.init_api()
+        else:
+            await ui.open()
+        await self.check_stop()
+        seller_id = None
+        if shop_type == 'local':
+            seller_id = await tiktok.confirm_local_seller(page, self.check_stop, params=ui.api_params)
+        return ui, seller_id
+
     async def execute(self):
-        claim=self.claim;item=claim['item'];tasks=claim['tasks'];submitted=False;listing_confirmed=False
+        claim=self.claim;item=claim['item'];tasks=claim['tasks'];submitted=False
+        listing_confirmed = 'listing.catalog' in tasks and item['submission'] == 'confirmed'
+        listing_pending = 'listing.catalog' in tasks and not listing_confirmed
+        flash_completed = False
         collection_committed = item.get('collection_status') == 'committed'
-        collect_reports = 'shop.collect' in tasks and item['result'].get('collect_reports') is True
+        products_only = claim.get('config', {}).get('products_only') is True
+        selected_steps = item['result'].get('collection_retry_steps') or claim.get('config', {}).get('collection_steps')
+        collection_only = selected_steps and (tasks == ['shop.collect'] or item['result'].get('collection_retry_steps'))
+        collect_reports = not products_only and 'shop.collect' in tasks and item['result'].get('collect_reports') is True
+        report_skip_reason = item['result'].get('report_skip_reason') if collection_committed else None
         settlement_only = tasks == [settlements.TASK]
         orders_only = tasks == [orders.TASK]
         both_reports = tasks == [REPORTS_TASK]
@@ -297,15 +439,28 @@ class MatrixRuntime:
         try:
             if item['result'].get('retransmit_only'):
                 if not journal.get('collection'):raise RuntimeError('本机没有固定采集包，不能重传；请在原设备核对')
-                await self.upload_collection(journal['collection']);collection_committed=True
+                part_size = journal.get('collection_part_size')
+                report_skip_reason = await self.upload_collection(journal['collection'], part_size) if part_size else await self.upload_collection(journal['collection'])
+                collection_committed = True
                 status='succeeded' if 'listing.catalog' not in tasks or item['submission']=='confirmed' else 'partial_success'
-                if collect_reports and not (item['result'].get('order_sync') and item['result'].get('settlement_sync', {}).get('complete')):
+                if collect_reports and not report_skip_reason and not (item['result'].get('order_sync') and item['result'].get('settlement_sync', {}).get('complete')):
                     status = 'partial_success'
-                await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':'仅重传原采集包完成'})
+                message = f'{report_skip_reason}，已跳过订单和结算单采集' if report_skip_reason else '仅重传原采集包完成'
+                await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
                 return
             environment=claim['environment']
-            is_local=self.local_execution(environment, tasks)
+            is_local=self.local_execution(environment, ['shop.collect'] if collection_only else tasks)
             profile_args={'shop_type':'local'} if is_local else {}
+            cached = {step for step, saved in (
+                ('products', collection_committed or journal.get('collection')),
+                ('orders', item['result'].get('order_sync') or self.fixed_order_directory().is_dir()),
+                ('settlements', item['result'].get('settlement_sync', {}).get('complete')),
+            ) if saved}
+            if collection_only and item.get('shop_id') and set(selected_steps) <= cached:
+                failures = await self.execute_collection_steps(selected_steps, journal, **profile_args)
+                await self.client.post(self.path('report'), json={**self.credentials(), 'status': 'failed' if failures else 'succeeded',
+                    'message': '；'.join(failures)[:500] if failures else '所选采集步骤已保存'})
+                return
             await self.progress('checking_environment','正在检查目标 HubStudio 环境的访问权限')
             hub=HubstudioClient(self.host.config.get('hubstudio_url','http://127.0.0.1:6873'))
             envs=await hub.environments()
@@ -328,6 +483,14 @@ class MatrixRuntime:
                                     and await self.attempt_login(page, account))
                         attempt_login=local_login
                     login_session=SellerLogin(hub,environment['container_code'],attempt_login)
+                    failures = []
+                    if collection_only:
+                        download_session = await browser.new_browser_cdp_session() if set(selected_steps) & {'orders', 'settlements'} else None
+                        collection_report_phase = True
+                        failures = await self.execute_collection_steps(selected_steps, journal, page, login_session, **profile_args)
+                        await self.client.post(self.path('report'), json={**self.credentials(), 'status': 'failed' if failures else 'succeeded',
+                            'message': '；'.join(failures)[:500] if failures else '所选采集步骤已保存'})
+                        return
                     if report_only:
                         download_session = await browser.new_browser_cdp_session()
                         report_args = dict(profile_args)
@@ -352,18 +515,36 @@ class MatrixRuntime:
                             **self.credentials(), 'status': 'succeeded', 'message': '报表同步完成',
                         })
                         return
-                    # 按任务、站点固定适配器；插件未覆盖的采集站点使用内置实现。
-                    adapter=self.adapter('listing.catalog' if 'listing.catalog' in tasks else 'promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect' if 'promotion.flash_sale.collect' in tasks else 'shop.collect',site,**profile_args)
+                    flash_task = next((task for task in (flash_sales.TASK, flash_sales.COLLECT_TASK) if task in tasks), None)
+                    flash_config = claim.get('config', {})
+                    flash_ui = None
+                    if flash_task:
+                        flash_adapter = self.adapter(flash_task, site, **profile_args)
+                        if flash_config.get('manual_flash_selection'):
+                            flash_adapter = flash_sales
+                        executor_name = 'renew_flash_sales' if flash_task == flash_sales.TASK else 'collect_flash_sales'
+                        execute_flash = getattr(flash_adapter, executor_name)
+                        builtin_flash = execute_flash is getattr(flash_sales, executor_name)
+                    adapter=self.adapter('listing.catalog',site,**profile_args) if 'listing.catalog' in tasks else None
                     collector=self.adapter('shop.collect',site,**profile_args) if 'shop.collect' in tasks else None
-                    # 内置上品在上传页检查登录；插件及其他任务由宿主预先完成登录。
                     credentials=self.credentials()
-                    if is_local or 'listing.catalog' not in tasks or hasattr(adapter,'upload'):
-                        await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
-                    if is_local:credentials['seller_id']=await tiktok.confirm_local_seller(page,self.check_stop)
-                    target=await self.client.post(self.path('environment-target'),json=credentials)
-                    identity=target['identity']
-                    await self.progress('environment_ready',f"目标环境已就绪：{claim['environment']['name']}，按环境归档执行结果")
-                    if 'listing.catalog' in tasks and item['submission'] != 'confirmed':
+                    identity = None
+                    if selected_steps and not listing_pending:
+                        pass  # Each step opens and verifies its own entry page.
+                    elif flash_task and not listing_pending:
+                        flash_ui, seller_id = await self.prepare_flash_page(page, login_session, flash_task, builtin_flash, **profile_args)
+                        if is_local:
+                            credentials['seller_id'] = seller_id
+                    else:
+                        # 内置跨境上品在上传页检查登录，其余入口沿用原有检查。
+                        if is_local or adapter is None or hasattr(adapter,'upload'):
+                            await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
+                        if is_local:credentials['seller_id']=await tiktok.confirm_local_seller(page,self.check_stop)
+                    if not selected_steps or listing_pending:
+                        target=await self.client.post(self.path('environment-target'),json=credentials)
+                        identity=target['identity']
+                        await self.progress('environment_ready',f"目标环境已就绪：{claim['environment']['name']}，按环境归档执行结果")
+                    if listing_pending:
                         await self.progress('waiting_supply','正在准备本次上品货盘文件')
                         preparation_status=None
                         while True:
@@ -417,40 +598,59 @@ class MatrixRuntime:
                         response=await self.client.post(self.path('listing-result'),json={**self.credentials(),**result})
                         listing_confirmed=response['status']=='confirmed'
                         if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')
-                    if set(tasks)&{'promotion.flash_sale.renew','promotion.flash_sale.collect'}:
-                        flash_task='promotion.flash_sale.renew' if 'promotion.flash_sale.renew' in tasks else 'promotion.flash_sale.collect'
-                        flash_config=claim.get('config',{})
-                        renewal_adapter=flash_sales if flash_config.get('manual_flash_selection') else self.adapter(flash_task,site,**profile_args)
+                    if selected_steps:
+                        if set(selected_steps) & {'orders', 'settlements'}:
+                            download_session = await browser.new_browser_cdp_session()
+                        failures = await self.execute_collection_steps(selected_steps, journal, page, login_session, **profile_args)
+                    if flash_task:
+                        if flash_ui is None:
+                            flash_ui, seller_id = await self.prepare_flash_page(page, login_session, flash_task, builtin_flash, **profile_args)
+                            if selected_steps and not listing_pending:
+                                data = {**self.credentials(), **({'seller_id': seller_id} if is_local else {})}
+                                await self.client.post(self.path('environment-target'), json=data)
+
                         async def flash_rpc(suffix,body):
                             await self.check_stop()
                             return await self.client.post(self.path('flash-sales/'+suffix),json={**self.credentials(),**body})
-                        execute_flash=renewal_adapter.renew_flash_sales if flash_task=='promotion.flash_sale.renew' else renewal_adapter.collect_flash_sales
-                        if is_local:
-                            execute_flash=partial(execute_flash,ui_factory=partial(flash_sales.MerchantFlashPage,shop_type='local')) if flash_task==flash_sales.TASK else partial(execute_flash,shop_type='local')
+
                         # 即使签名插件尚未实现新界面协议，宿主也在恢复前只读检查所有未完成活动。
-                        for record in claim.get('attention_renewals', []):
-                            if record['stage'] in flash_sales.TERMINAL:continue
-                            checked = await flash_sales.inspect_renewal(flash_sales.ReadOnlyFlashPage(page, self.check_stop, self.progress, **profile_args), record)
-                            if checked['outcome'] not in {'not-executed', 'terminated'}:
-                                raise RuntimeError('恢复前检查发现结果已变化，请重新处理问题：'+checked['message'])
-                            if checked['outcome'] == 'terminated' and not record.get('terminated'):
-                                raise RuntimeError('旧活动状态已变化，请重新检查后继续剩余步骤')
-                        result=await execute_flash(page,site,flash_config,flash_rpc,self.check_stop,self.progress)
+                        recovery_records = [record for record in claim.get('attention_renewals', [])
+                                            if record['stage'] not in flash_sales.TERMINAL]
+                        if recovery_records:
+                            check_ui = flash_sales.ReadOnlyFlashPage(page, self.check_stop, self.progress, login_session=login_session, **profile_args)
+                            check_ui.api_params = flash_ui.api_params
+                            for record in recovery_records:
+                                checked = await flash_sales.inspect_renewal(check_ui, record)
+                                if checked['outcome'] not in {'not-executed', 'terminated'}:
+                                    raise RuntimeError('恢复前检查发现结果已变化，请重新处理问题：'+checked['message'])
+                                if checked['outcome'] == 'terminated' and not record.get('terminated'):
+                                    raise RuntimeError('旧活动状态已变化，请重新检查后继续剩余步骤')
+                        flash_args = {'ui_factory': lambda _page, _stop: flash_ui} if builtin_flash else {}
+                        result = await execute_flash(page, site, flash_config, flash_rpc, self.check_stop, self.progress, **flash_args)
                         if not result or not result.get('complete'):
-                            raise RuntimeError('秒杀续期存在待核对活动，请查看活动明细')
-                    if 'shop.collect' in tasks and item.get('collection_status') != 'committed':
-                        if set(tasks)&{'listing.catalog','promotion.flash_sale.renew','promotion.flash_sale.collect'}:
+                            message = '秒杀续期存在待核对活动，请查看活动明细' if flash_task == flash_sales.TASK else '秒杀活动同步缺少完成回执'
+                            raise RuntimeError(message)
+                        flash_completed = True
+                    if not selected_steps and 'shop.collect' in tasks and item.get('collection_status') != 'committed':
+                        if adapter is not None or flash_task:
                             await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
-                        package=await collector.collect(page,site,identity,self.check_stop,self.progress,**profile_args)
-                        journal={**journal,'identity':identity,'collection':package};atomic(journal_path,journal)
+                        collection_args = {**profile_args, 'products_only': True} if products_only else profile_args
+                        package=await collector.collect(page,site,identity,self.check_stop,self.progress,**collection_args)
+                        journal={**journal,'identity':identity,'collection':package,'collection_part_size':PRODUCTS_PER_PART};atomic(journal_path,journal)
                         await self.progress('uploading','采集完成，正在校验并提交固定数据包')
-                        await self.upload_collection(package);collection_committed=True
+                        report_skip_reason = await self.upload_collection(package, PRODUCTS_PER_PART)
+                        collection_committed = True
                     if collect_reports:
                         await self.check_stop()
-                        collection_report_phase = True
-                        download_session = await browser.new_browser_cdp_session()
-                        await self.sync_order_and_settlement_reports(page, site, login_session, item['result'], **profile_args)
-                    await self.client.post(self.path('report'),json={**self.credentials(),'status':'succeeded','message':'全部必需步骤及数据确认完成'})
+                        if report_skip_reason:
+                            await self.progress('collection_reports_skipped', f'{report_skip_reason}，已跳过订单和结算单采集')
+                        else:
+                            collection_report_phase = True
+                            download_session = await browser.new_browser_cdp_session()
+                            await self.sync_order_and_settlement_reports(page, site, login_session, item['result'], **profile_args)
+                    await self.client.post(self.path('report'),json={**self.credentials(),
+                        'status':'failed' if failures else 'succeeded',
+                        'message':'；'.join(failures)[:500] if failures else '全部必需步骤及数据确认完成'})
                 except BaseException:
                     keep = not (report_only or collection_report_phase)
                     raise
@@ -467,7 +667,12 @@ class MatrixRuntime:
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
             if not self.lost_lease:
-                status='awaiting_attention' if submitted and not listing_confirmed else 'partial_success' if listing_confirmed or collection_committed else 'cancelled' if isinstance(exc,asyncio.CancelledError) else 'failed'
+                if submitted and not listing_confirmed:
+                    status = 'awaiting_attention'
+                elif listing_confirmed or collection_committed or flash_completed:
+                    status = 'partial_success'
+                else:
+                    status = 'cancelled' if isinstance(exc, asyncio.CancelledError) else 'failed'
                 message='已停止，请查看阶段和平台结果' if isinstance(exc,asyncio.CancelledError) else execution_error(exc)
                 try:await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
                 except Exception as report_exc:

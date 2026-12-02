@@ -3,11 +3,13 @@ import asyncio
 import os
 import json
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch,AsyncMock
 from datetime import datetime, timedelta
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from plugins import flash_sales
 from plugins.flash_sales import renew_flash_sales,collect_flash_sales,new_window,times,PageBlocked,STATES,normalize_headers,parse_activity_cells,parse_api_activity,parse_detail_activity,MerchantFlashPage,PlatformRejected,prepare_payload,clone_products,LIST_PATH,DETAIL_PATH,PRODUCTS_PATH,TERMINATE_PATH,CREATE_PATH,URL
 from plugins.tiktok import site_timezone
 TZ=site_timezone('MY')
@@ -20,7 +22,11 @@ class FlashExecutorTests(unittest.IsolatedAsyncioTestCase):
         record={'id':1,'external_id':'old','name':'秒杀','stage':stage,'new_activity_id':'draft' if stage=='draft_confirmed' else None}
         class UI:
             def __init__(self,page,stop):pass
-            async def scan(self,status='all'):events.append('scan');return [observation]
+            async def scan(self,status='all',name=None):
+                if name is not None:
+                    events.append('check_name')
+                    return []
+                events.append('scan');return [observation]
             async def lookup(self,external,name=None):events.append('lookup');return observation
             async def prepare(self,activity,rid):events.append('prepare');return {'promotion_name':f'秒杀[HT-R{rid}]','type_detail':9,'promotion_limit_dimension':4,'flash_sale_products':[{'product_id':'1','flash_sale_price':'10'}]}
             async def terminate(self,a,*,expected_status='ongoing'):
@@ -60,7 +66,7 @@ class FlashExecutorTests(unittest.IsolatedAsyncioTestCase):
         events,result=await self.run_case()
         self.assertTrue(result['complete'])
         actions=[e for e in events if isinstance(e,str)]
-        self.assertEqual(actions,['scan','lookup','prepare','terminate','publish','verify'])
+        self.assertEqual(actions,['scan','lookup','prepare','check_name','terminate','publish','verify'])
         self.assertEqual(next(e[1]['scope'] for e in events if isinstance(e,tuple) and e[0]=='scan'),'ongoing')
         checkpoints=[e[1]['stage'] for e in events if isinstance(e,tuple) and e[0].endswith('/step')]
         self.assertEqual(checkpoints,['prepared','terminate_intent','terminated','publish_intent','created','published'])
@@ -80,7 +86,54 @@ class FlashExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result['complete'], result)
                 actions = [event for event in events if isinstance(event, str)]
                 expected = ['terminate'] if status in ('scheduled', 'ongoing') else []
-                self.assertEqual(actions, ['lookup', 'lookup', 'prepare', *expected, 'publish', 'verify'])
+                self.assertEqual(actions, ['lookup', 'lookup', 'prepare', 'check_name', *expected, 'publish', 'verify'])
+
+    async def test_manual_review_keeps_writes_on_verified_rows_and_continues_after_a_row_fails(self):
+        names=('missing','existing','unknown','safe','timeout','fresh')
+        start,end=new_window()
+        window={'starts_at':start.isoformat(),'ends_at':end.isoformat()}
+        preparation={'promotion_name':'秒杀[HT-R2]'}
+        records={name:{'id':i,'external_id':name,'name':name,'stage':'pending'} for i,name in enumerate(names,1)}
+        records['existing'].update(stage='unknown',new_activity_id='existing-new',preparation=preparation,**window)
+        records['unknown'].update(stage='unknown')
+        records['safe'].update(stage='failed',terminated=True)
+        writes, steps, reviewed = [], [], {}
+        class UI:
+            def __init__(self,*args):pass
+            async def scan(self,*,name):return []
+            async def lookup(self,external,name=None):
+                if external=='missing':raise PageBlocked('平台未返回活动')
+                return {**window,'external_id':external,'name':name,'status':'terminated'}
+            async def prepare(self,activity,rid):return {'promotion_name':f'秒杀[HT-R{rid}]'}
+            async def publish(self,preparation,start,end,*,source_external_id):
+                self.last_write_sent=True
+                writes.append(source_external_id)
+                if source_external_id=='timeout':raise PageBlocked('创建回执未收到')
+                return source_external_id+'-new'
+            async def verify(self,*args):return '已核对平台活动'
+        async def rpc(path,body):
+            if path=='scan':
+                self.assertEqual(set(body['lookup_errors']),{'missing'})
+                return {'renewals':[records[n] for n in ('timeout','fresh')],
+                        'reviews':[records[n] for n in ('existing','unknown','safe')]}
+            if path.endswith('/review'):
+                rid=int(path.split('/')[0]);reviewed[rid]=body
+                return {'renewal':{**records['safe'],'stage':'terminated'} if rid==records['safe']['id'] else None}
+            if path.endswith('/recheck'):return {'eligible':True}
+            if path=='complete':return {'complete':False}
+            steps.append((int(path.split('/')[0]),body['stage']))
+            return {}
+        async def noop(*args):pass
+        config={'selected_flash_ids':list(range(1,7)),'manual_flash_selection':True,'manual_flash_recheck':True,
+                'flash_sale_targets':[{'external_id':name,'name':name} for name in names]}
+        result=await renew_flash_sales(None,'MY',config,rpc,noop,noop,ui_factory=UI)
+        self.assertFalse(result['complete'])
+        self.assertEqual({rid:r['outcome'] for rid,r in reviewed.items()},{2:'completed',3:'unknown',4:'terminated'})
+        self.assertEqual(reviewed[2]['new_activity_id'],'existing-new')
+        self.assertEqual(writes,['timeout','fresh','safe'])
+        self.assertIn((5,'unknown'),steps)
+        self.assertIn((6,'published'),steps)
+        self.assertNotIn((4,'terminate_intent'),steps)
 
     async def test_expired_recheck_skips_without_writing(self):
         events,result=await self.run_case(status='expired',eligible=False)
@@ -106,9 +159,9 @@ class FlashExecutorTests(unittest.IsolatedAsyncioTestCase):
 
     def test_window_and_local_time_parse(self):
         start,end=new_window(datetime(2026,11,13,23,59,59,tzinfo=TZ))
-        self.assertEqual(start,datetime(2026,11,14,0,2,59,tzinfo=TZ))
+        self.assertEqual(start,datetime(2026,11,14,0,1,59,tzinfo=TZ))
         self.assertEqual(end-start,timedelta(hours=72))
-        self.assertEqual(times('2026/11/14 00:02:59 — 2026-11-17 00:02:59'),[start,end])
+        self.assertEqual(times('2026/11/14 00:01:59 — 2026-11-17 00:01:59'),[start,end])
 
     def test_numbered_name_replaces_erp_suffix_and_keeps_legacy_business_text(self):
         detail = {'promotion_name': '秒杀[auto_1][HT-R19][HT-2]', 'type_detail': 9, 'promotion_limit_dimension': 4}
@@ -210,12 +263,12 @@ class FlashApiTests(unittest.IsolatedAsyncioTestCase):
 
 class FlashApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
     """实际适配器 + 隔离的平台接口；任何写请求都只进入本测试的内存模型。"""
-    async def run_flow(self,failure=None,partial=False,resume=None,renewal_number=None,product_statuses=(4,4)):
+    async def run_flow(self,failure=None,partial=False,resume=None,renewal_number=None,product_statuses=(4,4),*,old_name='原秒杀'):
         import copy
         from datetime import timezone
         from types import SimpleNamespace
         now=datetime.now(timezone.utc)
-        detail={'promotion_id':'1001','promotion_name':'原秒杀','promotion_status':2,'type_detail':9,
+        detail={'promotion_id':'1001','promotion_name':old_name,'promotion_status':2,'type_detail':9,
             'effective_time_type':1,'promotion_limit_dimension':4,
             'period':{'start_time':str(int((now-timedelta(days=1)).timestamp())),'end_time':str(int((now+timedelta(hours=1)).timestamp()))}}
         products=[
@@ -234,6 +287,9 @@ class FlashApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 value=state['old'] if args['params']['promotion_id']=='1001' else state['new']
                 data={'flash_sale':copy.deepcopy(value)}
             elif path==PRODUCTS_PATH:
+                if body['promotion_id'] == '1001' and body['cursor'] == 1 and failure in ('products_once', 'products_always'):
+                    if failure == 'products_always' or calls.count((path, body)) == 1:
+                        return {'status': 200, 'data': {'code': 98001001, 'message': '系统错误，请稍后重试。'}}
                 values=products if body['promotion_id']=='1001' else state['new_products']
                 # 强制一条一页，验证商品接口游标会继续前进。
                 data={'total_count':len(values),'item_products':copy.deepcopy(values[body['cursor']:body['cursor']+1])}
@@ -256,17 +312,17 @@ class FlashApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
             else:self.fail('未知平台接口 '+path)
             return {'status':200,'data':{'code':0,'data':data}}
         ui=MerchantFlashPage(SimpleNamespace(evaluate=evaluate,url=URL),AsyncMock());ui.api_params={}
-        ui.init_api=AsyncMock();ui.check_session=AsyncMock()
+        ui.init_api=AsyncMock();ui.check_session=AsyncMock();ui.wait_verification=AsyncMock(return_value=False)
         if failure=='not_sent':
             async def check_session():
                 if events and events[-1][1].get('stage')=='terminate_intent':raise PageBlocked('测试：尚未发请求就停止')
             ui.check_session=check_session
-        record={'id':7,'external_id':'1001','name':'原秒杀','stage':'pending','terminated':False}
+        record={'id':7,'external_id':'1001','name':old_name,'stage':'pending','terminated':False}
         if renewal_number is not None:record['renewal_number']=renewal_number
-        if failure=='same_window':
-            start,end=new_window(now)
+        if failure == 'name_in_use':
+            start,end=new_window(now-timedelta(days=4))
             preparation=prepare_payload(detail,products,7,renewal_number=renewal_number)
-            state['new']={**preparation,'promotion_id':'2001','promotion_status':1,
+            state['new']={**preparation,'promotion_id':'2001','promotion_status':3,
                 'period':{'start_time':str(int(start.timestamp())),'end_time':str(int(end.timestamp()))}}
         if resume:
             preparation=prepare_payload(detail,products,7,renewal_number=renewal_number)
@@ -338,11 +394,31 @@ class FlashApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(p in (TERMINATE_PATH,CREATE_PATH) for p,b in calls))
                     self.assertTrue(any(b.get('stage')=='published' and b.get('new_activity_id')=='2001' for p,b in events))
 
-    async def test_numbered_name_and_window_collision_stops_before_creation(self):
-        _,calls,events=await self.run_flow(failure='same_window',renewal_number=2)
-        self.assertFalse(any(path==CREATE_PATH for path,_ in calls))
-        failure=next(body for _,body in events if body.get('stage')=='failed')
-        self.assertIn('已有同名且起止时间相同的活动',failure['error'])
+    async def test_same_name_including_source_and_expired_activity_blocks_all_writes(self):
+        for config in ({'failure': 'name_in_use', 'renewal_number': 2},
+                       {'old_name': '原秒杀[HT-1]', 'renewal_number': 1}):
+            with self.subTest(config=config):
+                state, calls, events = await self.run_flow(**config)
+                self.assertFalse(any(path in (TERMINATE_PATH, CREATE_PATH) for path, _ in calls))
+                self.assertEqual(state['old']['promotion_status'], 2)
+                failure = next(body for _, body in events if body.get('stage') == 'failed')
+                self.assertIn('店铺已有同名秒杀活动', failure['error'])
+
+    async def test_product_system_error_retries_only_the_failed_page(self):
+        for failure in ('products_once', 'products_always'):
+            with self.subTest(failure=failure), patch('plugins.flash_sales.asyncio.sleep', new_callable=AsyncMock) as sleep:
+                _, calls, events = await self.run_flow(failure=failure, old_name='原秒杀[HT-1]', renewal_number=2)
+                self.assertEqual([body['cursor'] for path, body in calls
+                                  if path == PRODUCTS_PATH and body['promotion_id'] == '1001'], [0, 1, 1])
+                sleep.assert_awaited_once_with(1)
+                creates = [body['promotion_name'] for path, body in calls if path == CREATE_PATH]
+                if failure == 'products_once':
+                    self.assertEqual(creates, ['原秒杀[HT-2]'])
+                    self.assertTrue(any(body.get('stage') == 'published' for _, body in events))
+                else:
+                    self.assertFalse(any(path in (TERMINATE_PATH, CREATE_PATH) for path, _ in calls))
+                    error = next(body['error'] for _, body in events if body.get('stage') == 'failed')
+                    self.assertIn('98001001', error)
 
     def test_sku_prices_and_limits_are_preserved_and_missing_prices_block_preparation(self):
         product={'product_id':'101','skus':[{'product_id':'101','sku_id':'10001','in_promotion':True,'fixed_price_value':'12.340','total_purchase_limit':{'limit_dimension':100,'purchase_max_quantity':99}},
@@ -360,18 +436,21 @@ class FlashApiBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
         self.playwright=await async_playwright().start()
+        self.addAsyncCleanup(self.playwright.stop)
         self.browser=await self.playwright.chromium.launch(channel='chrome',headless=True)
-        self.context=await self.browser.new_context(service_workers='block');self.page=await self.context.new_page()
+        self.addAsyncCleanup(self.browser.close)
+        self.context=await self.browser.new_context(service_workers='block')
+        self.addAsyncCleanup(self.context.close)
+        self.page=await self.context.new_page()
         self.duplicate=False;self.without_id=False;self.requests=[];self.transport_calls=[]
         self.loading_only=False;self.bootstrap_missing=False;self.bootstrap_error=None
         self.activity_status=2
+        self.seller_id='700';self.local_list_seller='700';self.navigations=[]
         await self.context.route('**/*',self.serve)
-
-    async def asyncTearDown(self):
-        await self.context.close();await self.browser.close();await self.playwright.stop()
 
     async def serve(self,route):
         from urllib.parse import parse_qs, urlsplit
+        from plugins import tiktok
         parsed=urlsplit(route.request.url)
         headers={'Access-Control-Allow-Origin':'https://seller.tiktokshopglobalselling.com','Access-Control-Allow-Credentials':'true',
             'Access-Control-Allow-Headers':'content-type,x-tt-oec-region','Access-Control-Allow-Methods':'POST,GET,OPTIONS'}
@@ -399,12 +478,24 @@ class FlashApiBrowserTests(unittest.IsolatedAsyncioTestCase):
             if self.without_id:rows[0]['id']=''
             start=body['index']*body['size']
             await route.fulfill(json={'code':0,'data':{'total_count':len(rows),'promotions':rows[start:start+body['size']]}},headers=headers);return
-        if parsed.hostname=='seller.tiktokshopglobalselling.com':
+        if parsed.path == tiktok.LOCAL_WORKBENCH_PATH:
+            seller={'operation_mode':'self_service','global_seller':{'base_region':'MY',
+                    'seller_map':[{'region':'MY','seller_id':self.seller_id}]}}
+            await route.fulfill(json={'code':0,'data':{'sellers_data':{'shop':seller}}});return
+        if parsed.path == '/product/manage':
+            self.navigations.append(parsed.path)
+            await route.fulfill(status=503,body='商品管理页不可用');return
+        if parsed.hostname in {'seller.tiktokshopglobalselling.com', 'seller-my.tiktok.com'}:
+            self.navigations.append(parsed.path)
             html='''<meta charset="utf-8"><table><thead><tr><th>活动名称</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>类型</th><th>操作</th></tr></thead><tbody><tr><td colspan="6">暂无活动</td></tr></tbody></table><script>
             fetch('https://api16-normal-sg.tiktokshopglobalselling.com/api/v1/promotion/list?oec_seller_id=fixture&msToken=do-not-copy&fp=do-not-copy',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({index:0,size:10,status:1,promotion_type:1})});</script>'''
             if self.loading_only:
                 html='<meta charset="utf-8"><div role="progressbar">活动加载中</div><script>'+html.split('<script>',1)[1]
             if self.bootstrap_missing:html=html.split('<script>',1)[0]
+            if parsed.hostname=='seller-my.tiktok.com':
+                html=html.replace('https://api16-normal-sg.tiktokshopglobalselling.com','')
+                html=html.replace('oec_seller_id=fixture',f'seller_id={self.local_list_seller}')
+                html+=f"<script>fetch('{tiktok.LOCAL_WORKBENCH_PATH}?seller_id={self.seller_id}',{{method:'POST'}})</script>"
             await route.fulfill(status=200,content_type='text/html; charset=utf-8',body=html);return
         await route.abort()
 
@@ -448,6 +539,91 @@ class FlashApiBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rpc.await_args_list[0].args[1]['activities']),53)
         self.assertEqual([body['index'] for _,body in self.requests if body['size']==50],[0,1])
         self.assertEqual(self.transport_calls,[])
+
+    async def test_local_sync_reuses_the_verified_activity_page(self):
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        from matrix_runtime import MatrixRuntime
+        from seller_login import SellerLogin
+
+        host=SimpleNamespace(config={},state={})
+        session=SellerLogin(SimpleNamespace(bound_account=AsyncMock()),'env-7',None)
+        with tempfile.TemporaryDirectory() as root:
+            runtime=MatrixRuntime(host,root,lambda _:None,AsyncMock())
+            runtime.check_stop=AsyncMock();runtime.progress=AsyncMock()
+            ui,seller=await runtime.prepare_flash_page(self.page,session,flash_sales.COLLECT_TASK,True,shop_type='local')
+            self.assertEqual(seller,'700')
+            rpc=AsyncMock(side_effect=[{}, {'complete':True}])
+            await collect_flash_sales(self.page,'MY',{},rpc,runtime.check_stop,runtime.progress,ui_factory=lambda *_:ui)
+        self.assertEqual(self.navigations,[urlsplit(flash_sales.LOCAL_URL).path])
+        self.assertEqual(len(rpc.await_args_list[0].args[1]['activities']),53)
+        self.assertEqual(self.transport_calls,[])
+        session.hub.bound_account.assert_not_awaited()
+
+    async def test_local_activity_list_cannot_bind_a_different_seller(self):
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+        from seller_login import SellerLogin
+
+        self.local_list_seller='701'
+        with tempfile.TemporaryDirectory() as root:
+            runtime=MatrixRuntime(SimpleNamespace(config={},state={}),root,lambda _:None,AsyncMock())
+            runtime.check_stop=AsyncMock();runtime.progress=AsyncMock()
+            session=SellerLogin(SimpleNamespace(bound_account=AsyncMock()),'env-7',None)
+            with self.assertRaisesRegex(RuntimeError,'店铺身份不一致'):
+                await runtime.prepare_flash_page(self.page,session,flash_sales.TASK,True,shop_type='local')
+        self.assertEqual([body['size'] for _,body in self.requests],[10])
+        self.assertEqual(self.transport_calls,[])
+
+    async def test_login_verification_returns_from_home_to_fresh_activity_context(self):
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        from hubstudio import HubAccount
+        from seller_login import SellerLogin
+
+        origin='https://seller.tiktokshopglobalselling.com'
+        opened=[]
+
+        async def activity(route):
+            opened.append(route.request.url)
+            if len(opened)==1:
+                await route.fulfill(status=302,headers={'Location':origin+'/account/login'})
+            else:
+                await self.serve(route)
+
+        async def login_form(route):
+            await route.fulfill(body='<input type="password">',content_type='text/html')
+
+        async def home(route):
+            await route.fulfill(body='<div id="captcha_container">verify</div>',content_type='text/html')
+
+        await self.context.route(URL,activity)
+        await self.context.route(origin+'/account/login',login_form)
+        await self.context.route(origin+'/home',home)
+
+        async def login(page, _account):
+            await page.goto(origin+'/home')
+            await page.evaluate('''async url => {
+                const response = await fetch(url,{method:'POST',headers:{'content-type':'application/json'},
+                    body:JSON.stringify({index:0,size:10,status:1,promotion_type:1})});
+                await response.json();
+            }''','https://'+flash_sales.API_HOST+LIST_PATH+'?oec_seller_id=stale')
+            return True
+
+        async def progress(stage, _message):
+            if stage=='waiting_verification':
+                await self.page.locator('#captcha_container').evaluate('el => el.remove()')
+
+        hub=SimpleNamespace(bound_account=AsyncMock(return_value=HubAccount('test@example.com','test',None,origin+'/account/login')))
+        report=AsyncMock(side_effect=progress)
+        ui=MerchantFlashPage(self.page,AsyncMock(),report,login_session=SellerLogin(hub,'env-7',login))
+        rows=await ui.scan('ongoing')
+        self.assertEqual(len(rows),53)
+        self.assertEqual(opened,[URL,URL])
+        self.assertEqual(self.navigations,[urlsplit(URL).path])
+        self.assertEqual(ui.api_params,{'oec_seller_id':'fixture'})
+        self.assertIn('waiting_verification',[call.args[0] for call in report.await_args_list])
+        hub.bound_account.assert_awaited_once_with('env-7')
 
     async def test_sync_preserves_business_error_when_bootstrap_never_succeeds(self):
         self.loading_only=True;self.bootstrap_error=98001001

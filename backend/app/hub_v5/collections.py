@@ -4,12 +4,73 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select
-from .models import MatrixCollection, MatrixPart, MatrixShop, MatrixItem
+from .models import MatrixCollection, MatrixEnvironment, MatrixPart, MatrixShop, MatrixItem, MatrixRun
+from . import service as s
+from .schemas import ManualPreviewInput, RunInput
+from ..models import User
 from .service import checked_attempt, fail, utcnow, event, frozen_target
 from ..supply_common import digest
 
 # orders 与快照窗口一致，表示最近7个完整自然日的订单数；缺失时保持未知。
 METRICS = {"gmv", "visitors7d", "orders", "orders_total", "orders_to_ship", "violations_score", "shop_status"}
+PRODUCT_SYNC_PREFIX = "product-sync-"
+
+
+def product_environment(db, actor, identity):
+    environment = db.scalar(s.environment_query(db, actor).where(MatrixEnvironment.id == identity))
+    if not environment:
+        fail("环境不可访问", 404)
+    return environment
+
+
+def product_sync_items(db, actor, identity):
+    ids = s.environment_items(db, [identity], actor).where(MatrixRun.idempotency_key.startswith(PRODUCT_SYNC_PREFIX))
+    return select(MatrixItem).where(MatrixItem.id.in_(ids)).order_by(MatrixItem.id.desc()).limit(1)
+
+
+def product_sync_view(item):
+    return {"id": item.run_id, "status": item.status, "stage": item.stage,
+            "error": (item.error or "").removeprefix("RuntimeError: ") or None,
+            "snapshot_committed": item.collection_status == "committed"}
+
+
+def product_sync_status(db, actor, identity):
+    product_environment(db, actor, identity)
+    query = product_sync_items(db, actor, identity)
+    item = db.scalar(query.where(MatrixItem.status.in_(s.ACTIVE))) or db.scalar(query)
+    return product_sync_view(item) if item else None
+
+
+def start_product_sync(db, actor, identity, key):
+    if not key or not 8 <= len(key) <= 128:
+        fail("缺少有效 Idempotency-Key", 422)
+    s.guard(db, actor.company_id)
+    s.enabled(db, actor.company_id)
+    env = product_environment(db, actor, identity)
+    run_key = PRODUCT_SYNC_PREFIX + digest(key)
+    previous = db.scalar(select(MatrixRun).where(MatrixRun.company_id == actor.company_id,
+        MatrixRun.owner_id == actor.id, MatrixRun.idempotency_key == run_key))
+    if previous:
+        s.require_local_agent(db, previous.agent_id)
+        target = previous.frozen["environments"][0]
+        if (target["id"], target["shop_type"]) != (identity, env.shop_type):
+            fail("幂等键已用于其他店铺")
+        item = db.scalar(select(MatrixItem).where(MatrixItem.run_id == previous.id))
+        return product_sync_view(item)
+    active = db.scalar(product_sync_items(db, actor, identity).where(MatrixItem.status.in_(s.ACTIVE)))
+    if active:
+        return product_sync_view(active)
+    preview = s.manual_preview(db, actor, ManualPreviewInput(tasks=["shop.collect"], environment_ids=[identity]),
+                               products_only=True, commit=False)
+    if preview["errors"]:
+        fail("；".join(preview["errors"]), 422)
+    db.flush()
+    batch = preview["batches"][0]
+    run = s.create_run(db, actor, None, RunInput(preview_token=batch["preview_token"], expected_revision=batch["revision"]),
+                       run_key, commit=False)
+    result = product_sync_view(db.get(MatrixItem, run["items"][0]["id"]))
+    db.commit()
+    return result
 
 
 def part(db, kind, parent_id, number, count, values):
@@ -26,12 +87,20 @@ def part(db, kind, parent_id, number, count, values):
 def parts(db, kind, parent_id, count):
     rows = db.scalars(select(MatrixPart).where(MatrixPart.kind == kind, MatrixPart.parent_id == parent_id).order_by(MatrixPart.number)).all()
     if [r.number for r in rows] != list(range(count)): fail("采集包缺少分片")
-    return [value for row in rows for value in row.payload]
+    return rows
+
+
+def without_sku_specs(product):
+    skus = product.get("skus", [])
+    if not any("name" in sku for sku in skus):
+        return product
+    return {**product, "skus": [{key: value for key, value in sku.items() if key != "name"} for sku in skus]}
 
 
 def create(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     if "shop.collect" not in run.frozen["config"]["tasks"]: fail("任务不含采集")
+    s.require_collection_step(item, run, "products")
     shop = db.get(MatrixShop, item.shop_id) if item.shop_id else None
     h = payload.header
     shop_type = frozen_target(run, item).get('shop_type', 'cross_border')
@@ -56,10 +125,15 @@ def create(db, agent, item_id, payload):
     if header["metrics"].get("shop_status") not in {None, "normal", "abnormal", "unknown"}: fail("店铺状态无效", 422)
     old = db.scalar(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.content_hash == payload.content_hash))
     if old:
-        if old.header != header or old.part_count != payload.part_count: fail("采集包幂等内容不一致")
+        if (old.header != header or old.part_count != payload.part_count
+                or old.quality.get("part_size") != payload.part_size):
+            fail("采集包幂等内容不一致")
         return old
+    if payload.part_size and payload.part_count != max(1, math.ceil(h.expected_count / payload.part_size)):
+        fail("分片数量与商品数量不一致", 422)
     row = MatrixCollection(company_id=agent.company_id, item_id=item.id, shop_id=shop.id,
-        content_hash=payload.content_hash, part_count=payload.part_count, header=header)
+        content_hash=payload.content_hash, part_count=payload.part_count, header=header,
+        quality={"part_size": payload.part_size} if payload.part_size else {})
     db.add(row); db.flush()
     item.collection_status = "staged"
     return row
@@ -83,10 +157,13 @@ def validate_window(header):
 
 def commit(db, agent, item_id, collection_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
+    s.require_collection_step(item, run, "products")
     row = db.get(MatrixCollection, collection_id)
     if not row or row.company_id != agent.company_id or row.item_id != item.id: fail("采集包不存在", 404)
-    if row.status == "committed": return snapshot_view(db, row)
-    products = parts(db, "collection", row.id, row.part_count)
+    if row.status == "committed":
+        return {**snapshot_view(db, row), "report_skip_reason": item.result.get("report_skip_reason")}
+    collection_parts = parts(db, "collection", row.id, row.part_count)
+    products = [product for segment in collection_parts for product in segment.payload]
     if digest({"header": row.header, "products": products}) != row.content_hash: fail("采集包摘要不一致", 422)
     h = row.header
     management = h.get("collection_kind") == "product_management"
@@ -126,22 +203,44 @@ def commit(db, agent, item_id, collection_id, payload):
     if not products and not (h["empty_verified"] and h["total_verified"]): issue = "空店缺少完整分页及真实0证明"
     if previous and len(products) < previous * .2 and not h["total_verified"]: issue = "商品数量异常下降，需核对完整性"
     if issue:
-        row.status, row.quality = "validation_failed", {"reason": issue, "previous_count": previous, "observed_count": len(products)}
+        row.status, row.quality = "validation_failed", {**row.quality, "reason": issue, "previous_count": previous, "observed_count": len(products)}
         item.collection_status = "validation_failed"
         event(db, item, "collection.rejected", row.quality)
         db.commit(); fail(issue, 422)
     if old and datetime.fromisoformat(row.header["observed_at"].replace("Z", "+00:00")) < datetime.fromisoformat(old.header["observed_at"].replace("Z", "+00:00")):
-        fail("旧采集包不能覆盖更新快照")
+        fail("旧采集包不能覆盖更新快照", 422 if run.frozen["config"].get("collection_steps") else 409)
+    # 旧连接器的规格字段参与上传摘要校验，发布快照时去除。
+    for segment in collection_parts:
+        stripped = [without_sku_specs(product) for product in segment.payload]
+        if stripped != segment.payload:
+            segment.payload = stripped
+    previous_orders_total = None
+    if run.frozen["config"].get("products_only") or run.frozen["config"].get("collection_steps"):
+        previous_snapshot = s.own_snapshot(db, db.get(User, run.owner_id), shop.id)
+        if previous_snapshot:
+            previous_orders_total = previous_snapshot.header["metrics"].get("orders_total", previous_snapshot.quality.get("previous_orders_total"))
     row.status, row.committed_at = "committed", utcnow()
     summary = summarize(products)
     if management:
         summary.update({k: None for k in ("impressions", "clicks", "ctr", "with_impressions", "zero_impressions", "exposure_ratio")})
-    row.quality = {"complete": True, "count": len(products), "summary": summary, "optional_errors": [s for s in ("metrics", "health") if h["sections"].get(s) == "failed"]}
+    row.quality = {**{key: row.quality[key] for key in ("part_size",) if key in row.quality},
+        "complete": True, "count": len(products), "summary": summary,
+        "optional_errors": [section for section in ("metrics", "health") if h["sections"].get(section) == "failed"]}
+    if previous_orders_total is not None:
+        # 商品同步不会重新读取订单总数，沿用上次店铺采集的数量。
+        row.quality = {**row.quality, "previous_orders_total": previous_orders_total}
     shop.snapshot_id = row.id
     item.collection_status = "committed"
+    if run.frozen["config"].get("collection_steps"):
+        item.result = {**item.result, "products_saved_at": s.instant(row.committed_at).isoformat()}
+    report_skip_reason = None
+    if item.result.get("collect_reports") is True:
+        if h["sections"].get("metrics") == "completed" and h["metrics"].get("orders_total") == 0:
+            report_skip_reason = "全部订单总数为 0"
+        item.result = {**item.result, "report_skip_reason": report_skip_reason}
     event(db, item, "collection.committed", {"snapshot_id": row.id, "count": len(products)})
     db.commit()
-    return snapshot_view(db, row)
+    return {**snapshot_view(db, row), "report_skip_reason": report_skip_reason}
 
 
 def summarize(products):
@@ -186,6 +285,9 @@ def snapshot_view(db, row):
             impressions,clicks=summary["known_impressions"],summary["known_clicks"]
             summary.update(impressions=impressions,clicks=clicks,ctr=clicks/impressions if impressions else None)
     observed = datetime.fromisoformat(row.header["observed_at"].replace("Z", "+00:00"))
+    metrics = row.header["metrics"]
+    if "previous_orders_total" in row.quality:
+        metrics = {"orders_total": row.quality["previous_orders_total"], **metrics}
     from .service import instant
     return {"id": row.id, "observed_at": row.header["observed_at"], "committed_at": instant(row.committed_at), "window_start": row.header["window_start"],
         "window_end": row.header["window_end"], "timezone": row.header["timezone"], "site": row.header["identity"]["site"],
@@ -194,4 +296,4 @@ def snapshot_view(db, row):
         "currency": "MYR" if row.header["identity"]["site"] == "MY" else "IDR",
         "gmv_scope":"all_products" if row.header["metrics"].get("gmv") is not None else "on_sale", "quality": row.quality, "sections": row.header["sections"],
         "reasons": row.header["reasons"], "stale": datetime.now(timezone.utc)-observed > timedelta(hours=24),
-        **summary, **row.header["metrics"]}
+        **summary, **metrics}

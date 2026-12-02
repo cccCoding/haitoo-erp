@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, File, Form, Request, Query, Response, HTTPException, UploadFile
 from pydantic import StringConstraints
-from sqlalchemy import and_, select, func, or_
+from sqlalchemy import and_, select, func, or_, String
 from sqlalchemy.orm import defer
 from ..database import get_db
 from ..security import current_user
@@ -24,6 +24,7 @@ from . import service as s, collections as c, listing, orders, permissions, sett
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
 OrderStatusValue = Annotated[str, StringConstraints(min_length=1, max_length=120)]
+ProductSort = Literal['sales_count','gmv','views','impressions','clicks','ctr','historical_order_count']
 
 
 def internal_actor(actor=Depends(current_user), db=Depends(get_db)):
@@ -139,6 +140,9 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     device.update_state = {k: str(v)[:100] for k,v in payload.update_state.items() if k in {"status", "version", "plugin_version", "plugin_digest", "error_code", "target_version", "progress", "distribution", "failed_sha256", "release_id"}}
     device.update_state["manual_required"] = payload.update_state.get("manual_required") is True
     device.update_state["manual_flash_selection"] = payload.update_state.get("manual_flash_selection") is True
+    device.update_state["manual_flash_recheck"] = payload.update_state.get("manual_flash_recheck") is True
+    device.update_state["products_only"] = payload.update_state.get("products_only") is True
+    device.update_state["collection_steps"] = payload.update_state.get("collection_steps") is True
     if payload.my_local_pilot_environment:
         device.update_state['my_local_pilot_environment'] = payload.my_local_pilot_environment
     db.commit()
@@ -254,7 +258,7 @@ def sync_commit(identity: int, agent=Depends(agent_auth), db=Depends(get_db)):
     if not device or device.hub_identity != row.hub_identity: s.fail("同步期间Hub身份发生变化")
     latest = db.scalar(select(func.max(MatrixSync.version)).where(MatrixSync.agent_id == agent.id, MatrixSync.status == "committed"))
     if latest is not None and row.version <= latest: s.fail("旧目录快照拒绝提交")
-    entries = c.parts(db, "directory", row.id, row.part_count)
+    entries = [entry for part in c.parts(db, "directory", row.id, row.part_count) for entry in part.payload]
     if len(entries) != row.expected_count or len({e["container_code"] for e in entries}) != len(entries): s.fail("目录数量或分页完整性错误", 422)
     for access in db.scalars(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id)): access.available = False
     for value in entries:
@@ -304,8 +308,10 @@ def environments(q: str = "", site: str = "", shop_type: ShopType | Literal['', 
             for v in exact_values:
                 if v in {env.name, env.container_code, env.serial}: matches.setdefault(v, []).append(env.id)
     groups = db.scalars(s.environment_query(db, actor).order_by(None).with_only_columns(MatrixEnvironment.group_name).distinct().order_by(MatrixEnvironment.group_name)).all()
-    operations = s.operation_views(db, [e.id for e in envs], actor)
-    return {"groups": groups, "items": [s.env_view(db,e,actor,operations[e.id]) for e in envs], "total": count, "page": page, "page_size": page_size,
+    operations = s.operation_views(db, [env.id for env in envs], actor)
+    totals = orders.latest_order_totals(db, actor, [env.id for env in envs])
+    return {"groups": groups, "items": [{**s.env_view(db, env, actor, operations[env.id]), "order_summary": totals.get(env.id)} for env in envs],
+        "total": count, "page": page, "page_size": page_size,
         "unmatched": [v for v in exact_values if v not in matches], "duplicates": {v: ids for v,ids in matches.items() if len(ids)>1}}
 
 
@@ -465,22 +471,23 @@ def _run_view_query(query):
     snapshot = MatrixRun.frozen
     return query.options(defer(snapshot, raiseload=True)).add_columns(
         snapshot["environments"], snapshot["operation_name"].as_string(),
-        snapshot["executor"], snapshot["config"]["tasks"],
+        snapshot["executor"], snapshot["config"]["tasks"], snapshot["config"]["collection_steps"],
     )
 
 
 def _run_view_from_row(db, row, item_ids=None):
-    run, environments, operation_name, executor, tasks = row
+    run, environments, operation_name, executor, tasks, collection_steps = row
     return s.run_view(db, run, item_ids, frozen={
         "environments": environments,
         "operation_name": operation_name,
         "executor": executor,
-        "config": {"tasks": tasks},
+        "config": {"tasks": tasks, "collection_steps": collection_steps},
     })
 
 
 @router.get("/runs")
-def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), environment_id: int | None = Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), environment_id: int | None = Query(None,gt=0),
+         task: Literal['promotion.flash_sale.renew'] | None = None, actor=Depends(matrix_user), db=Depends(get_db)):
     query = select(MatrixRun).where(MatrixRun.company_id == actor.company_id)
     query=query.where(MatrixRun.owner_id == actor.id)
     if db.info.get("matrix_local_agent_id"):
@@ -488,6 +495,8 @@ def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), envi
     item_ids = history_items(db, actor, environment_id) if environment_id else None
     if item_ids is not None:
         query = query.where(MatrixRun.id.in_(select(MatrixItem.run_id).where(MatrixItem.id.in_(item_ids))))
+    if task:
+        query = query.where(MatrixRun.frozen['config']['tasks'].cast(String).contains(f'"{task}"'))
     subquery = query.with_only_columns(MatrixRun.status).subquery()
     summary = dict(db.execute(select(subquery.c.status, func.count()).group_by(subquery.c.status)).all())
     # 列表只需要运行摘要。按 ID 分页后仅提取展示所需的快照字段。
@@ -506,13 +515,17 @@ def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), envi
 
 
 @router.get("/runs/{identity}")
-def run_detail(identity:int, item_id:int | None=Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+def run_detail(identity:int, item_id:int | None=Query(None,gt=0), include_flash_results:bool=False, actor=Depends(matrix_user), db=Depends(get_db)):
     row = db.execute(_run_view_query(select(MatrixRun).where(
         MatrixRun.id == identity, MatrixRun.company_id == actor.company_id,
     ))).one_or_none()
     s.require_run_access(db, actor, row[0] if row is not None else None)
     if item_id and not db.scalar(select(MatrixItem.id).where(MatrixItem.id==item_id,MatrixItem.run_id==identity)): s.fail("执行项不存在",404)
-    return _run_view_from_row(db, row, {item_id} if item_id else None)
+    detail = _run_view_from_row(db, row, {item_id} if item_id else None)
+    if include_flash_results:
+        from . import flash_sales
+        return flash_sales.add_run_results(db, detail, actor.company_id, s.environment_query(db, actor).with_only_columns(MatrixEnvironment.id))
+    return detail
 
 
 @router.get("/runs/{identity}/events")
@@ -656,14 +669,22 @@ def report(identity:int,payload:Report,agent=Depends(agent_auth),db=Depends(get_
 
 @router.post("/agent/items/{identity}/collections")
 def create_collection(identity:int,payload:CollectionInput,agent=Depends(agent_auth),db=Depends(get_db)):
-    row=c.create(db,agent,identity,payload); db.commit(); return {"id":row.id,"status":row.status}
+    row = c.create(db, agent, identity, payload)
+    received = list(db.scalars(select(MatrixPart.number).where(MatrixPart.kind == "collection", MatrixPart.parent_id == row.id)
+                               .order_by(MatrixPart.number)))
+    db.commit()
+    return {"id": row.id, "status": row.status, "received_parts": received}
 
 
 @router.put("/agent/items/{identity}/collections/{cid}/parts/{number}")
 def collection_part(identity:int,cid:int,number:int,payload:CollectionPart,agent=Depends(agent_auth),db=Depends(get_db)):
-    s.checked_attempt(db,agent,identity,payload)
+    item, _, run = s.checked_attempt(db,agent,identity,payload)
+    s.require_collection_step(item, run, "products")
     row=db.get(MatrixCollection,cid)
     if not row or row.item_id!=identity or row.company_id!=agent.company_id:s.fail("采集包不存在",404)
+    size = row.quality.get("part_size")
+    if size and len(payload.products) != min(size, row.header["expected_count"] - number * size):
+        s.fail("分片商品数量不一致", 422)
     checksum=c.part(db,"collection",cid,number,row.part_count,[p.model_dump(exclude_unset=True) for p in payload.products])
     db.commit();return {"digest":checksum}
 
@@ -702,6 +723,8 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
         item.status,item.stage,item.submission="cancelled","manually_not_submitted","not_started"
         item.result={**item.result,"manual_not_submitted":payload.evidence}
     elif payload.action in {"retry","retransmit"}:
+        if run.frozen["config"].get("collection_steps"):
+            s.fail("请在运行详情中重试采集步骤")
         if run.owner_id!=actor.id:s.fail("仅任务所有者可重新执行",403)
         if run.stop_requested:s.fail("该运行已停止，请创建新运行")
         permissions.require_tasks(db,actor,run.frozen["config"]["tasks"])
@@ -722,6 +745,66 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
     s.audit(db,actor,"item."+payload.action,identity,{"evidence":payload.evidence})
     s.event(db,item,"manual.resolve",{"action":payload.action,"evidence":payload.evidence})
     s.recompute(db,run);db.commit();return s.item_view(item)
+
+
+@router.post("/agent/items/{identity}/collection-step")
+def update_collection_step(identity: int, payload: CollectionStepUpdate, agent=Depends(agent_auth), db=Depends(get_db)):
+    item, _, run = s.checked_attempt(db, agent, identity, payload)
+    if not run.frozen["config"].get("collection_steps"):
+        s.fail("任务未启用独立采集步骤", 403)
+    s.require_collection_step(item, run, payload.step)
+    progress = item.result.get("collection_progress", {})
+    status = {"status": payload.status, "error": payload.message}
+    if not s.collection_step_done(item, payload.step) and progress.get(payload.step) != status:
+        progress = {**progress, payload.step: status}
+        item.result = {**item.result, "collection_progress": progress}
+        item.stage = "collecting_" + payload.step
+        s.event(db, item, "collection.step", {"step": payload.step, "stage": item.stage,
+            "status": payload.status, "message": payload.message or f"开始采集{s.COLLECTION_LABELS[payload.step]}"})
+    db.commit()
+    return {"persisted": True}
+
+
+@router.post("/runs/{identity}/collection-retry")
+def retry_collection(identity: int, payload: CollectionRetry, actor=Depends(matrix_user), db=Depends(get_db)):
+    s.guard(db, actor.company_id); s.enabled(db, actor.company_id)
+    run = s.run_access(db, actor, identity, manage=True)
+    config = run.frozen["config"]
+    steps = config.get("collection_steps")
+    if not steps or run.stop_requested:
+        s.fail("该运行无法继续采集")
+    permissions.require_tasks(db, actor, config["tasks"])
+    if payload.step and (payload.item_id is None or payload.step not in steps):
+        s.fail("请选择本次运行的店铺及采集步骤", 422)
+    query = select(MatrixItem).where(MatrixItem.run_id == run.id)
+    if payload.item_id:
+        query = query.where(MatrixItem.id == payload.item_id)
+    elif run.status in s.ACTIVE:
+        s.fail("整次重试需要等待本次运行结束")
+    device = db.get(MatrixDevice, run.agent_id)
+    if not device or not device.update_state.get("collection_steps"):
+        s.fail("请更新原执行设备的连接器后重试")
+    executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"),
+                "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
+    count = 0
+    for item in db.scalars(query):
+        if item.status not in {"failed", "partial_success"}:
+            continue
+        selected = [step for step in steps if (not payload.step or step == payload.step) and not s.collection_step_done(item, step)]
+        if not selected:
+            continue
+        item.result = {**item.result, "collection_retry_steps": selected, "attention_executor": executor,
+                       "collection_progress": {key: value for key, value in item.result.get("collection_progress", {}).items() if key not in selected}}
+        item.status, item.stage, item.error = "queued", "queued", None
+        s.event(db, item, "collection.retry", {"steps": selected, "message": "已安排重试采集"})
+        count += 1
+    if not count:
+        s.fail("没有可重试的采集步骤")
+    run.completed_at = None
+    s.recompute(db, run)
+    s.audit(db, actor, "collection.retry", run.id, {"item_id": payload.item_id, "step": payload.step, "count": count})
+    db.commit()
+    return {"queued": count}
 
 
 @router.get("/shops/metrics")
@@ -759,16 +842,39 @@ def metrics(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",
 
 @router.get("/shops/{identity}/snapshots")
 def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),q:str="",
-    sort_by:Literal['sales_count','gmv','views','impressions','clicks','ctr']='sales_count',
+    environment_id:int|None=Query(None,gt=0),
+    sort_by:ProductSort='sales_count',
     sort_order:Literal['desc','asc']='desc',actor=Depends(matrix_user),db=Depends(get_db)):
-    if not db.scalar(s.environment_query(db,actor).where(MatrixEnvironment.shop_id==identity).limit(1)):s.fail("店铺不存在",404)
-    row=s.own_snapshot(db,actor,identity)
+    env_query=s.environment_query(db,actor).where(MatrixEnvironment.shop_id==identity)
+    if environment_id is not None:
+        env_query=env_query.where(MatrixEnvironment.id==environment_id)
+    environments=db.scalars(env_query.limit(2)).all()
+    if not environments:s.fail("店铺不存在",404)
+    env=environments[0] if len(environments)==1 and s.environment_site(environments[0])=='MY' else None
+    return list_products(db,actor,identity,env,page,page_size,q,sort_by,sort_order)
+
+
+@router.get("/environments/{identity}/products")
+def environment_products(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=100),q:str="",
+    sort_by:ProductSort='sales_count',sort_order:Literal['desc','asc']='desc',actor=Depends(matrix_user),db=Depends(get_db)):
+    env=c.product_environment(db,actor,identity)
+    return list_products(db,actor,env.shop_id,env if s.environment_site(env)=='MY' else None,page,page_size,q,sort_by,sort_order)
+
+
+def list_products(db,actor,shop_id,env,page,page_size,q,sort_by,sort_order):
+    row=s.own_snapshot(db,actor,shop_id) if shop_id else None
     if not row:return {"snapshot":None,"products":[],"total":0}
-    values=[p for part in db.scalars(select(MatrixPart).where(MatrixPart.kind=="collection",MatrixPart.parent_id==row.id).order_by(MatrixPart.number)) for p in part.payload if not q or q.casefold() in (p["name"]+p["external_id"]).casefold()]
+    term=q.casefold()
+    segments=select(MatrixPart).where(MatrixPart.kind=="collection",MatrixPart.parent_id==row.id).order_by(MatrixPart.number)
+    values=[p for segment in db.scalars(segments) for p in segment.payload
+            if p.get('active',True) and (not term or term in (p["name"]+p["external_id"]).casefold())]
+    counts=orders.product_order_counts(db,actor,env,values) if env and sort_by=='historical_order_count' else None
     def sort_key(product):
         if sort_by == 'ctr':
             impressions, clicks = product.get('impressions'), product.get('clicks')
             value = Decimal(str(clicks)) / Decimal(str(impressions)) if impressions is not None and impressions > 0 and clicks is not None else None
+        elif sort_by == 'historical_order_count':
+            value = counts.get(product['external_id']) if counts is not None else None
         else:
             value = product.get(sort_by)
         if value is None:
@@ -776,7 +882,21 @@ def snapshots(identity:int,page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le
         number = Decimal(str(value))
         return (False, -number if sort_order == 'desc' else number)
     values.sort(key=sort_key)
-    return {"snapshot":c.snapshot_view(db,row),"products":values[(page-1)*page_size:page*page_size],"total":len(values)}
+    page_products=values[(page-1)*page_size:page*page_size]
+    if counts is None:
+        counts=orders.product_order_counts(db,actor,env,page_products) if env else {}
+    return {"snapshot":c.snapshot_view(db,row),"total":len(values),"products":[
+        {**c.without_sku_specs(p),'historical_order_count':counts.get(p['external_id'])} for p in page_products]}
+
+
+@router.get("/environments/{identity}/products/sync")
+def product_sync_status(identity:int,actor=Depends(matrix_user),db=Depends(get_db)):
+    return c.product_sync_status(db,actor,identity)
+
+
+@router.post("/environments/{identity}/products/sync")
+def synchronize_products(identity:int,request:Request,payload:Input,actor=Depends(matrix_user),db=Depends(get_db)):
+    return c.start_product_sync(db,actor,identity,request.headers.get("Idempotency-Key"))
 
 
 def csv_value(value):
@@ -820,6 +940,12 @@ def flash_step(identity:int,renewal_id:int,payload:FlashStep,agent=Depends(agent
     return flash_sales.step(db,agent,identity,renewal_id,payload)
 
 
+@router.post("/agent/items/{identity}/flash-sales/{renewal_id}/review")
+def flash_review(identity:int,renewal_id:int,payload:FlashReview,agent=Depends(agent_auth),db=Depends(get_db)):
+    from . import flash_sales
+    return flash_sales.review(db,agent,identity,renewal_id,payload)
+
+
 @router.post("/agent/items/{identity}/flash-sales/complete")
 def flash_complete(identity:int,payload:AttemptInput,agent=Depends(agent_auth),db=Depends(get_db)):
     from . import flash_sales
@@ -837,7 +963,9 @@ def flash_details(identity:int,actor=Depends(matrix_user),db=Depends(get_db)):
     from . import flash_sales
     item=s.owned(db,MatrixItem,identity,actor);s.run_access(db,actor,item.run_id)
     if not db.scalar(s.environment_query(db,actor).where(MatrixEnvironment.id==item.environment_id)):s.fail("环境不可访问",404)
-    return {"items":[flash_sales.view(db,r) for r in flash_sales.rows(db,identity)],"item_status":item.status}
+    summary = item.result.get('flash_sale', {})
+    return {"items":[flash_sales.view(db,r) for r in flash_sales.rows(db,identity)],"item_status":item.status,
+            "outcomes":[*summary.get('blocked', []), *summary.get('selection_skipped', [])]}
 
 
 @router.post("/flash-sales/{identity}/resolve")
@@ -887,6 +1015,11 @@ def store_order_statuses(identity: int, actor=Depends(matrix_user), db=Depends(g
     return {"statuses": orders.order_statuses(db, actor, identity)}
 
 
+@router.get("/environments/{identity}/orders/trend")
+def store_order_trend(identity: int, actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.order_trend(db, actor, identity)
+
+
 @router.post("/environments/{identity}/orders/sync")
 def synchronize_orders(identity: int, request: Request, payload: Input,
                        actor=Depends(matrix_user), db=Depends(get_db)):
@@ -916,8 +1049,10 @@ def import_order_file(identity: int, file: UploadFile = File(...), actor=Depends
 @router.post("/agent/items/{identity}/orders/report")
 def submit_orders(identity: int, file: UploadFile = File(...),
                   claim_token: str = Form(..., min_length=20, max_length=100), fencing: int = Form(..., gt=0),
+                  orders_total: int | None = Form(None, ge=0), observed_at: AwareDatetime | None = Form(None),
                   agent=Depends(agent_auth), db=Depends(get_db)):
-    return orders.commit_report(db, agent, identity, AttemptInput(claim_token=claim_token, fencing=fencing), order_csv(file))
+    return orders.commit_report(db, agent, identity, AttemptInput(claim_token=claim_token, fencing=fencing), order_csv(file),
+                                orders_total=orders_total, observed_at=observed_at)
 
 
 @router.post("/environments/{identity}/settlements/sync")

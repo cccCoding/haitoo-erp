@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import {computed,ref,onMounted,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {listingSummary,label,runEnvironmentScope,itemDisplayStatus,runDisplayStatus,matrixTime,historyTaskName as tasks,historyStatus,historyStatusText,historyCancellation,historyDuration,historyStopStage} from './matrix'
-const props=defineProps<{scope:any;runs:any[];total:number;page:number;pageSize?:number;loading:boolean;error:string;scrollTop:number;busy?:boolean;canManage?:(run:any)=>boolean;cancellingItemId?:number|null}>()
+import {listingSummary,label,runEnvironmentScope,itemDisplayStatus,runDisplayStatus,matrixTime,historyTaskName as tasks,historyStatus,historyStatusText,historyCancellation,historyDuration,historyStopStage,collectionStepOptions,collectionStepResult} from './matrix'
+const props=defineProps<{scope:any;heading?:string;runs:any[];total:number;page:number;pageSize?:number;loading:boolean;error:string;scrollTop:number;busy?:boolean;canManage?:(run:any)=>boolean;cancellingItemId?:number|null}>()
 const emit=defineEmits<{close:[];refresh:[];page:[value:number];'page-size':[value:number];scroll:[value:number];open:[run:any,itemId:number|null];cancel:[run:any,item:any]}>()
 const list=ref<HTMLElement|null>(null)
 const pages=computed(()=>Math.max(1,Math.ceil(props.total/(props.pageSize??50))))
-const title=computed(()=>props.scope?'店铺运行记录':'全部运行记录')
+const title=computed(()=>props.heading??(props.scope?'店铺运行记录':'全部运行记录'))
 const canCancel=(run:any,item:any)=>!!props.scope&&!!props.canManage?.(run)&&item?.status==='queued'&&!run.stop_requested
+function collectionResults(run:any,item:any){
+ return collectionStepOptions.filter(step=>run.collection_steps?.includes(step.id)).map(step=>{
+  const {status}=collectionStepResult(item,step.id)
+  return {id:step.id,label:step.label,statusText:status==='not_requested'?'未开始':label(status)}
+ })
+}
 const date=(value:string)=>value?new Date(value).toLocaleDateString('zh-CN',{timeZone:'Asia/Hong_Kong'}):'—'
 const time=(value:string)=>value?new Date(value).toLocaleTimeString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}):'—'
 onMounted(async()=>{await nextTick();if(list.value)list.value.scrollTop=props.scrollTop})
@@ -38,7 +44,14 @@ function changeSize(event:Event){if(list.value)list.value.scrollTop=0;emit('page
      <div v-if="scope" class="rh-items">
       <div v-for="item in run.items" :key="item.id" class="rh-item">
        <div v-if="run.items.length>1" class="rh-item-line"><span v-if="run.items.length>1" class="rh-environment">{{item.environment_name||`环境 #${item.environment_id}`}}</span><span v-if="run.items.length>1" class="rh-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span><button v-if="canCancel(run,item)" :disabled="busy" :aria-label="`取消${item.environment_name||'本环境'}的排队任务 #${run.id}`" @click="emit('cancel',run,item)">{{cancellingItemId===item.id?'取消中…':'取消'}}</button><button v-if="run.items.length>1" class="rh-item-detail" :aria-label="`查看${item.environment_name||'环境'}详情`" @click="emit('open',run,item.id)">详情 →</button></div>
-       <div class="rh-outcomes"><span v-if="run.tasks.includes('shop.collect')">采集 <b>{{label(item.collection_status)}}</b></span><span v-if="run.tasks.includes('listing.catalog')">上品 <b>{{label(item.submission)}}</b></span><span v-if="run.tasks.includes('listing.catalog')&&item.result?.listing">{{listingSummary(item.result.listing)}}</span></div>
+       <div class="rh-outcomes">
+        <template v-if="run.collection_steps?.length">
+         <span v-for="step in collectionResults(run,item)" :key="step.id">{{step.label}} <b>{{step.statusText}}</b></span>
+        </template>
+        <span v-else-if="run.tasks.includes('shop.collect')">商品采集 <b>{{label(item.collection_status)}}</b></span>
+        <span v-if="run.tasks.includes('listing.catalog')">上品 <b>{{label(item.submission)}}</b></span>
+        <span v-if="run.tasks.includes('listing.catalog')&&item.result?.listing">{{listingSummary(item.result.listing)}}</span>
+       </div>
        <div v-if="item.execution?.started_at" class="rh-execution"><span :title="matrixTime(item.execution.started_at)">{{item.attempts?.length>1?'最近一次开始':'开始时间'}} {{matrixTime(item.execution.started_at)}}</span><span v-if="historyDuration(item)">{{historyDuration(item)}}</span></div>
        <p v-if="historyCancellation(item,run)" class="rh-cancellation">取消说明：{{historyCancellation(item,run)}}</p>
        <p v-if="historyStopStage(item)" class="rh-stop-stage">停止阶段：{{historyStopStage(item)}}</p>

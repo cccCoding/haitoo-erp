@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import date, timedelta, timezone
 from decimal import Decimal, localcontext
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, func, or_, select
 
 from ..finance_import import SheetChoice
 from ..models import HubAgent, User
@@ -14,7 +14,7 @@ from .models import (
     MatrixAccess, MatrixDevice, MatrixEnvironment, MatrixItem, MatrixLocalSettlementLine, MatrixRun,
     MatrixSettlementLine, MatrixSettlementOrder, MatrixSettlementSync, MatrixShop,
 )
-from .schemas import REPORTS_TASK, RunInput, SETTLEMENT_TASK, SettlementPreviewInput
+from .schemas import ORDERS_TASK, REPORTS_TASK, RunInput, SETTLEMENT_TASK, SettlementPreviewInput
 from .settlement_import import parse_report
 
 DAY = timedelta(days=1)
@@ -48,6 +48,8 @@ def run_items(actor, env, *prefixes, include_collection_reports=False):
     if include_collection_reports:
         sources.append(and_(MatrixItem.result["collect_reports"].as_boolean().is_(True),
                             or_(MatrixItem.collection_status == "committed", MatrixItem.status == "running")))
+        steps = MatrixRun.frozen["config"]["collection_steps"].cast(String)
+        sources.append(or_(steps.contains('"orders"'), steps.contains('"settlements"')))
     return select(MatrixItem).join(MatrixRun, MatrixRun.id == MatrixItem.run_id).where(
         MatrixItem.company_id == actor.company_id, MatrixRun.company_id == actor.company_id, MatrixItem.environment_id == env.id,
         MatrixItem.shop_type == env.shop_type, MatrixRun.owner_id == actor.id,
@@ -244,8 +246,11 @@ def agent_scope(db, agent, identity, credentials, task=SETTLEMENT_TASK):
     owner = db.get(User, run.owner_id)
     permissions.require_tasks(db, owner, run.frozen["config"]["tasks"])
     tasks = run.frozen["config"]["tasks"]
+    explicit = run.frozen["config"].get("collection_steps")
     during_collection = "shop.collect" in tasks and item.result.get("collect_reports") is True
-    if item.result.get("retransmit_only") or (tasks not in ([task], [REPORTS_TASK]) and not during_collection):
+    if explicit:
+        s.require_collection_step(item, run, "orders" if task == ORDERS_TASK else "settlements")
+    if item.result.get("retransmit_only") or (not explicit and tasks not in ([task], [REPORTS_TASK]) and not during_collection):
         s.fail("运行未包含对应的报表同步任务", 403)
     env = environment(db, owner, item.environment_id)
     if env.revision != s.frozen_target(run, item)["revision"] or env.shop_type != item.shop_type:
@@ -324,6 +329,7 @@ def commit_batch(db, agent, identity, credentials, index, data):
         state.synced_at = s.utcnow()
     item.result = {**item.result, "settlement_sync": {
         **sync, "batches": [*sync["batches"], {"digest": checksum, "counts": counts}], "complete": complete,
+        **({"synced_at": s.instant(state.synced_at).isoformat()} if complete else {}),
     }}
     s.event(db, item, "settlements.batch_saved", {"batch": index + 1, "total": len(sync["windows"]), **counts})
     db.commit()

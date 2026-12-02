@@ -3,7 +3,11 @@ import {ref,computed,onMounted,onUnmounted,watch,nextTick} from 'vue'
 import {useRoute,useRouter,type LocationQueryRaw} from 'vue-router'
 import axios from 'axios'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {operationDisplay,label,display,percent,windowBuckets,filterParams,deviceSetup,environmentSyncTargets,sortMatrixRows,runEnvironmentScope,matrixRequestError,needsVerification,verificationItems,runDisplayStatus,shopTypeLabel,historyTaskName as taskNames} from './matrix'
+import {
+ analysisPeriodLabel,currentTaskSummary,deviceSetup,display,environmentSyncTargets,filterParams,gmvScope,gmvText,
+ historyTaskName as taskNames,label,matrixRequestError,matrixTime,mixedAnalysisPeriod,needsVerification,percent,
+ productShare,runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,viewPeriod,windowBuckets,
+} from './matrix'
 import AgentUpdateHelp from './AgentUpdateHelp.vue'
 import {updateRecovery} from './update-recovery'
 import AgentConnectionBanner from './AgentConnectionBanner.vue'
@@ -15,6 +19,8 @@ import MatrixShopProductsPanel from './MatrixShopProductsPanel.vue'
 import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
 import MatrixRunHistory from './MatrixRunHistory.vue'
 import {createRunViewer,formatRunLogs} from './run-viewer'
+import MatrixTaskOptions from './MatrixTaskOptions.vue'
+import {collectionStepOptions, type CollectionStep} from './matrix'
 import PlanShopSelect from './PlanShopSelect.vue'
 import {localInstallIdentity} from './local-agent'
 const props=defineProps<{token:string;user:any;readOnly?:boolean;tabQueryKey?:string}>()
@@ -39,61 +45,79 @@ api.interceptors.response.use(response=>{
 })
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
-const tab=computed(()=>route.query[tabQueryKey.value]==='data'?'data':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
-const shopTabs=[{id:'products',label:'商品'},{id:'orders',label:'订单'},{id:'flash-sales',label:'秒杀活动'}] as const
-type ShopTab=(typeof shopTabs)[number]['id']
+const tab=computed(()=>route.query[tabQueryKey.value]==='automation'?'automation':'environments')
+const detailTabs=[{id:'orders',label:'订单'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'}] as const
+type ShopTab=(typeof detailTabs)[number]['id']
 type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}
-const shopDetailKey=computed(()=>tab.value==='data'&&typeof route.query.shop_detail==='string'?route.query.shop_detail:'')
-const shopTab=computed(()=>shopTabs.find(entry=>entry.id===route.query.shop_tab)?.id??'products')
+const shopTabs=computed(()=>props.readOnly?detailTabs.filter(entry=>entry.id==='products'):detailTabs)
+const shopDetailKey=computed(()=>tab.value==='environments'&&typeof route.query.shop_detail==='string'?route.query.shop_detail:'')
+const shopTab=computed(()=>shopTabs.value.find(entry=>entry.id===route.query.shop_tab)?.id??shopTabs.value[0].id)
 const shopEnvironment=ref<ShopEnvironment|null>(null),shopError=ref(''),shopRetry=ref(0)
+const shopOrdersRevision=ref(0)
 const visitedShopTabs=ref<ShopTab[]>([])
-const shopHeading=ref<HTMLElement|null>(null),dashboard=ref<HTMLElement|null>(null)
+const shopHeading=ref<HTMLElement|null>(null),environmentTable=ref<HTMLElement|null>(null)
 const shopTabList=ref<HTMLElement|null>(null)
+const overviewOpen=ref(route.query[tabQueryKey.value]==='data'&&!shopDetailKey.value)
+const overviewError=ref('')
 
-function listQuery(value:string):LocationQueryRaw{
- const query:LocationQueryRaw={...route.query,[tabQueryKey.value]:value}
+function listQuery(value?:string):LocationQueryRaw{
+ const query:LocationQueryRaw={...route.query}
+ if(value)query[tabQueryKey.value]=value
  delete query.shop_detail
  delete query.shop_tab
  return query
 }
 function setTab(value:string){
- if(value==='data'&&shopDetailKey.value){backToData();return}
+ if(value==='environments'&&shopDetailKey.value){backToEnvironments();return}
  void router.replace({query:listQuery(value)})
 }
 function shopDetailLocation(row:ShopEnvironment){
- return {query:{...listQuery('data'),shop_detail:`${row.id}:${row.container_code}`}}
+ return {query:{...listQuery(),shop_detail:`${row.id}:${row.container_code}`}}
 }
-function backToData(){
- const target={query:listQuery('data')}
+function backToEnvironments(){
+ const target={query:listQuery()}
  if(router.options.history.state.back===router.resolve(target).fullPath)router.back()
  else void router.replace(target)
 }
+watch(()=>route.query[tabQueryKey.value],value=>{
+ if(value!=='data')return
+ if(!shopDetailKey.value)overviewOpen.value=true
+ void router.replace({query:{...route.query,[tabQueryKey.value]:'environments'}})
+},{immediate:true})
 function setShopTab(value:ShopTab){
- void router.replace({query:{...route.query,shop_tab:value==='products'?undefined:value}})
+ void router.replace({query:{...route.query,shop_tab:value===shopTabs.value[0].id?undefined:value}})
 }
 function navigateShopTabs(event:KeyboardEvent){
- const index=shopTabs.findIndex(entry=>entry.id===shopTab.value)
- const target=event.key==='Home'?0:event.key==='End'?shopTabs.length-1:event.key==='ArrowLeft'?(index+shopTabs.length-1)%shopTabs.length:event.key==='ArrowRight'?(index+1)%shopTabs.length:-1
+ const tabs=shopTabs.value
+ const index=tabs.findIndex(entry=>entry.id===shopTab.value)
+ const target=event.key==='Home'?0:event.key==='End'?tabs.length-1:event.key==='ArrowLeft'?(index+tabs.length-1)%tabs.length:event.key==='ArrowRight'?(index+1)%tabs.length:-1
  if(target<0)return
  event.preventDefault()
- setShopTab(shopTabs[target].id)
+ setShopTab(tabs[target].id)
  shopTabList.value?.querySelectorAll('button')[target]?.focus()
 }
 watch([shopDetailKey,shopTab],([key,active],previous)=>{
  if(key!==previous[0])visitedShopTabs.value=[]
  if(key&&!visitedShopTabs.value.includes(active))visitedShopTabs.value.push(active)
 },{immediate:true})
-watch(shopDetailKey,(key,previous)=>{
- requestAnimationFrame(()=>{
-  if(key!==shopDetailKey.value)return
-  if(key)shopHeading.value?.focus()
-  else if(tab.value==='data'){
-   const id=previous.match(/^\d+(?=:)/)?.[0]
-   if(id)dashboard.value?.querySelector<HTMLElement>(`[data-shop-id="${id}"]`)?.focus()
+let listScroll:{pageTop:number;tableTop:number;tableLeft:number}|null=null
+watch(shopDetailKey,async (key,previous)=>{
+ if(key&&!previous&&environmentTable.value){
+  listScroll={pageTop:window.scrollY,tableTop:environmentTable.value.scrollTop,tableLeft:environmentTable.value.scrollLeft}
+ }
+ await nextTick()
+ if(key!==shopDetailKey.value)return
+ if(key)shopHeading.value?.focus()
+ else if(tab.value==='environments'){
+  const id=previous.match(/^\d+(?=:)/)?.[0]
+  if(id)environmentTable.value?.querySelector<HTMLElement>(`[data-shop-id="${id}"]`)?.focus({preventScroll:true})
+  if(listScroll){
+   environmentTable.value?.scrollTo(listScroll.tableLeft,listScroll.tableTop)
+   window.scrollTo(0,listScroll.pageTop)
   }
- })
-},{flush:'post'})
-const devices=ref<any[]>([]),operations=ref<any[]>([]),plans=ref<any[]>([]),strategies=ref<any[]>([]),rows=ref<any[]>([]),runs=ref<any[]>([]),stats=ref<any>({windows:[]})
+ }
+})
+const devices=ref<any[]>([]),operations=ref<any[]>([]),plans=ref<any[]>([]),strategies=ref<any[]>([]),rows=ref<any[]>([]),runs=ref<any[]>([]),stats=ref<any>(null)
 const catalogs=ref<any[]>([])
 const listingProfiles=[
  {key:'MY',shopType:'cross_border',catalogType:'tiktok_cross_border'},
@@ -124,11 +148,14 @@ const groupOptions=ref<string[]>([])
 const filters=ref({q:'',site:'',shop_type:'',group:'',ungrouped:false,collected:''}),selected=ref<number[]>([]),allFiltered=ref(false)
 const appliedFilters=ref({...filters.value}),selectedEnvs=new Map<number,any>()
 const hideAccountNames=ref(true)
-const viewer=createRunViewer(async id=>(await api.get(`/hub-v5/runs/${id}`,auth())).data,async(id,params)=>(await api.get(`/hub-v5/runs/${id}/events`,{...auth(),params})).data,()=>emit('unauthorized'))
+const viewer=createRunViewer(async id=>(await api.get(`/hub-v5/runs/${id}`,{...auth(),params:{include_flash_results:true}})).data,async(id,params)=>(await api.get(`/hub-v5/runs/${id}/events`,{...auth(),params})).data,()=>emit('unauthorized'))
 const {run,events,itemId:runItemId,more:logsMore,loading:logsLoading,error:logsError}=viewer
 const runView=ref<'overview'|'logs'>('overview'),logNotice=ref('')
 const dialog=ref(''),previewData=ref<any>(null),runPage=ref(1),runSize=ref(50),runTotal=ref(0)
+const dialogError=ref('')
+watch(dialog,()=>{dialogError.value=''},{flush:'sync'})
 const historyScope=ref<any>(null),historyRuns=ref<any[]>([]),historyPage=ref(1),historySize=ref(50),historyTotal=ref(0),historyLoading=ref(false),historyError=ref(''),historyScroll=ref(0)
+const historyTask=ref<'promotion.flash_sale.renew'|undefined>()
 const runFromHistory=ref(false)
 let historyRequest=0
 let historyTrigger:HTMLElement|null=null
@@ -194,34 +221,71 @@ const feedbackMessage=computed(()=>feedbackSource.value==='error'?error.value:fe
 
 const selectedCount=computed(()=>allFiltered.value?total.value:selected.value.length)
 const current=computed(()=>['run','resolve'].includes(dialog.value)?run.value:activeRun.value)
-const cards=computed(()=>[
- ['已采集店铺',`${stats.value.collected||0} / ${stats.value.total||0}`],['在售商品',display(stats.value.active)],['有浏览商品',display(stats.value.with_views),productShare(stats.value.with_views),'views'],['零浏览商品',display(stats.value.zero_views),productShare(stats.value.zero_views),'zero-views'],
- ['总曝光',windowBuckets(stats.value.windows,'impressions')],['总点击',windowBuckets(stats.value.windows,'clicks'),`点击率 ${windowBuckets(stats.value.windows,'ctr')}`],['有违规店铺',`${stats.value.violations||0} / ${stats.value.violations_covered||0}`]])
-const dataSort=ref<{key:string;direction:'asc'|'desc'|null}>({key:'',direction:null})
-const visibleRows=computed(()=>tab.value==='data'?sortMatrixRows(rows.value,dataSort.value.key,dataSort.value.direction):rows.value.map(row=>({...row,operationCells:(['listing','collection'] as const).map(kind=>({kind,...operationDisplay(row.operations?.[kind],kind)}))})))
-const identityColumns=[{key:'name',label:'环境名 / 编号'},{key:'group',label:'分组'},{key:'site',label:'站点'},{key:'shop_type',label:'店铺类型'}]
-const dataColumns=[
- {key:'snapshot.orders_total',label:'订单总数'},
- {key:'snapshot.active',label:'在售商品'},
- {key:'snapshot.with_views',label:'有浏览'},
- {key:'snapshot.zero_views',label:'零浏览'},
- {key:'snapshot.impressions',label:'曝光'},
- {key:'snapshot.clicks',label:'点击'},
- {key:'snapshot.ctr',label:'点击率'},
- {key:'snapshot.gmv',label:'GMV'},
- {key:'snapshot.sell_through_rate',label:'动销率'},
- {key:'snapshot.violations_score',label:'违规分'},
- {key:'snapshot.observed_at',label:'采集时间'},
-]
-function toggleDataSort(key:string){
- if(dataSort.value.key!==key){dataSort.value={key,direction:'asc'};return}
- dataSort.value=dataSort.value.direction==='asc'?{key,direction:'desc'}:{key:'',direction:null}
+const cards=computed(()=>{
+ if(!stats.value)return []
+ const {windows,active,zero_views:zeroViews}=stats.value
+ const trafficPeriod=analysisPeriodLabel(windows.filter((window:any)=>window.impressions!=null&&window.clicks!=null))
+ return [
+  ['已采集商品的店铺',display(stats.value.collected),`当前筛选 ${display(stats.value.total)} 个环境`],
+  ['在售商品',display(active)],
+  [`零浏览占比（${viewPeriod}）`,percent(productShare(zeroViews,active),1),zeroViews==null?undefined:`${display(zeroViews)} 件`,'zero-views'],
+  [`点击率（${trafficPeriod}）`,windowBuckets(windows,'ctr'),`总曝光 ${windowBuckets(windows,'impressions')} · 总点击 ${windowBuckets(windows,'clicks')}`],
+ ]
+})
+const environmentSort=ref<{key:string;direction:'asc'|'desc'|null}>({key:'',direction:null})
+const visibleRows=computed(()=>{
+ const list=rows.value.map(row=>{
+  const {snapshot}=row
+  const committedAt=snapshot?.committed_at ?? snapshot?.observed_at
+  const orderSummary=row.order_summary
+  const freshOrder=orderSummary && (snapshot?.orders_total==null || snapshot.quality?.previous_orders_total!=null || Date.parse(orderSummary.observed_at)>=Date.parse(snapshot.observed_at||''))
+  return {
+   ...row,
+   environmentLabel:`${row.name} ${row.group??''}`,
+   siteAndShopType:row.site?`${row.site} ${row.shop_type??''}`:null,
+   accountLabel:row.account_names.map(accountNameText).join(' / '),
+   currentTask:currentTaskSummary(row.current_tasks),
+   ordersCount:freshOrder?orderSummary.total:snapshot?.orders_total??snapshot?.orders,
+   ordersObservedAt:freshOrder?orderSummary.observed_at:null,
+   collectedAt:matrixTime(committedAt),
+   snapshot:snapshot?{
+    ...snapshot,
+    committed_at:committedAt,
+    zero_views_ratio:productShare(snapshot.zero_views,snapshot.active),
+   }:snapshot,
+  }
+ })
+ return sortMatrixRows(list,environmentSort.value.key,environmentSort.value.direction)
+})
+const analysisPeriod=computed(()=>{
+ const snapshots=rows.value.map(row=>row.snapshot).filter(snapshot=>snapshot&&[
+  snapshot.impressions,snapshot.clicks,snapshot.sell_through_rate,snapshot.gmv,
+ ].some(value=>value!=null))
+ return analysisPeriodLabel(snapshots)
+})
+const environmentColumns=computed(()=>[
+ {key:'environmentLabel',label:'环境名 / 分组'},
+ {key:'siteAndShopType',label:'站点 / 类型'},
+ {key:'shop.name',label:'店铺'},
+ {key:'accountLabel',label:'绑定账号'},
+ {key:'activity_status',label:'活跃'},
+ {key:'snapshot.active',label:'产品',title:'当前上架的产品数量'},
+ {key:'ordersCount',label:'订单',title:'管理订单全部标签页的订单数量，历史快照显示近7天订单数。'},
+ {key:'snapshot.zero_views_ratio',label:'零浏览占比',period:viewPeriod},
+ {key:'snapshot.ctr',label:'点击率',period:analysisPeriod.value},
+ {key:'snapshot.sell_through_rate',label:'动销率',period:analysisPeriod.value},
+ {key:'snapshot.gmv',label:'GMV',period:analysisPeriod.value},
+ {key:'snapshot.committed_at',label:'商品采集时间',title:'最近一次校验通过并保存的商品快照时间（UTC+8）'},
+])
+function toggleEnvironmentSort(key:string){
+ if(environmentSort.value.key!==key){environmentSort.value={key,direction:'asc'};return}
+ environmentSort.value=environmentSort.value.direction==='asc'?{key,direction:'desc'}:{key:'',direction:null}
 }
 function sortAria(key:string):'none'|'ascending'|'descending'{
- if(dataSort.value.key!==key)return 'none'
- return dataSort.value.direction==='asc'?'ascending':'descending'
+ if(environmentSort.value.key!==key)return 'none'
+ return environmentSort.value.direction==='asc'?'ascending':'descending'
 }
-function sortIcon(key:string){return dataSort.value.key!==key?'':dataSort.value.direction==='asc'?'↑':'↓'}
+function sortIcon(key:string){return environmentSort.value.key!==key?'':environmentSort.value.direction==='asc'?'↑':'↓'}
 function accountNameText(name:string){
  if(!hideAccountNames.value)return name
  const characters=Array.from(name)
@@ -230,15 +294,17 @@ function accountNameText(name:string){
  const suffix=characters.length>2?characters.slice(-visibleCount).join(''):''
  return `${characters.slice(0,visibleCount).join('')}****${suffix}`
 }
-function productShare(count:number|null|undefined){
- const active=stats.value.active
- return `占总商品 ${count==null||active==null||active===0?'—':`${(count/active*100).toFixed(1)}%`}`
+let generation=0,metricsGeneration=0,poll:ReturnType<typeof setInterval>|undefined,disposed=false,polling=false,localScopeNeedsRefresh=true
+async function perform(fn:()=>Promise<void>, feedback=error){
+ if(busy.value)return
+ const activeDialog=dialog.value
+ busy.value=true
+ feedback.value=''
+ try{await fn()}catch(e:any){handle(e,dialog.value===activeDialog?feedback:error)}finally{busy.value=false}
 }
-let generation=0,poll:ReturnType<typeof setInterval>|undefined,disposed=false,polling=false,localScopeNeedsRefresh=true
-async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value='';try{await fn()}catch(e:any){handle(e)}finally{busy.value=false}}
-function handle(e:any){if(axios.isCancel(e))return;if(e.response?.status===401)emit('unauthorized');error.value=matrixRequestError(e)}
+function handle(e:any, feedback=error){if(axios.isCancel(e))return;if(e.response?.status===401)emit('unauthorized');feedback.value=matrixRequestError(e)}
 function clearDeviceScope(){
- ++generation;++historyRequest;localScopeNeedsRefresh=true;loading.value=false;configLoaded.value=false;viewer.close();rows.value=[];total.value=0;groupOptions.value=[];devices.value=[];operations.value=[];strategies.value=[];catalogs.value=[];plans.value=[];planShops.value=[];runs.value=[];runTotal.value=0;runSummary.value={};activeRun.value=null;stats.value={windows:[]};historyRuns.value=[];historyScope.value=null;selected.value=[];selectedEnvs.clear();allFiltered.value=false;previewData.value=null;executeKey.value='';syncPending.value=[];syncMessage.value='';flashItemId.value=null;page.value=1;runPage.value=1
+ ++generation;++metricsGeneration;++historyRequest;localScopeNeedsRefresh=true;loading.value=false;configLoaded.value=false;viewer.close();rows.value=[];total.value=0;groupOptions.value=[];devices.value=[];operations.value=[];strategies.value=[];catalogs.value=[];plans.value=[];planShops.value=[];runs.value=[];runTotal.value=0;runSummary.value={};activeRun.value=null;stats.value=null;overviewError.value='';listScroll=null;historyRuns.value=[];historyScope.value=null;selected.value=[];selectedEnvs.clear();allFiltered.value=false;previewData.value=null;executeKey.value='';syncPending.value=[];syncMessage.value='';flashItemId.value=null;page.value=1;runPage.value=1
  if(dialog.value!=='devices')dialog.value=''
 }
 async function resolveCurrentDevice(){
@@ -257,6 +323,19 @@ async function resolveCurrentDevice(){
  }
 }
 async function loadRows(){const id=++generation;loading.value=true;try{const {data}=await api.get('/hub-v5/environments',{...auth(),params:{...filterParams(appliedFilters.value),page:page.value,page_size:size.value}});if(disposed||id!==generation)return;rows.value=data.items;total.value=data.total;groupOptions.value=data.groups||[];if(page.value>pages.value){page.value=pages.value;await loadRows()}}catch(e){handle(e)}finally{if(id===generation)loading.value=false}}
+async function loadMetrics(){
+ if(!overviewOpen.value||tab.value!=='environments'||shopDetailKey.value||!canReadEnvironment.value)return
+ const id=++metricsGeneration,filters=appliedFilters.value
+ try{
+  const {data}=await api.get('/hub-v5/shops/metrics',{...auth(),params:filterParams(filters)})
+  if(!disposed&&id===metricsGeneration&&filters===appliedFilters.value){stats.value=data;overviewError.value=''}
+ }catch(cause){
+  if(disposed||id!==metricsGeneration||filters!==appliedFilters.value||axios.isCancel(cause))return
+  if(axios.isAxiosError(cause)&&cause.response?.status===401)emit('unauthorized')
+  overviewError.value=matrixRequestError(cause)
+ }
+}
+watch(overviewOpen,open=>{if(open)void loadMetrics()})
 async function loadRuns(){const {data}=await api.get('/hub-v5/runs',{...auth(),params:{page:runPage.value,page_size:runSize.value}});runs.value=data.items;runTotal.value=data.total;activeRun.value=data.active;runSummary.value=data.summary||{}}
 async function loadDevices(){
  const {data}=await api.get('/hub-v5/agents',auth());devices.value=data
@@ -280,8 +359,7 @@ async function refresh(){await perform(async()=>{
   loadAutomation(),
   api.get('/supply/strategies',auth()).then(({data})=>{strategies.value=data}),
   api.get('/supply/catalogs',auth()).then(({data})=>{catalogs.value=data}),
-  api.get('/hub-v5/shops/metrics',{...auth(),params:filterParams(appliedFilters.value)}).then(({data})=>{stats.value=data}),
-  loadRows(),loadRuns(),
+  loadMetrics(),loadRows(),loadRuns(),
  ])
  localScopeNeedsRefresh=false
 })}
@@ -296,7 +374,7 @@ async function saveConnection(device:any,identity:string){await perform(async()=
  notice.value='连接配置已保存，连接器会自动同步当前团队的环境';await loadRows()
 })}
 
-function applyFilters(){appliedFilters.value={...filters.value,group:filters.value.ungrouped?'':filters.value.group};selectedEnvs.clear();selected.value=[];allFiltered.value=false;page.value=1;notice.value='筛选已更新，已清空选择';void refresh()}
+function applyFilters(){appliedFilters.value={...filters.value,group:filters.value.ungrouped?'':filters.value.group};stats.value=null;overviewError.value='';selectedEnvs.clear();selected.value=[];allFiltered.value=false;page.value=1;notice.value='筛选已更新，已清空选择';void refresh()}
 async function toggle(id:number){
  if(allFiltered.value){await perform(async()=>{await materializeSelection();selected.value=selected.value.filter(value=>value!==id)});return}
  const env=rows.value.find(r=>r.id===id);if(env)selectedEnvs.set(id,env)
@@ -365,34 +443,40 @@ const renewalPlan=computed(()=>operations.value.find(o=>o.id===editor.value.oper
 function changePlanOperation(){editor.value.times=renewalPlan.value?['09:00','21:00']:['09:00']}
 async function savePlan(){await perform(async()=>{
  const e=editor.value
- if(!e.environment_ids.length){error.value='请选择计划执行的店铺';return}
+ if(!e.environment_ids.length){dialogError.value='请选择计划执行的店铺';return}
  const payload={name:e.name,operation_id:e.operation_id,agent_id:e.agent_id,environment_ids:e.environment_ids,scheduled:e.scheduled,times:e.times,timezone:'Asia/Shanghai',...(editing.value?{expected_revision:e.expected_revision}:{})}
  await api.request({url:editing.value?`/hub-v5/plans/${editing.value}`:'/hub-v5/plans',method:editing.value?'PATCH':'POST',data:payload,...auth()});await loadAutomation();close()
-})}
+},dialogError)}
 async function togglePlan(p:any){await perform(async()=>{await api.patch(`/hub-v5/plans/${p.id}`,{name:p.name,operation_id:p.operation_id,agent_id:p.agent_id,environment_ids:p.environment_ids,scheduled:!p.scheduled,times:p.times,expected_revision:p.revision},auth());await loadAutomation()})}
-async function deletePlan(){if(dialog.value!=='deletePlan')return;await perform(async()=>{await api.delete(`/hub-v5/plans/${editing.value}`,{...auth(),params:{expected_revision:editor.value.expected_revision}});await loadAutomation();close()})}
+async function deletePlan(){if(dialog.value!=='deletePlan')return;await perform(async()=>{await api.delete(`/hub-v5/plans/${editing.value}`,{...auth(),params:{expected_revision:editor.value.expected_revision}});await loadAutomation();close()},dialogError)}
 function editOperation(o?:any){
  operationEditing.value=o?.id||null
- operationEditor.value=o?JSON.parse(JSON.stringify({...o,flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],strategies:{},flash_sale:{threshold_hours:24}}
+ operationEditor.value=o?JSON.parse(JSON.stringify({...o,collection_steps:o.tasks.includes('shop.collect')?o.collection_steps:['orders'],flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],collection_steps:['orders'],strategies:{},flash_sale:{threshold_hours:24}}
  dialog.value='operation'
 }
-async function saveOperation(){await perform(async()=>{const o=operationEditor.value;const payload={name:o.name,tasks:o.tasks,flash_sale:o.flash_sale,strategies:strategyPayload(o),...(operationEditing.value?{expected_revision:o.revision}:{})};await api.request({url:operationEditing.value?`/hub-v5/operations/${operationEditing.value}`:'/hub-v5/operations',method:operationEditing.value?'PATCH':'POST',data:payload,...auth()});await loadAutomation();close()})}
-async function deleteOperation(){if(dialog.value!=='deleteOperation')return;await perform(async()=>{await api.delete(`/hub-v5/operations/${operationEditing.value}`,{...auth(),params:{expected_revision:operationEditor.value.revision}});await loadAutomation();close()})}
+function collectionOptions(value:any){
+ return value.tasks.includes('shop.collect')&&value.collection_steps?{collection_steps:value.collection_steps}:{}
+}
+function missingCollectionSteps(value:any){
+ return value.tasks.includes('shop.collect')&&value.collection_steps?.length===0
+}
+async function saveOperation(){await perform(async()=>{const o=operationEditor.value;const payload={name:o.name,tasks:o.tasks,flash_sale:o.flash_sale,strategies:strategyPayload(o),...collectionOptions(o),...(operationEditing.value?{expected_revision:o.revision}:{})};await api.request({url:operationEditing.value?`/hub-v5/operations/${operationEditing.value}`:'/hub-v5/operations',method:operationEditing.value?'PATCH':'POST',data:payload,...auth()});await loadAutomation();close()},dialogError)}
+async function deleteOperation(){if(dialog.value!=='deleteOperation')return;await perform(async()=>{await api.delete(`/hub-v5/operations/${operationEditing.value}`,{...auth(),params:{expected_revision:operationEditor.value.revision}});await loadAutomation();close()},dialogError)}
 let manualPreviewRequest=''
-function openManual(){manual.value={tasks:[],strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;previewNeedsRefresh.value=false;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
+function openManual(){manual.value={tasks:[],collection_steps:['orders'],strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;previewNeedsRefresh.value=false;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
 async function preview(p:any){await perform(async()=>{
  executeKey.value=''
  const {data}=await api.post(`/hub-v5/plans/${p.id}/preview`,{},auth());previewData.value={...data,batches:[data],environment_count:data.environments.length,manual:false}
  previewNeedsRefresh.value=false
  dialog.value='preview'
-})}
+},dialog.value==='preview'?dialogError:error)}
 async function loadManualPreview(request:string){
  executeKey.value=''
  const {data}=await api.post('/hub-v5/manual/preview',JSON.parse(request),auth())
  previewData.value={...data,manual:true};manualPreviewRequest=request;previewNeedsRefresh.value=false
 }
 async function submitManual(){await perform(async()=>{
- const payload={tasks:manual.value.tasks,flash_sale:manual.value.flash_sale,strategies:strategyPayload(manual.value,manualListingProfiles.value),environment_ids:selected.value,all_filtered:allFiltered.value,filters:filterParams(appliedFilters.value)}
+ const payload={tasks:manual.value.tasks,flash_sale:manual.value.flash_sale,...collectionOptions(manual.value),strategies:strategyPayload(manual.value,manualListingProfiles.value),environment_ids:selected.value,all_filtered:allFiltered.value,filters:filterParams(appliedFilters.value)}
  const request=JSON.stringify(payload)
  if(request!==manualPreviewRequest||!previewData.value||previewData.value.errors.length){
   previewData.value=null;manualPreviewRequest='';executeKey.value=''
@@ -405,34 +489,34 @@ async function submitManual(){await perform(async()=>{
   if(e.response?.status>=400&&e.response?.status<500){previewData.value=null;manualPreviewRequest='';executeKey.value=''}
   throw e
  }
-})}
+},dialogError)}
 const executeKey=ref('')
 async function refreshPreview(){
- if(previewData.value.manual)await perform(()=>loadManualPreview(manualPreviewRequest))
+ if(previewData.value.manual)await perform(()=>loadManualPreview(manualPreviewRequest),dialogError)
  else await preview({id:previewData.value.plan_id})
 }
 async function execute(){await perform(async()=>{
  try{await createRuns()}
  catch(e:any){if(e.response?.status===409)previewNeedsRefresh.value=true;throw e}
-})}
+},dialogError)}
 async function createRuns(){
  if(!executeKey.value)executeKey.value=crypto.randomUUID()
  const headers={headers:{...auth().headers,'Idempotency-Key':executeKey.value}}
  let created:any[]=[]
  if(previewData.value.manual){const {data}=await api.post('/hub-v5/manual/runs',{previews:previewBatches.value.map((p:any)=>({preview_token:p.preview_token,expected_revision:p.revision}))},headers);created=data.items}
  else {const p=previewBatches.value[0];const {data}=await api.post(`/hub-v5/plans/${p.plan_id}/runs`,{preview_token:p.preview_token,expected_revision:p.revision},headers);created=[data]}
- viewer.close();run.value=null;events.value=[];close();executeKey.value='';runPage.value=1;notice.value=`已创建 ${created.length} 次运行，可在运行记录中查看进度`;await loadRuns()
+ viewer.close();run.value=null;events.value=[];close();executeKey.value='';runPage.value=1;notice.value=`已创建 ${created.length} 次运行，可在运行记录中查看进度`;await Promise.all([loadRuns(),loadRows()])
 }
 async function loadHistory(){
  const request=++historyRequest;historyLoading.value=true;historyError.value=''
- try{const {data}=await api.get('/hub-v5/runs',{...auth(),params:{page:historyPage.value,page_size:historySize.value,...(historyScope.value?{environment_id:historyScope.value.id}:{})}})
+ try{const {data}=await api.get('/hub-v5/runs',{...auth(),params:{page:historyPage.value,page_size:historySize.value,environment_id:historyScope.value?.id,task:historyTask.value}})
  if(request!==historyRequest||disposed)return
  historyRuns.value=data.items;historyTotal.value=data.total
  }catch(e:any){if(request===historyRequest){if(e.response?.status===401)emit('unauthorized');historyError.value=typeof e.response?.data?.detail==='string'?e.response.data.detail:'运行记录加载失败，请重试'}}finally{if(request===historyRequest)historyLoading.value=false}
 }
 async function changeHistorySize(value:number){historySize.value=value;await changeHistoryPage(1)}
 async function changeHistoryPage(value:number){historyPage.value=value;historyScroll.value=0;historyRuns.value=[];await loadHistory()}
-async function openHistory(row?:any){historyTrigger=document.activeElement instanceof HTMLElement?document.activeElement:null;historyScroll.value=0;historyScope.value=row||null;historyPage.value=1;historyRuns.value=[];historyTotal.value=0;error.value='';dialog.value='history';await loadHistory()}
+async function openHistory(row?:any,task?:typeof historyTask.value){historyTrigger=document.activeElement instanceof HTMLElement?document.activeElement:null;historyScroll.value=0;historyScope.value=row||null;historyTask.value=task;historyPage.value=1;historyRuns.value=[];historyTotal.value=0;error.value='';dialog.value='history';await loadHistory()}
 async function openRun(value:any,itemId:number|null=null,fromHistory=false,view:'overview'|'logs'='overview'){
  if(fromHistory){++historyRequest;historyLoading.value=false}runFromHistory.value=fromHistory;runView.value=view;logNotice.value='';dialog.value='run'
  await viewer.open(value,itemId)
@@ -473,21 +557,35 @@ async function copyLogs(){
 }
 function resolveItem(item:any){error.value='';if(item.result?.flash_sale?.renewal_ids?.length&&!item.result?.flash_sale?.complete){flashItemId.value=item.id;return}resolution.value={item,action:''};dialog.value='resolve'}
 async function resolutionChanged(){await Promise.all([loadRows(),loadRuns()]);await viewer.load()}
+const collectionRetryError=ref('')
+watch(()=>run.value?.id,()=>{collectionRetryError.value=''})
+async function retryCollection(itemId?:number,step?:CollectionStep){
+ if(busy.value||!run.value)return
+ busy.value=true
+ collectionRetryError.value=''
+ try{
+  await api.post(`/hub-v5/runs/${run.value.id}/collection-retry`,{item_id:itemId,step},auth())
+  await resolutionChanged()
+ }catch(e:any){
+  if(e.response?.status===401)emit('unauthorized')
+  collectionRetryError.value=matrixRequestError(e)
+ }finally{busy.value=false}
+}
 async function download(){await perform(async()=>{const {data}=await api.get('/hub-v5/exports',{...auth(),params:filterParams(appliedFilters.value),responseType:'blob'});const url=URL.createObjectURL(data);const a=document.createElement('a');a.href=url;a.download=`店铺数据-${new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Hong_Kong'})}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)})}
 const overrideSite=ref('keep'),overrideShopType=ref('keep'),overrideActivity=ref('keep')
-async function saveOverrides(){await perform(async()=>{if(allFiltered.value)throw Error();const targets=selected.value.map(id=>{const row=selectedEnvs.get(id)||rows.value.find(r=>r.id===id);if(!row)throw Error('所选环境已不可用，请重新选择');return {id,expected_revision:row.revision}});await api.patch('/hub-v5/environments/overrides',{environments:targets,...(overrideSite.value==='keep'?{}:{site:overrideSite.value||null}),...(overrideShopType.value==='keep'?{}:{shop_type:overrideShopType.value}),...(overrideActivity.value==='keep'?{}:{activity_status:overrideActivity.value})},auth());selectedEnvs.clear();selected.value=[];close();await loadRows()})}
+async function saveOverrides(){await perform(async()=>{if(allFiltered.value)throw Error();const targets=selected.value.map(id=>{const row=selectedEnvs.get(id)||rows.value.find(r=>r.id===id);if(!row)throw Error('所选环境已不可用，请重新选择');return {id,expected_revision:row.revision}});await api.patch('/hub-v5/environments/overrides',{environments:targets,...(overrideSite.value==='keep'?{}:{site:overrideSite.value||null}),...(overrideShopType.value==='keep'?{}:{shop_type:overrideShopType.value}),...(overrideActivity.value==='keep'?{}:{activity_status:overrideActivity.value})},auth());selectedEnvs.clear();selected.value=[];close();await loadRows()},dialogError)}
 
 async function checkAccess(){
  const previous=access.value
  const {data}=await api.get('/hub-v5/access',auth());access.value=data;accessLoaded.value=true;emit('access-change',!!data.enabled)
  if(!data.enabled||previous.view_scope!==data.view_scope){selected.value=[];allFiltered.value=false;selectedEnvs.clear();viewer.close();run.value=null;events.value=[];historyRuns.value=[];historyScope.value=null;syncPending.value=[];syncMessage.value='';syncHelp.value=false;dialog.value='';close()}
- if(!data.enabled){flashItemId.value=null;devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
+ if(!data.enabled){++metricsGeneration;stats.value=null;overviewError.value='';flashItemId.value=null;devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
  return !previous.enabled&&data.enabled
 }
 const canManageRun=(value:any)=>!props.readOnly&&value&&(access.value.is_admin||value.owner_id===props.user.id)
 watch(()=>props.user.id,()=>{clearDeviceScope();localIdentity.value='';localDevice.value=null;void initialize()})
 async function initialize(){try{await checkAccess();if(access.value.enabled)await refresh()}catch(e){handle(e);accessLoaded.value=true}}
-onMounted(()=>{void initialize();poll=setInterval(async()=>{if(polling||busy.value||disposed)return;polling=true;try{const activated=await checkAccess();if(!access.value.enabled)return;if(!await resolveCurrentDevice())return;if(activated||localScopeNeedsRefresh){await refresh();return}await logs();await Promise.all([loadRuns(),loadDevices(),...(dialog.value==='history'&&!historyLoading.value?[loadHistory()]:[])]);if(tab.value==='automation')await loadAutomation();if(tab.value==='data')stats.value=(await api.get('/hub-v5/shops/metrics',{...auth(),params:filterParams(appliedFilters.value)})).data;await loadRows()}catch(e){handle(e)}finally{polling=false}},5000)})
+onMounted(()=>{void initialize();poll=setInterval(async()=>{if(polling||busy.value||disposed)return;polling=true;try{const activated=await checkAccess();if(!access.value.enabled)return;if(!await resolveCurrentDevice())return;if(activated||localScopeNeedsRefresh){await refresh();return}await logs();await Promise.all([loadRuns(),loadDevices(),...(dialog.value==='history'&&!historyLoading.value?[loadHistory()]:[])]);if(tab.value==='automation')await loadAutomation();await Promise.all([loadMetrics(),loadRows()])}catch(e){handle(e)}finally{polling=false}},5000)})
 defineExpose({refresh})
 onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if(poll)clearInterval(poll)})
 </script>
@@ -503,7 +601,6 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <nav class="mx-tabs" role="tablist" aria-label="矩阵页面">
         <button role="tab" :aria-selected="tab==='environments'" :class="{active:tab==='environments'}" @click="setTab('environments')">环境列表 <b>{{total}}</b></button>
         <button role="tab" :aria-selected="tab==='automation'" :class="{active:tab==='automation'}" @click="setTab('automation')">自动运营</button>
-        <button role="tab" :aria-selected="tab==='data'" :class="{active:tab==='data'}" @click="setTab('data')">数据大屏 <b>{{stats.collected||0}}</b></button>
       </nav>
     </template>
     <span class="mx-device-count">{{devices.filter(d=>d.online).length}} 台设备在线</span>
@@ -518,7 +615,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   <div v-if="configLoaded&&!config.enabled" class="mx-banner">公司矩阵功能尚未启用，请联系平台管理员开启。</div>
   <section v-if="shopDetailKey" class="mx-panel mx-shop-detail" aria-labelledby="mx-shop-title">
     <header class="mx-shop-heading">
-      <button type="button" class="mx-shop-back" aria-label="返回数据大屏" title="返回数据大屏" @click="backToData"><span aria-hidden="true">←</span> 返回</button>
+      <button type="button" class="mx-shop-back" aria-label="返回环境列表" @click="backToEnvironments"><span aria-hidden="true">←</span> 返回</button>
       <div class="mx-shop-identity">
         <h2 id="mx-shop-title" ref="shopHeading" tabindex="-1">{{shopEnvironment?.shop?.name||shopEnvironment?.name||'店铺详情'}}</h2>
         <p v-if="shopEnvironment" class="mx-shop-identity-meta">
@@ -538,49 +635,102 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
           :class="{active:shopTab===entry.id}" @click="setShopTab(entry.id)">{{entry.label}}</button>
       </div>
       <div v-show="shopTab==='products'" id="mx-shop-panel-products" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-products">
-        <template v-if="visitedShopTabs.includes('products')">
-          <MatrixShopProductsPanel v-if="shopEnvironment.shop" :key="shopEnvironment.shop.id" :api="api" :token="token" :shop-id="shopEnvironment.shop.id" @unauthorized="emit('unauthorized')"/>
-          <p v-else class="mx-shop-empty">尚未采集商品数据</p>
-        </template>
+        <MatrixShopProductsPanel v-if="visitedShopTabs.includes('products')" :key="shopEnvironment.id" :api="api" :token="token"
+          :environment-id="shopEnvironment.id" :active="shopTab==='products'" :orders-revision="shopOrdersRevision"
+          :read-only="readOnly" :sync-enabled="config.enabled && access.collect_enabled"
+          @open-run="id=>openRun({id})" @unauthorized="emit('unauthorized')"/>
       </div>
-      <div v-show="shopTab==='orders'" id="mx-shop-panel-orders" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-orders">
+      <div v-if="!readOnly" v-show="shopTab==='orders'" id="mx-shop-panel-orders" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-orders">
         <template v-if="visitedShopTabs.includes('orders')">
           <MatrixOrdersPanel v-if="!shopEnvironment.site||shopEnvironment.site==='MY'" :key="shopEnvironment.id" :install-uuid="readOnly?undefined:localIdentity"
-            :token="token" :read-only="readOnly" :environment="shopEnvironment" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
+            :token="token" :read-only="readOnly" :environment="shopEnvironment" @changed="shopOrdersRevision++;loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
           <p v-else class="mx-shop-empty">当前仅支持马来西亚站点的订单</p>
         </template>
       </div>
-      <div v-show="shopTab==='flash-sales'" id="mx-shop-panel-flash-sales" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-flash-sales">
+      <div v-if="!readOnly" v-show="shopTab==='flash-sales'" id="mx-shop-panel-flash-sales" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-flash-sales">
         <FlashSalesPanel v-if="visitedShopTabs.includes('flash-sales')" :key="shopEnvironment.id" :install-uuid="readOnly?undefined:localIdentity"
-          :token="token" :read-only="readOnly" :item-id="null" :environment="shopEnvironment" :can-manage="false" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
+          :token="token" :read-only="readOnly" :item-id="null" :environment="shopEnvironment" :active="shopTab==='flash-sales'" :can-manage="false" @open-run="value=>openRun(value,value.item_id??null)" @open-history="openHistory(shopEnvironment,'promotion.flash_sale.renew')" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
       </div>
     </template>
   </section>
-  <div v-show="!shopDetailKey" ref="dashboard">
-  <div v-if="tab==='data'" class="mx-summary mx-data-summary"><b>经营数据总览</b><button :disabled="busy" @click="download">导出 CSV</button><button :disabled="busy" @click="refresh">刷新数据</button></div>
-  <div v-if="tab==='data'" class="mx-cards"><article v-for="[name,value,share,tone] in cards" :key="name" :class="tone"><span>{{name}}</span><strong>{{value}}</strong><small v-if="share">{{share}}</small></article></div>
-  <section v-if="tab!=='automation'" class="mx-panel">
+  <div v-show="!shopDetailKey">
+  <section v-if="tab==='environments'" class="mx-panel">
     <div v-if="verificationRuns.length" class="mx-verification" role="alert"><b>⚠ 需要人工完成验证码或安全验证</b><p>请在对应执行设备的 HubStudio 环境完成 TikTok 邮箱/短信验证码或安全验证，完成后任务自动继续，最多等待 10 分钟。</p><button v-for="r in verificationRuns" :key="r.id" :disabled="busy" @click="openRun(r)">查看 #{{r.id}} · {{verificationItems(r).map((i:any)=>i.environment_name||`环境 #${i.environment_id}`).join('、')}}</button></div>
-    <div v-if="tab==='environments'" class="mx-summary"><b>环境列表</b><span>共 {{total}} 个环境 · {{runSummary.running||0}} 项运行中 · {{runSummary.awaiting_attention||0}} 项待人工</span><button :disabled="busy" @click="refresh">刷新数据</button></div>
+    <div class="mx-summary">
+      <b>环境列表</b><span>共 {{total}} 个环境 · {{runSummary.running||0}} 项运行中 · {{runSummary.awaiting_attention||0}} 项待人工</span>
+      <button type="button" :aria-expanded="overviewOpen" aria-controls="mx-business-overview" :disabled="!canReadEnvironment" @click="overviewOpen=!overviewOpen">经营概览</button>
+      <button type="button" :disabled="busy||!canReadEnvironment" @click="download">导出 CSV</button>
+      <button type="button" :disabled="busy" @click="refresh">刷新数据</button>
+    </div>
+    <div v-show="overviewOpen" id="mx-business-overview" class="mx-business-overview">
+      <p v-if="overviewError" role="alert">{{overviewError}} <button type="button" @click="loadMetrics">重试</button></p>
+      <p v-else-if="!canReadEnvironment" role="status">连接本机设备后即可查看经营概览</p>
+      <p v-else-if="!stats" role="status">正在读取经营概览…</p>
+      <div v-if="stats" class="mx-cards">
+        <article v-for="[name,value,detail,tone] in cards" :key="name" :class="tone">
+          <span>{{name}}</span><strong>{{value}}</strong><small v-if="detail">{{detail}}</small>
+        </article>
+      </div>
+    </div>
     <form class="mx-filters" @submit.prevent="applyFilters">
       <input v-model="filters.q" class="mx-filter-search" aria-label="搜索环境或店铺" placeholder="搜索环境、编号、店铺或账号"/>
       <select :value="filters.ungrouped?'ungrouped':filters.group?`group:${filters.group}`:''" class="mx-filter-group" aria-label="分组" @change="changeGroup"><option value="">全部分组</option><option v-for="group in groupOptions" :key="group" :value="group?`group:${group}`:'ungrouped'">{{group||'未分组'}}</option></select>
       <select v-model="filters.site" class="mx-filter-site" aria-label="站点"><option value="">全部站点</option><option>MY</option><option>ID</option><option value="unknown">未知站点</option></select>
       <select v-model="filters.shop_type" aria-label="店铺类型"><option value="">全部店铺类型</option><option value="cross_border">跨境店</option><option value="local">本土店</option><option value="unknown">待设置</option></select>
-      <select v-model="filters.collected" aria-label="是否采集"><option value="">是否采集：全部</option><option value="true">已采集</option><option value="false">未采集</option></select>
+      <select v-model="filters.collected" aria-label="是否已采集商品"><option value="">商品采集：全部</option><option value="true">已采集商品</option><option value="false">未采集商品</option></select>
       <div class="mx-filter-actions"><button type="submit" class="primary">筛选</button></div>
     </form>
     <div v-if="tab==='environments'" class="mx-toolbar"><button class="mx-sync" :disabled="readOnly||!localDevice||busy||!!syncPending.length" title="同步当前电脑的 HubStudio 环境" @click="syncEnvironments"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M20 12a8 8 0 1 1-2.3-5.7L20 9"/></svg>{{syncPending.length?'同步中…':'同步环境'}}</button><button :disabled="loading||busy||!total" title="选择当前筛选条件下的全部环境，包含其他分页" @click="selectCurrent">全选当前</button><button @click="selected=[];allFiltered=false">清空选择</button><button type="button" class="mx-hide-names" :aria-pressed="hideAccountNames" @click="hideAccountNames=!hideAccountNames"><span v-if="hideAccountNames" aria-hidden="true">✓</span>隐藏名称</button><button :disabled="readOnly||!selectedCount||busy||loading" @click="openOverrides">批量设置站点/类型/活跃</button><button class="primary" :disabled="readOnly||!selectedCount||busy||!config.enabled" @click="openManual">批量执行</button><span class="mx-selected">已选 {{selectedCount}}</span></div>
-    <div class="mx-table-wrap" :aria-busy="loading"><table><thead><tr><th v-if="tab==='environments'">选择</th><th v-for="column in identityColumns" :key="column.key" :aria-sort="tab==='data'?sortAria(column.key):undefined"><button v-if="tab==='data'" type="button" class="mx-sort-header" @click="toggleDataSort(column.key)">{{column.label}}<span aria-hidden="true">{{sortIcon(column.key)}}</span></button><template v-else>{{column.label}}</template></th><template v-if="tab==='environments'"><th>店铺</th><th>绑定账号</th><th title="当前上架的产品数量">产品</th><th title="管理订单－全部标签页的订单数量；历史快照显示近7天订单数；尚未采集时显示 —">订单</th><th>活跃</th><th title="上品执行阶段；空闲时显示上次成功时间，部分成功单独标记">上品</th><th title="采集执行阶段；空闲时显示上次校验通过并保存的时间">采集</th></template><template v-else><th v-for="column in dataColumns" :key="column.key" :aria-sort="sortAria(column.key)"><button type="button" class="mx-sort-header" @click="toggleDataSort(column.key)">{{column.label}}<span aria-hidden="true">{{sortIcon(column.key)}}</span></button></th></template><th>{{tab==='data'?'详情':'操作'}}</th></tr></thead><tbody>
-      <tr v-for="row in visibleRows" :key="row.id" :class="{selected:allFiltered||selected.includes(row.id)}"><td v-if="tab==='environments'"><input type="checkbox" :aria-label="`选择环境 ${row.container_code}`" :disabled="busy||loading" :checked="allFiltered||selected.includes(row.id)" @change="toggle(row.id)"/></td><td><b>{{row.name}}</b><small>{{row.container_code}}</small></td><td>{{row.group||'未分组'}}</td><td><span class="mx-tag">{{row.site||'未知'}}</span></td><td>{{shopTypeLabel(row.shop_type)}}</td>
-      <template v-if="tab==='environments'"><td>{{row.shop?.name||'待识别'}}<small>{{row.shop?.external_id}}</small></td><td>{{row.account_names.map(accountNameText).join(' / ')||'—'}}</td><td :title="row.snapshot?.observed_at">{{display(row.snapshot?.active)}}</td><td :title="row.snapshot?.orders_total!=null?'管理订单－全部标签页显示数量':row.snapshot?.orders==null?'尚未采集订单数据':`近7天订单：${row.snapshot.window_start} — ${row.snapshot.window_end}`">{{display(row.snapshot?.orders_total ?? row.snapshot?.orders)}}</td><td><span :class="{'mx-activity-normal':row.activity_status==='normal','mx-activity-closed':row.activity_status==='closed'}">{{row.activity_status==='normal'?'正常':row.activity_status==='closed'?'封店':'未检测'}}</span></td><td v-for="cell in row.operationCells" :key="cell.kind" class="mx-operation-cell" :title="cell.title"><span class="mx-state" :class="cell.tone">{{cell.text}}</span><small v-if="cell.detail">{{cell.detail}}</small><small v-if="cell.kind==='collection'&&row.snapshot?.stale">数据超过24小时</small></td></template>
-      <template v-else><td>{{display(row.snapshot?.orders_total)}}</td><td>{{display(row.snapshot?.active)}}</td><td>{{display(row.snapshot?.with_views)}}</td><td>{{display(row.snapshot?.zero_views)}}</td><td>{{display(row.snapshot?.impressions)}}</td><td>{{display(row.snapshot?.clicks)}}</td><td>{{percent(row.snapshot?.ctr)}}</td><td :title="row.snapshot?.gmv_scope==='all_products'?'最近30天全部商品GMV':'在售商品已知GMV小计'">{{display(row.snapshot?.gmv)}} {{row.snapshot?.gmv!=null?row.snapshot.currency:''}}</td><td :title="row.snapshot?.sell_through_rate==null?'尚无商品销量数据':'有销量商品数 ÷ 已采集销量的商品数'">{{percent(row.snapshot?.sell_through_rate)}}</td><td>{{display(row.snapshot?.violations_score)}}</td><td>{{row.snapshot?.observed_at?new Date(row.snapshot.observed_at).toLocaleString():'未采集'}}<small v-if="row.snapshot?.stale">已过期</small></td></template>
-      <td class="mx-row-actions">
-        <button v-if="tab==='environments'" @click="openHistory(row)">运行记录</button>
-        <RouterLink v-else class="mx-shop-link" :to="shopDetailLocation(row)" :data-shop-id="row.id" :aria-label="`查看 ${row.name} 的详情`">详情</RouterLink>
-      </td></tr>
-      <tr v-if="!rows.length"><td :colspan="tab==='environments'?13:identityColumns.length+dataColumns.length+1" class="mx-empty">{{loading?'正在加载…':localDeviceError||'当前电脑暂无环境，请在设备管理中配置团队并同步环境'}}</td></tr></tbody></table></div>
-    <footer class="mx-pagination"><span>共 {{total}} 个环境</span><label>每页 <select v-model.number="size" @change="page=1;loadRows()"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label><button :disabled="page<=1||loading" @click="page--;loadRows()">上一页</button><span>{{page}} / {{pages}}</span><button :disabled="page>=pages||loading" @click="page++;loadRows()">下一页</button></footer>
+    <div ref="environmentTable" class="mx-table-wrap" :aria-busy="loading">
+      <table>
+        <thead><tr>
+          <th scope="col">选择</th>
+          <th v-for="column in environmentColumns" :key="column.key" scope="col" :aria-sort="sortAria(column.key)" :title="column.title">
+            <button type="button" class="mx-sort-header" @click="toggleEnvironmentSort(column.key)">
+              <span class="mx-sort-title">{{column.label}}<small v-if="column.period">{{column.period}}</small></span>
+              <span aria-hidden="true">{{sortIcon(column.key)}}</span>
+            </button>
+          </th>
+          <th scope="col">操作</th>
+        </tr></thead>
+        <tbody>
+        <tr v-for="row in visibleRows" :key="row.id" :class="{selected:allFiltered||selected.includes(row.id)}">
+        <td><input type="checkbox" :aria-label="`选择环境 ${row.container_code}`" :disabled="busy||loading" :checked="allFiltered||selected.includes(row.id)" @change="toggle(row.id)"/></td>
+        <td class="mx-environment-name" :title="`${row.name} · ${row.group||'未分组'} · 环境编号 ${row.container_code}`"><b>{{row.name}}</b><small>{{row.group||'未分组'}}</small></td>
+        <td><span class="mx-tag">{{row.site||'未知'}}</span> · {{shopTypeLabel(row.shop_type)}}</td>
+        <td>{{row.shop?.name||'待识别'}}<small>{{row.shop?.external_id}}</small></td>
+        <td>{{row.accountLabel||'—'}}</td>
+        <td><span :class="{'mx-activity-normal':row.activity_status==='normal','mx-activity-closed':row.activity_status==='closed'}">{{row.activity_status==='normal'?'正常':row.activity_status==='closed'?'封店':'未检测'}}</span></td>
+        <td :title="row.snapshot?.observed_at">{{display(row.snapshot?.active)}}</td>
+        <td :title="row.ordersObservedAt?`订单采集 ${matrixTime(row.ordersObservedAt)}`:row.snapshot?.orders_total!=null?'管理订单－全部标签页显示数量':row.snapshot?.orders==null?'尚未采集订单数据':`近7天订单：${row.snapshot.window_start} — ${row.snapshot.window_end}`">{{display(row.ordersCount)}}</td>
+        <td title="零浏览商品数 ÷ 在售商品数">
+          {{percent(row.snapshot?.zero_views_ratio,1)}}
+          <small v-if="row.snapshot?.zero_views!=null">{{display(row.snapshot.zero_views)}} 件</small>
+        </td>
+        <td>
+          {{percent(row.snapshot?.ctr)}}
+          <small v-if="row.snapshot?.impressions!=null||row.snapshot?.clicks!=null">曝光 {{display(row.snapshot.impressions)}} · 点击 {{display(row.snapshot.clicks)}}</small>
+        </td>
+        <td :title="row.snapshot?.sell_through_rate==null?'尚无商品销量数据':'有销量商品数 ÷ 已采集销量的商品数'">{{percent(row.snapshot?.sell_through_rate)}}</td>
+        <td :title="gmvScope(row.snapshot)">{{gmvText(row.snapshot)}}</td>
+        <td class="mx-recent-collection" :title="row.collectedAt==='—'?undefined:row.collectedAt">
+          <span class="mx-state" :class="{succeeded:row.collectedAt!=='—'}">{{row.collectedAt==='—'?'未采集':row.collectedAt.slice(5,16)}}</span>
+          <small v-if="row.snapshot?.stale">数据超过24小时</small>
+          <small v-if="analysisPeriod===mixedAnalysisPeriod&&row.snapshot?.window_start">统计周期 {{analysisPeriodLabel([row.snapshot])}}</small>
+        </td>
+        <td class="mx-row-actions">
+          <RouterLink class="mx-shop-link" :to="shopDetailLocation(row)" :data-shop-id="row.id" :aria-label="`查看 ${row.name} 的店铺详情`">店铺详情</RouterLink>
+          <button type="button" @click="openHistory(row)">运行记录</button>
+          <div v-if="row.currentTask" class="mx-current-task">
+            <span class="mx-state" :class="row.currentTask.tone">{{row.currentTask.text}}</span>
+          </div>
+        </td>
+        </tr>
+        <tr v-if="!rows.length"><td :colspan="environmentColumns.length+2" class="mx-empty">{{loading?'正在加载…':localDeviceError||'当前电脑暂无环境，请在设备管理中配置团队并同步环境'}}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <footer class="mx-pagination"><span>共 {{total}} 个环境<template v-if="environmentSort.direction&&pages>1"> · 当前页已排序</template></span><label>每页 <select v-model.number="size" @change="page=1;loadRows()"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label><button :disabled="page<=1||loading" @click="page--;loadRows()">上一页</button><span>{{page}} / {{pages}}</span><button :disabled="page>=pages||loading" @click="page++;loadRows()">下一页</button></footer>
   </section>
   <div v-if="tab==='automation'" class="mx-automation">
     <section class="mx-panel mx-auto-panel"><div class="mx-summary mx-operation-heading"><h2>操作方案 <small>{{operations.length}}</small></h2><a v-if="!readOnly" class="mx-strategy-link" href="/supply?tab=strategies">管理货盘策略 ↗</a><button class="primary" :disabled="readOnly||busy||!config.enabled||(!access.collect_enabled&&!access.listing_enabled)" @click="editOperation()">＋ 新建方案</button></div><p class="mx-panel-description">配置操作与货盘策略，供运营计划复用。</p>
@@ -590,7 +740,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-plan-table"><thead><tr><th>计划 / 设备</th><th>操作方案</th><th>店铺</th><th>执行时间（UTC+8）</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in plans" :key="p.id"><td><b :title="p.name">{{p.name}}</b><small :title="devices.find(d=>d.id===p.agent_id)?.name">{{devices.find(d=>d.id===p.agent_id)?.name||'设备不可用'}}</small></td><td><span :title="p.operation_name">{{p.operation_name}}</span></td><td>{{p.environment_ids.length}} 个</td><td>每日 {{p.times.join('、')}}<small>{{p.next_fire_at?`下次 ${timeText(p.next_fire_at)}`:'定时已暂停'}}</small></td><td><span class="mx-status-pill" :class="{enabled:p.scheduled}">{{p.scheduled?'已启用':'已暂停'}}</span><small v-if="p.last_fire">{{({created:'已创建运行',missed:'未执行',waiting_device:'未执行 · 待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'} as any)[p.last_fire.status]}}</small></td><td><div class="mx-auto-actions"><button :disabled="readOnly||busy||!config.enabled" @click="preview(p)">{{p.tasks?.includes('promotion.flash_sale.renew')?'立即检查':'立即运行'}}</button><button :disabled="readOnly||busy||!config.enabled" @click="togglePlan(p)">{{p.scheduled?'暂停':'启用'}}</button><button @click="edit(p)">{{readOnly?'查看':'编辑'}}</button></div></td></tr><tr v-if="!plans.length"><td colspan="6" class="mx-list-empty">{{operations.length?'暂无运营计划，点击右上角新建。':'先在左侧创建操作方案，再添加运营计划。'}}</td></tr></tbody></table></div>
     </section>
   </div>
-  <div v-if="tab!=='data'" class="mx-bottom">
+  <div class="mx-bottom">
     <section class="mx-panel mx-runs-panel"><div class="mx-summary"><h2>全部运行记录 <small>{{runTotal}}</small></h2><button :disabled="busy" @click="perform(loadRuns)">刷新</button></div>
       <div class="mx-runs-scroll"><table class="mx-runs-table"><thead><tr><th>ID</th><th>运行 / 操作</th><th>设备</th><th>范围</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="r in runs" :key="r.id" :class="{'is-current':run?.id===r.id}"><td>#{{r.id}}</td><td><b>{{taskNames(r.tasks)}}</b><small>{{r.plan_name||'临时执行'}} · {{r.trigger==='scheduled'?'定时':'手动'}}</small></td><td>{{r.device_name||`设备 #${r.agent_id}`}}</td><td><span class="mx-run-scope">{{runEnvironmentScope(r.items)}}</span></td><td>{{timeText(r.created_at)}}</td><td><span class="mx-state" :class="runDisplayStatus(r)">{{label(runDisplayStatus(r))}}</span></td><td><div class="mx-row-actions"><button :disabled="busy" @click="openRun(r)">详情</button><button v-if="r.status==='queued'&&canManageRun(r)" :disabled="busy||r.stop_requested" :aria-label="`取消运行 #${r.id}`" @click="cancelQueuedRun(r)">{{r.stop_requested?'取消中…':'取消'}}</button></div></td></tr><tr v-if="!runs.length"><td colspan="7" class="mx-list-empty">暂无运行记录</td></tr></tbody></table></div>
       <footer class="mx-pagination"><span>共 {{runTotal}} 次运行</span><label>每页 <select v-model.number="runSize" :disabled="busy" @change="runPage=1;perform(loadRuns)"><option :value="25">25</option><option :value="50">50</option></select></label><button :disabled="busy||runPage<=1" @click="runPage--;perform(loadRuns)">上一页</button><span>{{runPage}} / {{runPages}}</span><button :disabled="busy||runPage>=runPages" @click="runPage++;perform(loadRuns)">下一页</button></footer>
@@ -599,12 +749,13 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   </div>
   </template>
 </section>
-<MatrixRunHistory v-if="dialog==='history'&&access.enabled" :scope="historyScope" :runs="historyRuns" :total="historyTotal" :page="historyPage" :page-size="historySize" :loading="historyLoading" :error="historyError" :scroll-top="historyScroll" :busy="busy" :can-manage="canManageRun" :cancelling-item-id="historyCancellingItem" @cancel="cancelHistoryItem" @close="close" @refresh="loadHistory" @page="changeHistoryPage" @page-size="changeHistorySize" @scroll="historyScroll=$event" @open="(value,itemId)=>openRun(value,itemId,true)"/>
-<MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
+<MatrixRunHistory v-if="dialog==='history'&&access.enabled" :scope="historyScope" :heading="historyTask?'店铺续期记录':undefined" :runs="historyRuns" :total="historyTotal" :page="historyPage" :page-size="historySize" :loading="historyLoading" :error="historyError" :scroll-top="historyScroll" :busy="busy" :can-manage="canManageRun" :cancelling-item-id="historyCancellingItem" @cancel="cancelHistoryItem" @close="close" @refresh="loadHistory" @page="changeHistoryPage" @page-size="changeHistorySize" @scroll="historyScroll=$event" @open="(value,itemId)=>openRun(value,itemId,true)"/>
+<MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" :collection-retry-error="collectionRetryError" @retry-collection="retryCollection" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
 <template #resolution><MatrixAttentionPanel :install-uuid="readOnly?undefined:localIdentity" v-if="resolution.item" :key="resolution.item.id" :token="token" :item-id="resolution.item.id" @changed="resolutionChanged" @close="dialog='run';logs()" @unauthorized="emit('unauthorized')"/></template>
 </MatrixRunViewer>
 <div v-if="dialog&&!['run','resolve','history'].includes(dialog)&&access.enabled" class="modal-backdrop mx-backdrop" @click.self="dismiss"><section :key="dialog" v-dialog-focus="{close:dismiss,busy}" class="modal-card mx-dialog" :class="{'mx-dialog-devices':dialog==='devices','mx-dialog-override':dialog==='override','mx-dialog-manual':dialog==='manual','mx-dialog-editor':['operation','plan'].includes(dialog),'mx-dialog-preview':dialog==='preview'}" role="dialog" aria-modal="true" aria-labelledby="matrix-dialog-title"><div class="mx-summary"><h2 id="matrix-dialog-title">{{({devices:'设备管理',plan:editing?'编辑运营计划':'新建运营计划',deletePlan:'删除运营计划',operation:operationEditing?'编辑操作方案':'新建操作方案',deleteOperation:'删除操作方案',manual:'临时批量执行',preview:'执行预览',run:'运行详情',history:historyScope?'店铺运行记录':'全部运行记录',resolve:'人工核对',override:'批量设置站点/类型/活跃',releases:'签名升级与插件分发'} as any)[dialog]}}</h2><button :disabled="busy" aria-label="关闭弹窗" @click="dialog==='deletePlan'?dialog='plan':dialog==='deleteOperation'?dialog='operation':close()">关闭</button></div>
-<div v-if="feedbackMessage" class="mx-feedback" :class="{'is-error':feedbackSource==='error'}" :role="feedbackSource==='error'?'alert':'status'" aria-live="polite"><span>{{feedbackMessage}}</span><button v-if="feedbackSource==='sync'&&syncHelp" @click="openDevices">前往设备管理</button></div>
+<div v-if="dialog==='devices'&&feedbackMessage" class="mx-feedback" :class="{'is-error':feedbackSource==='error'}" :role="feedbackSource==='error'?'alert':'status'" aria-live="polite"><span>{{feedbackMessage}}</span><button v-if="feedbackSource==='sync'&&syncHelp" @click="openDevices">前往设备管理</button></div>
+<p v-else-if="dialogError" class="mx-feedback is-error" role="alert">{{dialogError}}</p>
 <template v-if="dialog==='devices'">
   <p class="mx-devices-intro">这里只显示你自己的电脑。连接 HubStudio 并同步环境后，即可回到环境列表操作。</p>
   <p v-if="!readOnly&&localDevice" class="mx-notice" role="status">当前电脑：{{localDevice.name}}，仅显示此设备的环境</p>
@@ -623,26 +774,34 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 <div class="mx-actions"><button class="primary" :disabled="readOnly||busy||planShopsLoading||!!planShopsError||!editor.operation_id||!editor.environment_ids.length">保存计划</button><button v-if="editing&&!readOnly" type="button" class="mx-danger" :disabled="busy" @click="dialog='deletePlan'">删除计划</button></div></form>
 <template v-if="dialog==='deletePlan'"><p>确定删除运营计划「{{editor.name}}」？未来不再定时触发，已创建的运行和历史记录保留。</p><div class="mx-actions"><button :disabled="busy" @click="dialog='plan'">取消</button><button class="mx-danger" :disabled="busy" @click="deletePlan">确认删除</button></div></template>
 <form v-if="dialog==='operation'" class="mx-form" @submit.prevent="saveOperation">
-<label>操作方案名称<input v-model="operationEditor.name" required maxlength="120"/></label><fieldset><legend>执行任务</legend><label><input v-model="operationEditor.tasks" type="checkbox" value="listing.catalog" :disabled="!access.listing_enabled&&!operationEditor.tasks.includes('listing.catalog')"/>自动上品</label><label><input v-model="operationEditor.tasks" type="checkbox" value="shop.collect" :disabled="!access.collect_enabled&&!operationEditor.tasks.includes('shop.collect')"/>店铺采集</label><label><input v-model="operationEditor.tasks" type="checkbox" value="promotion.flash_sale.renew"/>秒杀续期</label></fieldset>
-<label v-if="operationEditor.tasks.includes('promotion.flash_sale.renew')">临期阈值（小时）<input v-model.number="operationEditor.flash_sale.threshold_hours" type="number" min="6" max="36" required/><small>默认24小时，可调6～36小时；新活动持续72小时。临期活动先终止再重新创建，原剩余时长不会叠加。自然到期活动可在店铺活动中手动续期。</small></label>
-<template v-if="operationEditor.tasks.includes('listing.catalog')"><label v-for="profile in listingProfiles" :key="profile.key">马来西亚{{shopTypeLabel(profile.shopType)}}货盘策略（MYR）<select v-model="operationEditor.strategies[profile.key]" :disabled="busy"><option :value="undefined">请选择货盘策略</option><option v-for="s in listingStrategies[profile.key]" :key="s.id" :value="s.id">{{s.name}} · {{s.link_count}} 链接 · {{s.sku_count}} SKU · {{s.price}}</option></select></label><a v-if="!readOnly" href="/supply?tab=strategies">管理货盘策略 ↗</a></template>
+<label>操作方案名称<input v-model="operationEditor.name" required maxlength="120"/></label>
+<MatrixTaskOptions v-model="operationEditor" legend="执行任务" :busy="busy||!!readOnly"
+ :listing-disabled="!access.listing_enabled&&!operationEditor.tasks.includes('listing.catalog')"
+ :collect-disabled="!access.collect_enabled&&!operationEditor.tasks.includes('shop.collect')"
+ :profiles="listingProfiles" :strategies="listingStrategies" :manage-strategies="!readOnly"/>
 <p v-if="operationEditor.plans?.length">保存后将影响以下计划的未来运行：{{operationEditor.plans.map((p:any)=>p.name).join('、')}}。已创建运行继续使用原参数。</p>
-<div class="mx-actions"><button class="primary" :disabled="readOnly||busy||!operationEditor.tasks.length">保存操作方案</button><button v-if="operationEditing&&!readOnly" type="button" class="mx-danger" :disabled="busy||!!operationEditor.plans?.length" @click="dialog='deleteOperation'">删除操作方案</button></div></form>
+<div class="mx-task-footer">
+ <button v-if="operationEditing&&!readOnly" type="button" class="mx-danger" :disabled="busy||!!operationEditor.plans?.length" @click="dialog='deleteOperation'">删除操作方案</button>
+ <div class="mx-task-footer-actions">
+  <button type="button" :disabled="busy" @click="close">取消</button>
+  <button class="primary" :disabled="readOnly||busy||!operationEditor.tasks.length||missingCollectionSteps(operationEditor)">保存操作方案</button>
+ </div>
+</div></form>
 <template v-if="dialog==='deleteOperation'"><p>确定删除操作方案「{{operationEditor.name}}」？</p><div class="mx-actions"><button :disabled="busy" @click="dialog='operation'">取消</button><button class="mx-danger" :disabled="busy" @click="deleteOperation">确认删除</button></div></template>
 <form v-if="dialog==='manual'" class="mx-form mx-manual-form" @submit.prevent="submitManual">
 <p class="mx-manual-intro">已选择 <b>{{selectedCount}}</b> 个环境，系统自动分配执行设备。</p>
-<fieldset class="mx-manual-tasks" :disabled="busy"><legend>选择操作</legend><div class="mx-task-options"><label><input v-model="manual.tasks" type="checkbox" value="listing.catalog" :disabled="!access.listing_enabled||!config.listing_enabled"/>1. 自动上品</label><label><input v-model="manual.tasks" type="checkbox" value="shop.collect" :disabled="!access.collect_enabled"/>3. 店铺采集</label><label><input v-model="manual.tasks" type="checkbox" value="promotion.flash_sale.renew"/>2. 秒杀续期</label></div></fieldset>
-<label v-if="manual.tasks.includes('promotion.flash_sale.renew')">临期阈值（小时）<input v-model.number="manual.flash_sale.threshold_hours" type="number" min="6" max="36" required/><small>临期活动会先终止再重新创建，原剩余时长不会叠加。自然到期活动可在店铺活动中手动续期。</small></label>
-<template v-if="manual.tasks.includes('listing.catalog')"><label v-for="profile in manualListingProfiles" :key="profile.key">马来西亚{{shopTypeLabel(profile.shopType)}}货盘策略（MYR）<select v-model="manual.strategies[profile.key]" :disabled="busy" :required="manualHasFullSelection||appliedFilters.shop_type===profile.shopType"><option value="">请选择货盘策略</option><option v-for="s in listingStrategies[profile.key]" :key="s.id" :value="s.id">{{s.name}} · {{s.link_count}} 链接 · {{s.sku_count}} SKU · {{s.price}}</option></select></label></template>
-<p>{{manual.tasks.includes('listing.catalog')?'执行后将使用所选货盘策略向 TikTok 提交商品。':manual.tasks.includes('promotion.flash_sale.renew')?'将检查商家秒杀活动并续期临期活动，新活动持续72小时。':'执行后将采集所选环境的店铺数据。'}}</p>
+<MatrixTaskOptions v-model="manual" legend="选择操作" :busy="busy"
+ :listing-disabled="!access.listing_enabled||!config.listing_enabled" :collect-disabled="!access.collect_enabled"
+ :profiles="manualListingProfiles" :strategies="listingStrategies"
+ :requires-strategy="profile=>manualHasFullSelection||appliedFilters.shop_type===profile.shopType"/>
 <ul v-if="previewData?.manual&&previewData.errors.length" class="error" role="alert"><li v-for="(message,i) in previewData.errors" :key="i">{{message}}</li></ul>
-<div class="mx-manual-footer"><button type="button" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy||!manual.tasks.length">{{busy?'提交中…':'创建并执行'}}</button></div></form>
-<template v-if="dialog==='preview'&&previewData"><p>{{previewData.manual?'临时批量执行':'计划立即运行'}} · {{taskNames(previewData.tasks)}} · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span>
+<div class="mx-task-footer mx-task-footer-actions"><button type="button" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy||!manual.tasks.length||missingCollectionSteps(manual)">{{busy?'提交中…':'创建并执行'}}</button></div></form>
+<template v-if="dialog==='preview'&&previewData"><p>{{previewData.manual?'临时批量执行':'计划立即运行'}} · {{taskNames(previewData.tasks)}}<template v-if="previewData.collection_steps">（{{collectionStepOptions.filter(step=>previewData.collection_steps.includes(step.id)).map(step=>step.label).join('、')}}）</template> · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span>
       <details v-if="s.selected_titles?.length">
         <summary>我的标题（{{s.selected_titles.length}} 条）</summary>
         <ol class="mx-personal-title-preview"><li v-for="title in s.selected_titles" :key="title">{{title}}</li></ol>
       </details>
-    </div><div class="mx-preview-env"><span v-for="e in batch.environments" :key="e.id">{{e.name}} / {{e.site||'未知'}} / {{shopTypeLabel(e.shop_type)}} / {{e.container_code}}<template v-if="e.strategy_name"> · {{e.strategy_name}}</template></span></div></section><p>{{previewData.tasks.includes('listing.catalog')?'本次执行将使用已冻结的环境和货盘参数，并向 TikTok 提交商品。':previewData.tasks.includes('promotion.flash_sale.renew')?'本次会终止并复制临期商家秒杀活动，创建72小时的新活动；自然到期活动可在店铺活动中手动续期。':'本次仅采集店铺数据，不提交商品。'}}</p><div class="mx-manual-footer"><button :disabled="busy" @click="close">取消</button><button v-if="previewNeedsRefresh || previewData.errors.length" :disabled="busy" @click="refreshPreview">重新预览</button><button class="primary" :disabled="busy||previewNeedsRefresh||previewData.errors.length>0" @click="execute">{{busy?'提交中…':'确认创建运行'}}</button></div></template>
+    </div><div class="mx-preview-env"><span v-for="e in batch.environments" :key="e.id">{{e.name}} / {{e.site||'未知'}} / {{shopTypeLabel(e.shop_type)}} / {{e.container_code}}<template v-if="e.strategy_name"> · {{e.strategy_name}}</template></span></div></section><p>{{previewData.tasks.includes('listing.catalog')?'本次执行将使用已冻结的环境和货盘参数，并向 TikTok 提交商品。':previewData.tasks.includes('promotion.flash_sale.renew')?'本次会终止并复制临期商家秒杀活动，创建72小时的新活动；自然到期活动可在店铺活动中手动续期。':'本次仅采集店铺数据，不提交商品。'}}</p><div class="mx-task-footer mx-task-footer-actions"><button :disabled="busy" @click="close">取消</button><button v-if="previewNeedsRefresh || previewData.errors.length" :disabled="busy" @click="refreshPreview">重新预览</button><button class="primary" :disabled="busy||previewNeedsRefresh||previewData.errors.length>0" @click="execute">{{busy?'提交中…':'确认创建运行'}}</button></div></template>
 
 <form v-if="dialog==='override'" class="mx-form" @submit.prevent="saveOverrides"><p>对已选 {{selectedCount}} 个环境设置站点、店铺类型或活跃状态，选择“不修改”将保留原值。共享环境的修改会同步影响其他使用者。</p><label>站点<select v-model="overrideSite"><option value="keep">不修改</option><option>MY</option><option>ID</option><option value="">清除人工覆盖</option></select></label><label>店铺类型<select v-model="overrideShopType"><option value="keep">不修改</option><option value="cross_border">跨境店</option><option value="local">本土店</option></select></label><label>活跃<select v-model="overrideActivity"><option value="keep">不修改</option><option value="normal">正常</option><option value="closed">封店</option><option value="unchecked">未检测</option></select></label><button class="primary" :disabled="busy||(overrideSite==='keep'&&overrideShopType==='keep'&&overrideActivity==='keep')">保存</button></form>
 
@@ -653,7 +812,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-verification{margin:16px;padding:16px;border:1px solid #e8bc58;border-left:4px solid #b86b06;border-radius:8px;background:#fff5d9;color:#805009}.mx-verification>b{font-size:16px}.mx-verification p{margin:6px 0 10px}.mx-verification button{margin:0 8px 6px 0;background:#fff;border:1px solid #d9ad4e;color:#805009}.mx-state.waiting_verification{display:inline-block;padding:4px 8px;border-radius:5px;background:#fff0bf;color:#805009;font-weight:700}
 
 .matrix th .mx-sort-header{display:flex;align-items:center;justify-content:flex-start;gap:6px;width:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;white-space:nowrap;cursor:pointer}
-.mx-sort-header span{font-size:13px;color:inherit}
+.mx-sort-header span[aria-hidden="true"]{font-size:13px;color:inherit}
+.mx-sort-title small{display:block;font-size:10px;font-weight:400;line-height:14px}
 .matrix th .mx-sort-header:hover{color:var(--erp-primary)}
 .matrix th[aria-sort="ascending"] .mx-sort-header,.matrix th[aria-sort="descending"] .mx-sort-header{color:var(--erp-primary);font-weight:600}
 .mx-sort-header:focus-visible{outline:2px solid var(--erp-primary);outline-offset:5px;border-radius:2px}
@@ -682,11 +842,12 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-runs-panel .mx-pagination{border-top:1px solid #edf0f5}
 .mx-dialog.mx-dialog-manual{width:min(600px,calc(100vw - 32px))}.mx-dialog.mx-dialog-editor{width:min(680px,calc(100vw - 32px))}.mx-dialog.mx-dialog-preview{width:min(780px,calc(100vw - 32px))}
 .mx-manual-intro{margin:0;color:#7a8394;font-size:13px}.mx-manual-intro b{color:var(--erp-primary)}
-.mx-dialog .mx-manual-tasks{display:block;margin:0;padding:0;border:0}
-.mx-manual-tasks legend{margin-bottom:10px;font-size:12px}.mx-task-options{display:flex;align-items:center;flex-wrap:wrap;gap:20px 36px;padding:16px;border-radius:8px;background:#f5f6fa}
-.mx-dialog .mx-form .mx-task-options label{display:inline-flex;flex-direction:row;align-items:center;gap:9px;font-size:14px;font-weight:400;color:#4e5c71;cursor:pointer}
-.mx-dialog .mx-task-options input[type=checkbox]{width:18px;height:18px}.mx-task-options label:has(input:disabled){opacity:.5;cursor:not-allowed}
-.mx-manual-footer{display:flex;justify-content:flex-end;gap:10px;padding-top:16px;border-top:1px solid #edf0f5}.mx-preview-batch{margin-top:16px;border:1px solid #e4e6ee;border-radius:8px}.mx-preview-batch h3{display:flex;justify-content:space-between;margin:0;padding:12px 14px;font-size:13px;background:#fafbfe;border-radius:8px 8px 0 0}.mx-preview-batch h3 small{font-size:11px;color:#8a92a2;font-weight:400}.mx-preview-batch>.mx-device-card{margin:12px}
+.mx-form > .matrix-task-options{display:grid;padding:0;border:0;gap:8px}
+.mx-task-footer,.mx-task-footer-actions{display:flex;align-items:center;gap:10px}
+.mx-task-footer{justify-content:space-between;padding-top:16px;border-top:1px solid #edf0f5}
+.mx-task-footer-actions{justify-content:flex-end;margin-left:auto}
+.mx-task-footer.mx-task-footer-actions{width:100%}
+.mx-preview-batch{margin-top:16px;border:1px solid #e4e6ee;border-radius:8px}.mx-preview-batch h3{display:flex;justify-content:space-between;margin:0;padding:12px 14px;font-size:13px;background:#fafbfe;border-radius:8px 8px 0 0}.mx-preview-batch h3 small{font-size:11px;color:#8a92a2;font-weight:400}.mx-preview-batch>.mx-device-card{margin:12px}
 
 .mx-feedback{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px;margin:0 0 12px;background:#f2f5fc;border:1px solid #e5e7ee;border-radius:6px;color:#626d85;font-size:12px}
 .mx-feedback button{flex-shrink:0}
@@ -763,6 +924,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-table-wrap:has(input[type="checkbox"]){max-height:calc(58vh * 2 / 3)}
 .matrix table,.mx-dialog table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:12px}
 .mx-table-wrap table{min-width:1080px}
+.mx-environment-name>b,.mx-environment-name>small{display:block;max-width:180px;overflow:hidden;text-overflow:ellipsis}
 .matrix th,.matrix td,.mx-dialog th,.mx-dialog td{padding:10px 12px;border-bottom:1px solid #edf0f5;text-align:left;line-height:20px}
 .matrix th,.mx-dialog th{position:sticky;top:0;z-index:1;background:#f8f9fc;color:#7b8496;font-size:11px;font-weight:500}
 .matrix td small{display:block;margin-top:2px;color:#929aaa;font-size:10px;line-height:16px}
@@ -795,10 +957,11 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-plans button{min-height:24px;padding:1px 3px;border:0;background:transparent;color:var(--erp-primary)}
 .mx-plans small{display:block;margin-top:8px;color:#8a92a2;font-size:11px;line-height:1.8}
 .mx-execute{margin-top:auto;justify-content:space-between;padding-top:12px;border-top:1px solid #edf0f5;font-size:12px;color:#8a92a2}
-.mx-data-summary{min-height:46px;margin-bottom:12px;padding:0;border:0;border-radius:0;background:transparent}
-.mx-cards{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.mx-business-overview{padding:12px 16px;border-bottom:1px solid var(--mx-line);background:var(--erp-surface-subtle)}
+.mx-business-overview>p{margin:0;color:var(--erp-muted);font-size:12px}
+.mx-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .mx-cards article{padding:14px 12px;border:1px solid var(--mx-line);border-radius:8px;background:#fff}
-.mx-cards article.views,.mx-cards article.zero-views{position:relative;overflow:hidden;box-shadow:0 1px 3px #14213d0a}
+.mx-cards article.zero-views{position:relative;overflow:hidden;box-shadow:0 1px 3px #14213d0a}
 .mx-cards small{display:block;margin-top:6px;color:#94a0b7;font-size:12px}
 .mx-cards span{display:block;color:#8a92a2;font-size:11px}
 .mx-cards strong{display:block;margin-top:7px;font-size:19px;font-weight:600;overflow-wrap:anywhere}
@@ -839,8 +1002,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-plan-shops{display:flex;flex-direction:column;gap:7px;font-size:12px}.mx-plan-shops>small{line-height:1.6}
 .mx-form textarea{resize:vertical}.mx-form small{max-height:90px;overflow:auto;overflow-wrap:anywhere;color:#8a92a2;font-size:11px}
 .mx-preview-env{display:flex;flex-direction:column;gap:8px;max-height:240px;overflow:auto;padding:12px;font-size:12px}
-.mx-operation-cell{min-width:140px;white-space:nowrap}.mx-state.succeeded{color:#31916a}.mx-state.awaiting_attention,.mx-state.failed{color:#b84a51}.mx-state.running{color:var(--erp-primary)}
-@media(max-width:1500px){.mx-cards{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.mx-recent-collection{white-space:nowrap}
+.mx-current-task{max-width:210px;padding-inline:5px;white-space:normal}.mx-state.succeeded{color:#31916a}.mx-state.awaiting_attention,.mx-state.failed{color:#b84a51}.mx-state.running{color:var(--erp-primary)}
 @media(max-width:1100px){.mx-bottom{grid-template-columns:1fr}}
 @media(max-width:700px){
  .mx-automation{grid-template-columns:1fr}

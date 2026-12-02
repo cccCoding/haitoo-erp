@@ -59,6 +59,12 @@ class PageBlocked(RuntimeError):
     """店铺级问题，禁止继续本环境。"""
 
 
+class PlatformReadError(PageBlocked):
+    def __init__(self, method, path, code, message):
+        super().__init__(f'活动接口读取失败 {method} {path}（code={code}）：{message}')
+        self.code = str(code)
+
+
 class PlatformRejected(RuntimeError):
     """平台已明确拒绝请求，区别于响应丢失或超时。"""
 
@@ -73,7 +79,7 @@ def activity_response_payload(status, data, method, path, *, mutation=False):
     if code not in (0,'0'):
         message=safe_text(data.get('message') or data.get('msg') or '',250)
         if mutation:raise PlatformRejected(f'平台明确拒绝请求 {method} {path}（code={data.get("code")}）：{message}')
-        raise PageBlocked(f'活动接口读取失败 {method} {path}（code={data.get("code")}）：{message}')
+        raise PlatformReadError(method, path, code, message)
     payload=data.get('data',{})
     if not isinstance(payload,dict):raise PageBlocked('平台接口数据结构无法确认')
     return payload
@@ -181,7 +187,7 @@ def times(text):
 
 
 def new_window(now=None):
-    start=(now or datetime.now(site_timezone('MY'))).replace(microsecond=0)+timedelta(minutes=3)
+    start=(now or datetime.now(site_timezone('MY'))).replace(microsecond=0)+timedelta(minutes=2)
     return start,start+timedelta(hours=72)
 
 
@@ -216,11 +222,12 @@ def parse_activity_cells(headers,cells):
 
 class MerchantFlashPage:
     """以正常页面取得接口上下文；活动读写与核验使用明确的接口契约。"""
-    def __init__(self,page,check_stop,progress=None,*,shop_type='cross_border',sync_only=False):
+    def __init__(self,page,check_stop,progress=None,*,shop_type='cross_border',sync_only=False,login_session=None):
         self.page,self.check_stop=page,check_stop
         self.progress=progress
         self.shop_type=shop_type
         self.sync_only=sync_only
+        self.login_session=login_session
         self.api_host=tiktok.profile('MY', shop_type)['api_host'] if shop_type=='local' else API_HOST
         self.url=LOCAL_URL if shop_type=='local' else URL
         self.api_params=None
@@ -229,43 +236,74 @@ class MerchantFlashPage:
 
     async def init_api(self):
         if self.api_params is not None:return
-        future=asyncio.get_running_loop().create_future()
-        last_error=None
+        ready = asyncio.Event()
+        generation = 0
+        requests = {}
+        params = None
+        last_error = None
+
+        def requesting(request):
+            nonlocal generation, params, last_error
+            if request.is_navigation_request() and request.frame == self.page.main_frame:
+                generation += 1
+                requests.clear()
+                params = None
+                last_error = None
+                ready.clear()
+            elif request.method == 'POST':
+                parsed = urlsplit(request.url)
+                if (parsed.scheme, parsed.hostname, parsed.path) == ('https', self.api_host, LIST_PATH):
+                    requests[request] = generation
+
         async def capture(response):
-            nonlocal last_error
-            parsed=urlsplit(response.url)
-            if future.done() or (parsed.scheme,parsed.hostname,parsed.path,response.request.method)!=('https',self.api_host,LIST_PATH,'POST'):
+            nonlocal params, last_error
+            request_generation = requests.pop(response.request, None)
+            if request_generation != generation or ready.is_set():
                 return
             try:
                 payload=await response.json()
             except (ValueError, TypeError, BrowserError):
                 payload=None
+            if request_generation != generation or ready.is_set():
+                return
             try:
                 activity_list_page(activity_response_payload(response.status,payload,'POST',LIST_PATH))
             except PageBlocked as exc:
                 last_error=str(exc)
                 return
-            if not future.done():
-                future.set_result({k:v[-1] for k,v in parse_qs(parsed.query).items() if k in BUSINESS_QUERY})
+            params={k:v[-1] for k,v in parse_qs(urlsplit(response.url).query).items() if k in BUSINESS_QUERY}
+            ready.set()
+
         # 只保留正常页面的业务参数，令牌、签名、Cookie留在浏览器内。
-        self.page.on('response',capture)
+        self.page.on('request', requesting)
+        self.page.on('response', capture)
         try:
             await self.open()
-            self.api_params=await asyncio.wait_for(future,LIST_READY_TIMEOUT)
+            await asyncio.wait_for(ready.wait(),LIST_READY_TIMEOUT)
+            self.check_location()
+            if params is None:
+                raise PageBlocked('活动管理页已重新导航，请重新提交任务')
+            self.api_params = params
         except asyncio.TimeoutError as exc:
             message=f'页面活动列表接口未就绪，{last_error}' if last_error else f'{LIST_READY_TIMEOUT} 秒内未收到活动列表接口响应'
             raise PageBlocked(message) from exc
         finally:
-            future.cancel()
-            self.page.remove_listener('response',capture)
+            self.page.remove_listener('request', requesting)
+            self.page.remove_listener('response', capture)
 
     async def api_request(self,body,path=LIST_PATH,method='POST',mutation=False,*,termination_status='ongoing',source_external_id=None):
         try:
             return await self.api_request_once(body,path,method,mutation,
                 termination_status=termination_status,source_external_id=source_external_id)
-        except PageBlocked:
+        except PageBlocked as exc:
             # 只读请求被验证打断时允许重读一次；写请求继续交给既有回执核对流程。
-            if mutation or not await self.wait_verification():raise
+            if mutation:
+                raise
+            if not await self.wait_verification():
+                if path != PRODUCTS_PATH or not isinstance(exc, PlatformReadError) or exc.code != '98001001':
+                    raise
+                await asyncio.sleep(1)
+                await self.check_stop()
             return await self.api_request_once(body,path,method,mutation=False)
 
     async def api_request_once(self,body,path=LIST_PATH,method='POST',mutation=False,*,termination_status='ongoing',source_external_id=None):
@@ -417,6 +455,13 @@ class MerchantFlashPage:
             await self.check_stop()
             if self.shop_type=='local': tiktok.capture_context(self.page, 'MY', 'local')
             await self.page.goto(self.url,wait_until='domcontentloaded',timeout=60000)
+            if self.login_session is not None:
+                waited=await self.login_session.wait(self.page,self.check_stop,self.progress)
+                if (waited or not tiktok.allowed(self.page.url,'MY',self.shop_type)
+                        or urlsplit(self.page.url).path!=urlsplit(self.url).path):
+                    # 登录处理可能落到首页，重新触发活动页自己的列表请求。
+                    await self.page.goto(self.url,wait_until='domcontentloaded',timeout=60000)
+                    await self.login_session.wait(self.page,self.check_stop,self.progress)
             await self.check_session()
         except BrowserTimeout as exc:
             raise PageBlocked('打开秒杀活动管理页超时，请检查所选环境的网络与登录状态；尚未操作活动') from exc
@@ -471,13 +516,37 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
     if isinstance(ui,MerchantFlashPage):ui.progress=progress
     selected=config.get('selected_flash_ids') is not None
     manual_selection=selected and config.get('manual_flash_selection')
+    review_selected=manual_selection and config.get('manual_flash_recheck')
     scope='selected' if selected else 'ongoing'
     await progress('flash_scan','正在查询所选商家秒杀活动' if selected else '正在通过接口读取进行中的商家秒杀活动')
+    lookup_errors = {}
     if selected:
         if 'flash_sale_targets' not in config:raise RuntimeError('服务器未提供已选择活动，请先更新服务器后重新创建运行')
-        activities=[await ui.lookup(t['external_id'],t['name']) for t in config['flash_sale_targets']]
+        activities = []
+        for target in config['flash_sale_targets']:
+            await check_stop()
+            try:
+                activities.append(await ui.lookup(target['external_id'], target['name']))
+            except Exception as exc:
+                if not review_selected:
+                    raise
+                lookup_errors[target['external_id']] = execution_error(exc, 440)
     else:activities=await ui.scan('ongoing')
-    records=(await rpc('scan',{'complete':True,'scope':scope,'activities':activities}))['renewals']
+    scan=await rpc('scan',{'complete':True,'scope':scope,'activities':activities,
+        **({'lookup_errors':lookup_errors} if lookup_errors else {})})
+    records=list(scan['renewals'])
+    if review_selected:
+        for previous in scan.get('reviews', []):
+            await check_stop()
+            try:
+                result = await inspect_renewal(ui, previous)
+                if previous.get('recovery_requires_match') and result['outcome'] != 'completed':
+                    result = {'outcome':'unknown', 'message':'上一轮平台操作结果仍不明确，未找到可确认的新活动'}
+            except Exception as exc:
+                result = {'outcome':'unknown', 'message':execution_error(exc, 440)}
+            reviewed = await rpc(f"{previous['id']}/review", result)
+            if reviewed.get('renewal'):
+                records.append(reviewed['renewal'])
     for record in records:
         await check_stop()
         if record['stage'] in TERMINAL:continue
@@ -516,6 +585,9 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
                     continue
             if stage!='prepared':
                 await checkpoint('prepared',preparation=preparation,evidence='原活动全部商品、SKU、价格及限购已准备并保存')
+            name = preparation['promotion_name']
+            if name == activity['name'] or any(candidate['name'] == name for candidate in await ui.scan(name=name)):
+                raise RuntimeError(f'店铺已有同名秒杀活动「{name}」，尚未发送本次终止或创建请求')
             status=activity['status']
             if not terminated and (status=='ongoing' or manual_selection and status=='scheduled'):
                 ui.last_write_sent=False
@@ -529,8 +601,6 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
             if not terminated and status!='expired' and not (manual_selection and status=='terminated'):
                 raise PageBlocked('原活动状态未确认结束或终止，禁止创建替代活动')
             start,end=new_window()
-            if NUMBERED_SUFFIX.search(preparation['promotion_name']) and await find_successors(ui,preparation,record['external_id'],start,end):
-                raise PageBlocked('已有同名且起止时间相同的活动，尚未发送创建请求')
             ui.last_write_sent=False
             await checkpoint('publish_intent',starts_at=start.isoformat(),ends_at=end.isoformat(),evidence='已保存创建准备数据与72小时窗口，尚未取得平台新ID')
             new_id=await ui.publish(preparation,start,end,source_external_id=record['external_id'])
@@ -540,6 +610,7 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
             detail=execution_error(exc,440)
+            recorded = True
             try:
                 if stage in {'terminate_intent','publish_intent'}:
                     if isinstance(exc,PlatformRejected) or not ui.last_write_sent:
@@ -553,17 +624,23 @@ async def renew_flash_sales(page,site,config,rpc,check_stop,progress,ui_factory=
                 elif stage in {'unknown','draft_confirmed','copy_intent'}:
                     await rpc(f'{rid}/step',{'stage':stage,'error':detail})
             except Exception as report_exc:
+                recorded = False
                 logger.error('活动 %s 异常状态未送达；原始错误=%s；报告错误=%s',record['external_id'],detail,execution_error(report_exc))
             await progress('flash_attention',f"活动 {record['external_id']} 未完成：{detail}")
+            if review_selected:
+                if not recorded or isinstance(exc, asyncio.CancelledError):
+                    raise
+                continue
             if isinstance(exc,(PageBlocked,asyncio.CancelledError)) or stage in {'created','terminate_intent','publish_intent'} and not isinstance(exc,PlatformRejected):raise
     return await rpc('complete',{})
 
 
-async def collect_flash_sales(page,site,config,rpc,check_stop,progress,*,shop_type='cross_border'):
+async def collect_flash_sales(page,site,config,rpc,check_stop,progress,*,shop_type='cross_border',ui_factory=None):
     """独立只读同步，不调用续期执行器及任何平台写操作。"""
     if site!='MY':raise RuntimeError('秒杀活动同步仅支持马来西亚（MY）站')
     await progress('flash_scan','正在只读同步全部状态的商家秒杀活动')
-    activities=await MerchantFlashPage(page,check_stop,progress,shop_type=shop_type,sync_only=True).scan()
+    ui=ui_factory(page,check_stop) if ui_factory is not None else MerchantFlashPage(page,check_stop,progress,shop_type=shop_type,sync_only=True)
+    activities=await ui.scan()
     await check_stop()
     await rpc('scan',{'complete':True,'activities':activities})
     return await rpc('complete',{})
@@ -605,7 +682,7 @@ async def inspect_renewal(ui, record):
         message = await ui.verify(new_id, start, end, preparation)
         return {'outcome': 'completed', 'message': message, 'new_activity_id': new_id,
                 'starts_at': start.isoformat(), 'ends_at': end.isoformat()}
-    if record['stage'] not in {'pending', 'prepared', 'failed', 'terminated'}:
+    if record['stage'] not in {'pending', 'prepared', 'failed', 'skipped', 'terminated'}:
         return {'outcome': 'unknown', 'message': '尚未找到唯一的新活动，原请求结果仍不确定，请查看平台后人工确认'}
     old = await ui.lookup(record['external_id'], record['name'])
     if old['status'] == 'terminated' or old['status'] == 'expired' and record.get('terminated'):
