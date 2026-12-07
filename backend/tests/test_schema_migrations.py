@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from app.db_migrate import upgrade_database
@@ -14,6 +15,31 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_prompt_stage_migration_preserves_existing_records_and_scopes_unique_names(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261206_96")
+            connection.execute(text(
+                "INSERT INTO user_template_prompts (id, company_id, user_id, template_id, name, content, created_at, updated_at) "
+                "VALUES (10, 1, 2, 3, '同名', '旧要求', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ))
+            command.upgrade(config, "head")
+            self.assertEqual(connection.execute(text(
+                "SELECT stage, content FROM user_template_prompts WHERE id=10"
+            )).one(), ("first", "旧要求"))
+            add_second = text(
+                "INSERT INTO user_template_prompts (company_id, user_id, template_id, name, content, stage, created_at, updated_at) "
+                "VALUES (1, 2, 3, '同名', '新提示词', 'second', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            connection.execute(add_second)
+            with self.assertRaises(IntegrityError):
+                connection.execute(add_second)
+            with self.assertRaisesRegex(RuntimeError, "存在二段提示词预设"):
+                command.downgrade(config, "20261206_96")
+            connection.execute(text("DELETE FROM user_template_prompts WHERE stage = 'second'"))
+            command.downgrade(config, "20261206_96")
+            self.assertEqual(connection.execute(text("SELECT content FROM user_template_prompts")).scalar_one(), "旧要求")
+
     def test_flash_sale_product_count_removal_preserves_activity_and_renewal(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)

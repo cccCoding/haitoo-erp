@@ -1,4 +1,5 @@
-"""仅专用临时MySQL库：领取竞争、唯一约束及迁移兼容。"""
+"""MySQL 领取竞争、迁移兼容及订单筛选回归。"""
+import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,8 @@ from sqlalchemy.orm import sessionmaker
 from app.models import Company,User,Role,HubAgent
 from app.hub_v5.models import *
 from app.hub_v5 import service as s
+from app.hub_v5.orders import matches_seller_sku_prefix
+from app.database import SessionLocal, engine
 from app.db_migrate import upgrade_database
 
 
@@ -85,3 +88,33 @@ class MatrixMySQLTests(unittest.TestCase):
             db.commit()
             self.assertEqual(list(db.scalars(s.environment_query(db,actor,{'executable':'ready'}))),[])
             self.assertEqual([e.id for e in db.scalars(s.environment_query(db,actor,{'executable':'blocked'}))],[self.env])
+
+
+@unittest.skipUnless(os.environ.get("HAITOO_MYSQL_MATRIX_TEST") == "1" and engine.dialect.name == "mysql",
+                     "需显式开启本机矩阵 MySQL 测试")
+class MatrixMySQLOrderFilterTests(unittest.TestCase):
+    def test_seller_sku_prefix_filters_order_rows(self):
+        samples = {
+            1: [{"seller_sku": "OTHER"}, {"seller_sku": "M01%_红-M"}],
+            2: [{"seller_sku": "XM01%_红-L"}, {"seller_sku": "M01test"}],
+            3: [{"sku_id": "M99TEST", "seller_sku": "AB/%_Z"}],
+            4: None,
+        }
+        with SessionLocal() as db:
+            db.execute(text("CREATE TEMPORARY TABLE matrix_settlement_orders (id INT PRIMARY KEY, order_items JSON)"))
+            try:
+                db.execute(text("INSERT INTO matrix_settlement_orders (id, order_items) VALUES (:id, :items)"), [
+                    {"id": identity, "items": json.dumps(items, ensure_ascii=False) if items is not None else None}
+                    for identity, items in samples.items()
+                ])
+                for prefix, expected in [("M01", [1, 2]), ("M01%_红", [1]), ("AB/%_", [3]),
+                                         ("m01", []), ("01", []), ("M99", [])]:
+                    with self.subTest(prefix=prefix):
+                        query = select(MatrixSettlementOrder.id).where(matches_seller_sku_prefix(db, prefix))
+                        self.assertEqual(db.scalars(query.order_by(MatrixSettlementOrder.id)).all(), expected)
+            finally:
+                db.execute(text("DROP TEMPORARY TABLE matrix_settlement_orders"))
+
+
+if __name__ == "__main__":
+    unittest.main()

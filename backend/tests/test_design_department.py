@@ -269,6 +269,53 @@ class DesignDepartmentTests(unittest.TestCase):
             self.assertEqual(self.request('GET','/user-template-resources',uid,
                 params={'scope':'company'}).status_code,403)
 
+    def test_second_stage_prompt_presets_are_template_scoped_and_follow_creative_permissions(self):
+        prompts = '/user-template-prompts'
+        resources = '/user-template-resources'
+        payload = {'template_id': 1, 'name': '街景', 'content': '自然光'}
+        first = self.ok(self.request('POST', prompts, 5, json=payload))
+        second = self.ok(self.request('POST', prompts, 5, json=payload | {'stage': 'second'}))
+        later = self.ok(self.request('POST', prompts, 5, json=payload | {'stage': 'second', 'name': '棚拍'}))
+        self.assertEqual((first['stage'], second['stage']), ('first', 'second'))
+        self.assertEqual(self.request('POST', prompts, 5, json=payload | {'stage': 'second'}).status_code, 400)
+        self.assertEqual(self.request('POST', prompts, 5, json=payload | {'stage': 'third'}).status_code, 422)
+        self.ok(self.request('POST', prompts, 5, json=payload | {'stage': 'second', 'template_id': 2}))
+        self.ok(self.request('POST', prompts, 8, json=payload | {'stage': 'second', 'template_id': 4}))
+
+        own = self.ok(self.request('GET', resources, 5, params={'template_id': 1}))
+        self.assertEqual([item['id'] for item in own['prompts']], [first['id']])
+        self.assertEqual([item['id'] for item in own['second_stage_prompts']], [later['id'], second['id']])
+        self.assertEqual(self.ok(self.request('GET', resources, 9))['second_stage_prompts'], [])
+        path = f"{prompts}/{second['id']}"
+        for uid in (2, 3):
+            shared = self.ok(self.request('GET', resources, uid,
+                params={'scope': 'company', 'template_id': 1}))['second_stage_prompts']
+            self.assertEqual([(item['id'], item['user_name']) for item in shared],
+                             [(later['id'], '成员5'), (second['id'], '成员5')])
+            self.assertEqual(self.request('PUT', path, uid, json={'content': '背光'}).status_code, 404)
+            self.assertEqual(self.request('DELETE', path, uid).status_code, 404)
+        designer_presets = self.ok(self.request('GET', resources, 2, params={'scope': 'company'}))['second_stage_prompts']
+        self.assertTrue(all(item['template_id'] == 1 for item in designer_presets))
+        self.assertEqual(self.request('PUT', path, 8, json={'content': '背光'}).status_code, 404)
+        self.assertEqual(self.request('PUT', path, 5, json={'stage': 'first'}).status_code, 422)
+        self.assertEqual(self.request('PUT', path, 5, json={'name': later['name']}).status_code, 400)
+        updated = self.ok(self.request('PUT', path, 5, json={'content': ' 保留印花 '}))
+        self.assertEqual((updated['content'], updated['stage']), ('保留印花', 'second'))
+        self.assertTrue(self.ok(self.request('DELETE', path, 1))['deleted'])
+        self.assertEqual([item['id'] for item in self.ok(self.request('GET', resources, 5,
+            params={'template_id': 1}))['second_stage_prompts']], [later['id']])
+
+    def test_prompt_quota_is_independent_for_each_stage(self):
+        with self.sessions.begin() as db:
+            db.add_all(UserTemplatePrompt(company_id=1, user_id=5, template_id=1, stage='second',
+                                         name=f'预设 {index}', content='自然光') for index in range(50))
+        payload = {'template_id': 1, 'name': '新增', 'content': '自然光'}
+        rejected = self.request('POST', '/user-template-prompts', 5, json=payload | {'stage': 'second'})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn('最多保存 50 条', rejected.json()['detail'])
+        self.ok(self.request('POST', '/user-template-prompts', 5, json=payload))
+        self.ok(self.request('POST', '/user-template-prompts', 5, json=payload | {'stage': 'second', 'template_id': 2}))
+
     def test_shared_white_image_tasks_keep_creator_and_source_style(self):
         from tests.image_file_helpers import index_urls
         from app.models import MaterialStyle

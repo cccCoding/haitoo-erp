@@ -15,10 +15,12 @@ from . import ai_image_storage as pending_storage
 from . import storage as formal_storage
 from .config import get_settings
 from .image_download import MAX_IMAGE_BYTES, ImageDownloadError, _download_once, decode_image, read_image_body
+from .print_fit import FIT
 
 CHUNK_BYTES = 64 * 1024
 MAX_PIXELS = 16_000_000
 CACHE_CONTROL = "public, max-age=31536000, immutable"
+INTERMEDIATE_CACHE_CONTROL = "public, max-age=300"
 
 
 class ProcessingError(Exception):
@@ -151,7 +153,9 @@ class ConversionStorage:
     def target(self, content: bytes, mime: str, kind: str, task_id: int, position: int, original_size: int) -> dict:
         digest = sha256(content).hexdigest()
         suffix = formal_storage.IMAGE_SUFFIXES[mime]
-        if self.direct:
+        if self.context.get("generation_stage") == FIT:
+            key = f"{self.context['path']}/{digest}{suffix}"
+        elif self.direct:
             key = f"review-webp/company/{self.company_id}/tasks/{task_id}/{self.context['run_id']}/{position}-{digest}{suffix}"
         else:
             key = f"images/company/{self.company_id}/{digest}{suffix}"
@@ -165,6 +169,10 @@ class ConversionStorage:
         if (info.get("ContentType") != output["mime"] or info.get("ContentLength") != output["size"]
                 or info.get("Metadata", {}).get("sha256") != output["sha256"]):
             raise ProcessingError("R2 目标图片与检查点不一致")
+        if self.context.get("generation_stage") == FIT and not self.direct:
+            if not info.get("ETag"):
+                raise ProcessingError("R2 中间图缺少对象版本")
+            return {**output, "url": self.url(output["key"]), "etag": info["ETag"]}
         if not self.direct:
             return {**output, "url": self.url(output["key"])}
         _, _, uploaded, etag = pending_storage.metadata(info, output["key"])
@@ -181,11 +189,12 @@ class ConversionStorage:
                 await self.upload.take(len(chunk))
                 yield chunk
 
+        cache_control = INTERMEDIATE_CACHE_CONTROL if self.context.get("generation_stage") == FIT else CACHE_CONTROL
         params = {"Bucket": self.bucket, "Key": output["key"], "ContentType": output["mime"],
-            "ContentLength": len(content), "CacheControl": CACHE_CONTROL,
+            "ContentLength": len(content), "CacheControl": cache_control,
             "ContentDisposition": "inline", "Metadata": {"sha256": output["sha256"]}, "IfNoneMatch": "*"}
         headers = {"Content-Type": output["mime"], "Content-Length": str(len(content)),
-            "Cache-Control": CACHE_CONTROL, "Content-Disposition": "inline",
+            "Cache-Control": cache_control, "Content-Disposition": "inline",
             "x-amz-meta-sha256": output["sha256"], "If-None-Match": "*"}
         signed_url = self.client.generate_presigned_url("put_object", Params=params, ExpiresIn=600)
         try:

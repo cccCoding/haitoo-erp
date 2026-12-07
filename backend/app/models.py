@@ -2,7 +2,7 @@ import enum
 from decimal import Decimal
 from datetime import date, datetime
 from uuid import uuid4
-from sqlalchemy import Boolean, Date, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME, MEDIUMBLOB
 from sqlalchemy.orm import Mapped, mapped_column
 from .supply_title_rules import MAXIMUM as SUPPLY_TITLE_MAXIMUM
@@ -343,16 +343,18 @@ class UserTemplateWhiteImage(Base):
 
 
 class UserTemplatePrompt(Base):
-    """员工针对产品模板保存的印花贴合创作要求。"""
+    """员工针对产品模板保存的一段或二段创作提示词。"""
     __tablename__ = "user_template_prompts"
     __table_args__ = (
-        UniqueConstraint("user_id", "template_id", "name", name="uq_user_template_prompt_name"),
+        UniqueConstraint("user_id", "template_id", "stage", "name", name="uq_user_template_prompt_stage_name"),
+        CheckConstraint("stage IN ('first', 'second')", name="ck_user_template_prompt_stage"),
         Index("ix_user_template_prompts_owner_template", "user_id", "template_id"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(index=True)
     user_id: Mapped[int] = mapped_column(index=True)
     template_id: Mapped[int] = mapped_column(index=True)
+    stage: Mapped[str] = mapped_column(String(6), server_default="first")
     name: Mapped[str] = mapped_column(String(80))
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -400,17 +402,22 @@ class PodTask(Base):
 
 
 class MaterialStyle(Base):
-    """由白底图产生的永久风格；来源删除后仍保留，不设置级联外键。"""
+    """由白底图及可选参考图组合产生的永久风格。"""
     __tablename__ = "material_styles"
     __table_args__ = (
-        UniqueConstraint("source_white_image_id", name="uq_material_styles_white_image"),
+        UniqueConstraint("source_white_image_id", "model_file_id", "background_file_id", "pose_file_id",
+                         name="uq_material_styles_sources"),
         Index("ix_material_styles_company_template", "company_id", "template_id"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column()
     template_id: Mapped[int] = mapped_column()
     source_white_image_id: Mapped[int] = mapped_column()
-    name: Mapped[str] = mapped_column(String(80))
+    model_file_id: Mapped[int] = mapped_column(server_default="0")
+    background_file_id: Mapped[int] = mapped_column(server_default="0")
+    pose_file_id: Mapped[int] = mapped_column(server_default="0")
+    reference_names: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    name: Mapped[str] = mapped_column(String(900))
     created_by: Mapped[int] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -12,6 +12,7 @@ from .database import get_db
 from .image_download import MAX_IMAGE_BYTES
 from .image_files import finish_upload
 from .models import Company, CreativeMaterialFolder, CreativeMaterialImage, ImageFile, Role, User
+from .print_fit import REFERENCE_LIBRARIES
 from .security import require_roles
 from .supply_common import lock_company, timestamp
 
@@ -23,6 +24,32 @@ CREATIVE_EMPLOYEE_ROLES = (Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DE
 MaterialRoles = require_roles(Role.COMPANY_ADMIN, *CREATIVE_EMPLOYEE_ROLES)
 MAX_IMAGE_PAGE_SIZE = 1000
 CreativeLibrary = Literal["materials", "models", "backgrounds", "poses"]
+
+
+def print_fit_reference_snapshot(db, company_id, second_stage):
+    selections = [(library, label, identity) for field, library, label in REFERENCE_LIBRARIES
+                  if (identity := getattr(second_stage, field)) is not None]
+    rows = db.execute(
+        select(CreativeMaterialImage.id, CreativeMaterialImage.name, CreativeMaterialImage.image_file_id,
+               ImageFile.url, CreativeMaterialFolder.library)
+        .select_from(CreativeMaterialImage)
+        .join(CreativeMaterialFolder, and_(CreativeMaterialFolder.id == CreativeMaterialImage.folder_id,
+                                          CreativeMaterialFolder.company_id == company_id,
+                                          CreativeMaterialFolder.depth == 2))
+        .join(ImageFile, and_(ImageFile.id == CreativeMaterialImage.image_file_id, ImageFile.company_id == company_id))
+        .where(CreativeMaterialImage.company_id == company_id,
+               CreativeMaterialImage.id.in_([identity for _, _, identity in selections]))
+    )
+    images = {(row.library, row.id): row for row in rows}
+    references = []
+    style_references = {}
+    for library, label, identity in selections:
+        row = images.get((library, identity))
+        if not row or not row.url:
+            raise HTTPException(400, f"所选{label}参考图已不可用，请重新选择")
+        references.append({"library": library, "id": identity, "name": row.name, "url": row.url})
+        style_references[library] = (row.image_file_id, row.name)
+    return {"prompt": second_stage.prompt, "references": references}, style_references
 
 
 def library_depth(library: CreativeLibrary) -> int:

@@ -115,6 +115,122 @@ class TaskJobTests(unittest.TestCase):
         self.assertEqual([len(task.parameters["print_urls"]) for task in tasks], [2, 2, 1])
         self.assertTrue(all(task.status == TaskStatus.QUEUED for task in tasks))
 
+    def test_two_stage_creation_validates_library_and_company_and_snapshots_each_reference(self):
+        from itertools import combinations
+        from pydantic import ValidationError
+        from app.models import CreativeMaterialFolder, CreativeMaterialImage, MaterialStyle
+        from tests.image_file_helpers import index_urls
+
+        prints = [f"https://img.example/print-{position}.png" for position in range(2)]
+        with self.session_factory() as db:
+            db.add(Company(id=2, name="Other company"))
+            user = db.get(User, 1)
+            index_urls(db, 1, [db.get(UserTemplateWhiteImage, 1).image_url, *prints])
+            images = []
+            for company, library in ((1, "models"), (1, "backgrounds"), (1, "poses"), (2, "models")):
+                folder = CreativeMaterialFolder(company_id=company, library=library, depth=2, name=library)
+                db.add(folder)
+                db.flush()
+                file = index_urls(db, company, [f"https://img.example/{company}/{library}.png"])[0]
+                image = CreativeMaterialImage(company_id=company, folder_id=folder.id, image_file_id=file.id,
+                                              name=f"{library} reference", created_by=2)
+                db.add(image)
+                db.flush()
+                images.append(image)
+            model, background, pose, foreign = images
+            payload = dict(template_id=1, white_image_id=1, creative_requirement="贴合印花", print_urls=prints)
+            for invalid in ({"prompt": "  ", "model_image_id": model.id}, {"prompt": "无参考图"}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                    PodTaskCreate(**payload, second_stage=invalid)
+            for invalid_id in (background.id, foreign.id, 99999):
+                task = PodTaskCreate(**payload, second_stage={"prompt": "街拍", "model_image_id": invalid_id})
+                with self.subTest(invalid_id=invalid_id), self.assertRaisesRegex(HTTPException, "人模参考图已不可用"):
+                    main.create_task(task, user=user, db=db)
+            self.assertEqual(db.scalar(select(func.count(PodTask.id))), 0)
+            self.assertEqual(db.scalar(select(func.count(MaterialStyle.id))), 0)
+            references = {"model_image_id": model.id, "background_image_id": background.id, "pose_image_id": pose.id}
+            class_ids = set()
+            for size in (1, 2, 3):
+                for selected in combinations(references.items(), size):
+                    with self.subTest(selected=selected):
+                        result = main.create_task(PodTaskCreate(**payload, second_stage={"prompt": "场景", **dict(selected)}),
+                                                  user=user, db=db)
+                        style = result["material_style"]
+                        self.assertTrue(style["created"])
+                        self.assertNotIn(style["id"], class_ids)
+                        self.assertEqual({item["parameters"]["style_id"] for item in result["items"]}, {style["id"]})
+                        class_ids.add(style["id"])
+            first_stage = main.create_task(PodTaskCreate(**payload), user=user, db=db)
+            self.assertNotIn(first_stage["material_style"]["id"], class_ids)
+            self.assertEqual(first_stage["material_style"]["name"], "Front")
+            single = main.create_task(PodTaskCreate(**payload, second_stage={
+                "prompt": "背景", "background_image_id": background.id,
+            }), user=user, db=db)
+            self.assertEqual([ref["library"] for ref in single["items"][0]["parameters"]["second_stage"]["references"]],
+                             ["backgrounds"])
+            preset = main.create_user_template_prompt(UserTemplatePromptCreate(
+                template_id=1, stage="second", name="街拍", content="街拍效果",
+            ), user=user, db=db)
+            response = main.create_task(PodTaskCreate(**payload, second_stage={
+                "prompt": f"  {preset['content']}  ", "model_image_id": model.id, "background_image_id": background.id,
+                "pose_image_id": pose.id,
+            }), user=user, db=db)
+            self.assertFalse(response["material_style"]["created"])
+            self.assertEqual(response["material_style"]["name"], "Front - models reference - backgrounds reference - poses reference")
+            main.delete_user_template_prompt(preset["id"], user=user, db=db)
+            db.delete(model)
+            db.commit()
+            with self.assertRaisesRegex(HTTPException, "人模参考图已不可用"):
+                main.create_task(PodTaskCreate(**payload, second_stage={"prompt": "场景", **references}), user=user, db=db)
+            self.assertEqual(response["total"], len(prints))
+            for created, print_url in zip(response["items"], prints, strict=True):
+                task = db.get(PodTask, created["id"])
+                self.assertEqual(task.parameters["print_urls"], [print_url])
+                snapshot = task.parameters["second_stage"]
+                self.assertEqual(snapshot["prompt"], "街拍效果")
+                self.assertEqual([ref["library"] for ref in snapshot["references"]], ["models", "backgrounds", "poses"])
+                self.assertEqual(snapshot["references"][0]["url"], "https://img.example/1/models.png")
+                summary = main.serialize_task_view(task, user.name, "M05L", user, include_details=False)
+                self.assertEqual(summary["generation_stage"], "fit")
+                self.assertNotIn("second_stage", summary["parameters"])
+                task.status = TaskStatus.FAILED
+                db.commit()
+                retried = main.retry_task(task.id, user=user, db=db)
+                self.assertEqual(retried["parameters"]["second_stage"], snapshot)
+                self.assertEqual(retried["parameters"]["style_id"], response["material_style"]["id"])
+
+    def test_failed_task_insert_rolls_back_new_combination(self):
+        from sqlalchemy import event
+        from app.models import CreativeMaterialFolder, CreativeMaterialImage, MaterialStyle
+        from tests.image_file_helpers import index_urls
+
+        with self.session_factory() as db:
+            files = index_urls(db, 1, [db.get(UserTemplateWhiteImage, 1).image_url,
+                                       "https://img.example/print.png", "https://img.example/pose.png"])
+            folder = CreativeMaterialFolder(company_id=1, library="poses", depth=2, name="Poses")
+            db.add(folder)
+            db.flush()
+            pose = CreativeMaterialImage(company_id=1, folder_id=folder.id, image_file_id=files[2].id,
+                                         name="Pose", created_by=1)
+            db.add(pose)
+            db.flush()
+            payload = PodTaskCreate(template_id=1, white_image_id=1, creative_requirement="贴合",
+                                    print_urls=[files[1].url], second_stage={"prompt": "街拍", "pose_image_id": pose.id})
+            db.commit()
+
+        def fail_task_insert(_mapper, _connection, _task):
+            raise RuntimeError("模拟任务写入失败")
+
+        event.listen(PodTask, "before_insert", fail_task_insert)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "模拟任务写入失败"), self.session_factory() as db:
+                main.create_task(payload, user=db.get(User, 1), db=db)
+        finally:
+            event.remove(PodTask, "before_insert", fail_task_insert)
+        with self.session_factory() as db:
+            self.assertEqual(db.scalar(select(func.count(MaterialStyle.id))), 0)
+            self.assertEqual(db.scalar(select(func.count(PodTask.id))), 0)
+
     def test_creative_inputs_accept_registered_content_urls_and_reject_unregistered_or_foreign(self):
         from tests.image_file_helpers import index_urls
         url = "https://img.example/images/company/1/saved.png"

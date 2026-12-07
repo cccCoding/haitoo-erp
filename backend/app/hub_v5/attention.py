@@ -112,7 +112,8 @@ def context(db, actor, item, run, row):
             actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
         if safe: actions.append({'action': 'end', 'label': '取消' if unstarted else '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
     manual = []
-    if editable and not pending and not unstarted:
+    # 人工确认可以在只读检查期间保存，decide 会在同一事务中使检查失效。
+    if editable and not unstarted:
         if row:
             manual = [{'action': 'completed', 'label': '已完成续期'}]
             if not row.new_activity_id:

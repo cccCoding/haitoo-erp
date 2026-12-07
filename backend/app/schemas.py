@@ -141,6 +141,21 @@ class TemplateGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+class PrintFitSecondStage(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=1000)
+    model_image_id: PositiveInt | None = None
+    background_image_id: PositiveInt | None = None
+    pose_image_id: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def require_reference(self):
+        if not (self.model_image_id or self.background_image_id or self.pose_image_id):
+            raise ValueError("请选择至少一张第二段参考图")
+        return self
+
+
 class PodTaskCreate(BaseModel):
     template_id: int
     white_image_id: int
@@ -154,6 +169,7 @@ class PodTaskCreate(BaseModel):
     creative_task_id: PositiveInt | None = None
     creative_material_image_ids: list[PositiveInt] = Field(default_factory=list, max_length=500)
     creative_requirement: str = Field(min_length=1, max_length=1000)
+    second_stage: PrintFitSecondStage | None = None
 
 
 class UserTemplateWhiteImageCreate(BaseModel):
@@ -187,6 +203,7 @@ class UserTemplateWhiteImageUpdate(BaseModel):
 class UserTemplatePromptCreate(BaseModel):
     template_id: int
     user_id: int | None = None
+    stage: Literal["first", "second"] = "first"
     name: str = Field(min_length=1, max_length=80)
     content: str = Field(min_length=1, max_length=1000)
 
@@ -200,6 +217,7 @@ class UserTemplatePromptCreate(BaseModel):
 
 
 class UserTemplatePromptUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=80)
     content: str | None = Field(default=None, min_length=1, max_length=1000)
 
@@ -207,7 +225,7 @@ class UserTemplatePromptUpdate(BaseModel):
     @classmethod
     def normalize_text(cls, value: str | None) -> str | None:
         if value is None:
-            return value
+            raise ValueError("名称和创作要求不能为空")
         value = value.strip()
         if not value:
             raise ValueError("名称和创作要求不能为空")

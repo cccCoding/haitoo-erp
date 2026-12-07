@@ -31,7 +31,8 @@ type SyncItem = (typeof syncOptions)[number]['kind']
 const syncPaths = {orders:'orders/sync', settlements:'settlements/sync', both:'orders/sync-all'} as const
 type SyncKind = keyof typeof syncPaths
 type ImportKind = '' | 'orders' | 'settlements'
-type OrderFilters = {start:string; end:string; order_number?:string; order_statuses?:string[]}
+type SettlementStatus = 'settled' | 'no_record'
+type OrderFilters = {start:string; end:string; order_number?:string; seller_sku_prefix?:string; order_statuses?:string[]; settlement_status?:SettlementStatus}
 type OrderDay = {date:string; count:number|null}
 
 const props = defineProps<{token:string; installUuid?:string; readOnly?:boolean; environment:{id:number; name:string}}>()
@@ -53,8 +54,10 @@ const selectedSite = ref<'MY'|''>(''), selectedShopType = ref<ShopType|''>(''), 
 const file = ref<File|null>(null), sheets = ref<string[]>([]), sheet = ref('')
 const defaultRange = financeRangePreset('last30')
 const start = ref(defaultRange.start), end = ref(defaultRange.end), orderNumber = ref('')
+const sellerSkuPrefix = ref('')
 const filters = ref<OrderFilters>(defaultRange)
 const selectedStatuses = ref<string[]>([]), availableStatuses = ref<string[]>([])
+const selectedSettlementStatus = ref<SettlementStatus | ''>('')
 const statusDetails = ref<HTMLDetailsElement|null>(null)
 const statusLoading = ref(false), statusError = ref('')
 const statusOptions = computed(() => [...new Set([...availableStatuses.value, ...selectedStatuses.value])])
@@ -112,6 +115,7 @@ const importConfig = computed(() => importKind.value === 'orders'
 let disposed = false, request = 0
 const pendingSync:Partial<Record<SyncKind,{key:string; previousRun?:number}>> = {}
 let timer:ReturnType<typeof setInterval> | undefined
+let skuSearchTimer:ReturnType<typeof setTimeout> | undefined
 
 function syncRun(kind:SyncKind, current:OrderList|null) {
   if (kind === 'orders') return current?.sync
@@ -195,13 +199,26 @@ function changePage(next:number) {
 
 function applyFilters() {
   if (loading.value || dateError.value) return
+  clearTimeout(skuSearchTimer)
   filters.value = {
     start:start.value, end:end.value, order_number:orderNumber.value.trim() || undefined,
+    seller_sku_prefix:sellerSkuPrefix.value.trim() || undefined,
     order_statuses:[...selectedStatuses.value],
+    settlement_status:selectedSettlementStatus.value || undefined,
   }
   closeStatusFilter()
   changePage(1)
 }
+
+watch(sellerSkuPrefix, value => {
+  clearTimeout(skuSearchTimer)
+  const prefix = value.trim() || undefined
+  if (prefix === filters.value.seller_sku_prefix) return
+  skuSearchTimer = setTimeout(() => {
+    filters.value = {...filters.value, seller_sku_prefix:prefix}
+    changePage(1)
+  }, 300)
+})
 
 async function loadStatuses() {
   if (statusLoading.value) return
@@ -370,6 +387,7 @@ onUnmounted(() => {
   trendRequest?.abort()
   document.removeEventListener('pointerdown', closeStatusFilterOutside)
   if (timer) clearInterval(timer)
+  clearTimeout(skuSearchTimer)
 })
 </script>
 
@@ -410,9 +428,13 @@ onUnmounted(() => {
     <div :id="dateLayer"></div>
     <div class="mx-shop-toolbar order-toolbar">
       <form class="order-filters" aria-label="订单筛选" @submit.prevent="applyFilters">
-        <label class="order-number-filter">
+        <label class="order-text-filter">
           <span>订单 ID</span>
           <input v-model="orderNumber" type="search" placeholder="请输入订单 ID" maxlength="120" autocomplete="off">
+        </label>
+        <label class="order-text-filter">
+          <span>卖家 SKU</span>
+          <input v-model="sellerSkuPrefix" type="search" placeholder="输入卖家 SKU 前缀" maxlength="255" autocomplete="off">
         </label>
         <div class="order-status-filter">
           <span>订单状态</span>
@@ -430,6 +452,14 @@ onUnmounted(() => {
             </div>
           </details>
         </div>
+        <label class="order-status-filter">
+          <span>结算状态</span>
+          <select v-model="selectedSettlementStatus">
+            <option value="">全部状态</option>
+            <option value="settled">已结算</option>
+            <option value="no_record">无结算记录</option>
+          </select>
+        </label>
         <div class="order-date">
           <FinanceDateRangePicker v-model:start="start" v-model:end="end" :clearable="false" :teleport-to="'#'+dateLayer"/>
         </div>
@@ -462,23 +492,27 @@ onUnmounted(() => {
 
     <div ref="scroll" class="mx-shop-table order-table" :aria-busy="loading">
       <table>
-        <thead><tr><th scope="col">订单 ID</th><th scope="col">创建时间</th><th scope="col">卖家 SKU</th><th scope="col" class="number-cell">数量</th><th scope="col">订单状态</th><th scope="col" class="number-cell">结算金额</th><th scope="col">操作</th></tr></thead>
+        <thead><tr><th scope="col">订单 ID</th><th scope="col">创建时间</th><th scope="col">卖家 SKU</th><th scope="col" class="number-cell">数量</th><th scope="col">订单状态</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th><th scope="col">操作</th></tr></thead>
         <tbody>
-          <tr v-if="!data?.orders.length"><td colspan="7" class="order-empty">
+          <tr v-if="loading || loadingError || !data?.orders.length"><td colspan="8" class="order-empty">
             <span v-if="loading" role="status">正在读取订单…</span>
-            <span v-else-if="!loadingError">{{filters.order_statuses?.length ? '未找到符合条件的订单' : filters.order_number ? '所选日期范围内未找到该订单' : '所选日期范围内暂无订单'}}</span>
+            <template v-else-if="!loadingError">
+              <span v-if="filters.seller_sku_prefix">当前筛选条件下未找到以「{{filters.seller_sku_prefix}}」开头的卖家 SKU。<template v-if="/[O0]/.test(filters.seller_sku_prefix)">请核对字母 O 和数字 0。</template></span>
+              <span v-else>{{filters.order_statuses?.length || filters.settlement_status ? '未找到符合条件的订单' : filters.order_number ? '所选日期范围内未找到该订单' : '所选日期范围内暂无订单'}}</span>
+            </template>
           </td></tr>
-          <template v-for="order in data?.orders" :key="order.id">
+          <template v-else v-for="order in data.orders" :key="order.id">
             <tr :class="{'order-expanded':expanded === order.id}">
               <td class="order-id">{{order.order_number}}</td><td>{{order.created_at ? matrixTime(order.created_at) : '—'}}</td>
               <td><div v-for="sku in order.items" :key="sku.seller_sku">{{sku.seller_sku || '—'}}</div><span v-if="!order.items">—</span></td>
               <td class="number-cell"><div v-for="sku in order.items" :key="sku.seller_sku">{{sku.quantity}}</div><span v-if="!order.items">—</span></td>
               <td><span v-if="order.order_status" class="order-pill" :data-tone="orderTone(order.order_status)">{{order.order_status}}</span><span v-else>—</span></td>
+              <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.revenue)}}</div><span v-if="!order.totals.length">—</span></td>
               <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.settlement)}}</div><span v-if="!order.totals.length">—</span></td>
               <td><button v-if="order.statements.length" class="order-link" type="button" :aria-expanded="expanded === order.id" :aria-label="`${expanded === order.id ? '收起' : '展开'}订单 ${order.order_number} 的结算明细`" @click="expanded = expanded === order.id ? null : order.id">{{expanded === order.id ? '收起' : '结算明细'}}</button><span v-else>—</span></td>
             </tr>
             <tr v-if="expanded === order.id">
-              <td colspan="7" class="order-details">
+              <td colspan="8" class="order-details">
                 <section v-for="statement in order.statements" :key="`${statement.statement_number}-${statement.settled_on}`">
                   <div class="order-statement-header">
                     <h3 v-if="statement.statement_number !== null">结算单 {{statement.statement_number}} <span>{{statement.settled_on}}</span></h3>
@@ -578,10 +612,12 @@ onUnmounted(() => {
 .order-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-left:auto}
 .order-toolbar{align-items:flex-end}
 .order-filters{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
-.order-number-filter{display:grid;gap:5px;width:184px;max-width:100%;margin:0;color:var(--erp-text-secondary);font-size:12px}
-.order-number-filter input{width:100%;min-width:0;height:34px;margin:0;padding:6px 12px;border:1px solid #dfe3ef;border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
-.order-number-filter input:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
-.order-status-filter{display:grid;gap:5px;width:164px;max-width:100%;min-width:0;color:var(--erp-text-secondary);font-size:12px}
+.order-text-filter{display:grid;gap:5px;width:184px;max-width:100%;margin:0;color:var(--erp-text-secondary);font-size:12px}
+.order-text-filter input{width:100%;min-width:0;height:34px;margin:0;padding:6px 12px;border:1px solid #dfe3ef;border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
+.order-text-filter input:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
+.order-status-filter{display:grid;gap:5px;width:164px;max-width:100%;min-width:0;margin:0;color:var(--erp-text-secondary);font-size:12px}
+.order-status-filter select{width:100%;min-width:0;height:34px;margin:0;padding:6px 10px;border:1px solid var(--erp-control-border);border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
+.order-status-filter select:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
 .order-status-filter details{position:relative;min-width:0}
 .order-status-filter summary{display:block;position:relative;height:34px;padding:6px 26px 6px 10px;border:1px solid var(--erp-control-border);border-radius:6px;background:var(--erp-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .order-status-filter summary::-webkit-details-marker{display:none}
@@ -683,7 +719,7 @@ onUnmounted(() => {
 }
 @media(max-width:520px){
   .order-filters{display:grid;grid-template-columns:minmax(0,1fr) auto}
-  .order-number-filter,.order-status-filter{grid-column:1 / -1}
+  .order-text-filter,.order-status-filter{grid-column:1 / -1}
   .order-sync-header,.order-sync-form{padding-inline:16px}
 }
 </style>

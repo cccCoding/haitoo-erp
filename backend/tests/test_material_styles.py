@@ -6,8 +6,8 @@ from alembic import command
 from sqlalchemy import create_engine, event, inspect, select, text
 from app import main
 from app.image_files import file_ticket
-from app.models import (AIProviderSetting, MaterialAsset, MaterialStyle, PodTask, ProductTemplate,
-    TaskStatus, User, UserAIProviderCredential, UserTemplatePrompt, UserTemplateWhiteImage)
+from app.models import (AIProviderSetting, CreativeMaterialFolder, CreativeMaterialImage, MaterialAsset, MaterialStyle,
+    PodTask, ProductTemplate, Role, TaskStatus, User, UserAIProviderCredential, UserTemplatePrompt, UserTemplateWhiteImage)
 from app.schema_version import alembic_config
 from tests.image_file_helpers import index_urls
 from tests.test_supply_catalog import SupplyFixture
@@ -305,8 +305,118 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
             for item in result['items']:
                 self.assertEqual(db.get(PodTask,item['id']).parameters['style_id'],self.style_id)
 
+    def test_combination_reuse_source_status_rename_and_material_adoption(self):
+        with self.sessions() as db:
+            db.get(User, 3).role = Role.DESIGN_LEADER
+            db.add(AIProviderSetting(provider='grsai', display_name='Grsai', model='nano',
+                credential_provider='grsai', enabled=True, is_default=True))
+            for uid in (2, 3):
+                db.add(UserAIProviderCredential(company_id=1, user_id=uid, provider='grsai', secret_encrypted='unused'))
+            files = index_urls(db, 1, self.urls[1:3])
+            for identity, library in enumerate(('models', 'models', 'poses', 'models'), 1):
+                db.add(CreativeMaterialFolder(id=identity, company_id=1, library=library, depth=2, name=f'目录{identity}'))
+            db.flush()
+            for identity, name in enumerate(('女模 A', '另一目录的名称', '同文件在姿势库', '不同人模'), 1):
+                db.add(CreativeMaterialImage(id=identity, company_id=1, folder_id=identity,
+                    image_file_id=files[1 if identity == 4 else 0].id, name=name, created_by=2))
+            db.commit()
+
+        def submit(uid, model_id, *, white_id=None, ok=True):
+            response = self.request('POST', '/tasks', uid=uid, json={
+                'template_id': 1, 'white_image_id': white_id or self.white['id'],
+                'creative_requirement': '印花贴合', 'print_urls': [self.urls[3]],
+                'second_stage': {'prompt': f'提示词 {uid}', 'model_image_id': model_id},
+            })
+            self.assertEqual(response.status_code, 200 if ok else 400, response.text)
+            return response.json()
+
+        first = submit(2, 1)
+        style_id = first['material_style']['id']
+        task_id = first['items'][0]['id']
+        self.assertEqual(first['material_style'], {'id': style_id, 'name': '正面 - 女模 A', 'created': True})
+        self.assertEqual(submit(3, 2)['material_style'], {'id': style_id, 'name': '正面 - 女模 A', 'created': False})
+        self.assertNotEqual(submit(2, 4)['material_style']['id'], style_id)
+        another_white = self.create_white(name='另一张白底图')
+        self.assertNotEqual(submit(2, 2, white_id=another_white['id'])['material_style']['id'], style_id)
+        self.assertNotIn(style_id, [style['id'] for style in self.styles(uid=5)])
+
+        def style_view():
+            return next(style for style in self.styles(uid=3) if style['id'] == style_id)
+
+        self.assertEqual((style_view()['kind'], style_view()['created_by'], style_view()['white_image_url']),
+                         ('combination', 2, None))
+        self.assertEqual(style_view()['references'], [{'library': 'models', 'name': '女模 A', 'source_exists': True}])
+        image_delete = '/creative-materials/images/batch-delete?library=models'
+        self.assertEqual(self.request('POST', image_delete, uid=2, json={'image_ids': [1]}).status_code, 200)
+        self.assertTrue(style_view()['references'][0]['source_exists'])
+        submit(2, 1, ok=False)
+        self.assertEqual(self.request('POST', image_delete, uid=2, json={'image_ids': [2]}).status_code, 200)
+        self.assertFalse(style_view()['references'][0]['source_exists'])
+
+        white_path = f"/user-template-white-images/{self.white['id']}"
+        self.assertEqual(self.request('PUT', white_path, uid=2, json={'name': '新名称'}).status_code, 200)
+        self.assertEqual(self.styles(search='新名称 - 女模')[0]['id'], style_id)
+        self.assertEqual(next(style['id'] for style in self.styles(search='新名称') if style['kind'] == 'white_image'),
+                         self.style_id)
+        self.assertEqual(self.request('DELETE', white_path, uid=2).status_code, 200)
+        self.assertFalse(style_view()['source_exists'])
+
+        with self.sessions.begin() as db:
+            task = db.get(PodTask, task_id)
+            task.status = TaskStatus.AWAITING_SELECTION
+            task.result_urls = [self.urls[4]]
+        response = self.request('POST', f'/tasks/{task_id}/claim-materials', uid=2,
+            json={'request_key': 'combo-adopt-test', 'result_urls': [self.urls[4]]})
+        self.assertEqual(response.status_code, 200, response.text)
+        asset_id = response.json()['items'][0]['asset_id']
+        with self.sessions() as db:
+            self.assertEqual(db.get(MaterialAsset, asset_id).style_id, style_id)
+        self.assertEqual(style_view()['material_count'], 1)
+        detail = self.request('GET', f'/tasks/{task_id}', uid=1).json()
+        self.assertEqual(detail['material_style'], {'id': style_id, 'name': '新名称 - 女模 A'})
+        self.assertEqual(detail['parameters']['second_stage']['references'][0]['name'], '女模 A')
+        with self.sessions() as db:
+            sku = db.get(MaterialAsset, asset_id).sku
+        private_detail = self.request('GET', f'/tasks/{task_id}', uid=3, params={'sku_query': sku})
+        self.assertEqual(private_detail.status_code, 200, private_detail.text)
+        self.assertNotIn('material_style', private_detail.json())
+        self.assertEqual(self.set_style([1], style_id).status_code, 200)
+
 
 class MaterialStyleMigrationTests(unittest.TestCase):
+    def test_combination_migration_preserves_existing_ids_and_enforces_same_slot_uniqueness(self):
+        from sqlalchemy.exc import IntegrityError
+        engine = create_engine('sqlite://')
+        self.addCleanup(engine.dispose)
+        with engine.begin() as db:
+            config = alembic_config(db)
+            command.upgrade(config, '20261208_97')
+            db.execute(text("""INSERT INTO material_styles
+                (id, company_id, template_id, source_white_image_id, name, created_by, created_at, updated_at)
+                VALUES (10, 1, 1, 2, 'Front', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""))
+            db.execute(PodTask.__table__.insert().values(id=11, company_id=1, template_id=1, created_by=1,
+                parameters={'style_id': 10, 'second_stage': {'prompt': '旧任务'}}))
+            db.execute(MaterialAsset.__table__.insert().values(id=12, company_id=1, template_id=1, claimed_by=1,
+                url='https://img.example/sku.png', name='SKU', style_id=10, source_task_id=11))
+            command.upgrade(config, 'head')
+            self.assertEqual(db.execute(text("""SELECT name, model_file_id, background_file_id, pose_file_id
+                FROM material_styles WHERE id=10""")).one(), ('Front', 0, 0, 0))
+            self.assertEqual(db.scalar(text('SELECT style_id FROM material_assets WHERE id=12')), 10)
+            self.assertEqual(json.loads(db.scalar(text('SELECT parameters FROM pod_tasks WHERE id=11')))['style_id'], 10)
+
+            insert = text("""INSERT INTO material_styles (company_id, template_id, source_white_image_id,
+                model_file_id, pose_file_id, name, created_by, created_at, updated_at)
+                VALUES (1, 1, 2, :model, :pose, :name, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""")
+            db.execute(insert, {'model': 40, 'pose': 0, 'name': '正面 - ' + '人' * 255})
+            db.execute(insert, {'model': 0, 'pose': 40, 'name': '侧身'})
+            with self.assertRaises(IntegrityError):
+                db.execute(insert, {'model': 40, 'pose': 0, 'name': '其它名称也不能重复'})
+            with self.assertRaisesRegex(RuntimeError, '存在二段组合分类'):
+                command.downgrade(config, '20261208_97')
+            db.execute(text('DELETE FROM material_styles WHERE id <> 10'))
+            command.downgrade(config, '20261208_97')
+            self.assertEqual(db.scalar(text('SELECT name FROM material_styles WHERE id=10')), 'Front')
+
     def test_soft_delete_migration_preserves_sources_and_style_assignments(self):
         engine=create_engine('sqlite://'); self.addCleanup(engine.dispose)
         with engine.begin() as db:

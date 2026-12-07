@@ -527,6 +527,47 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET', orders_url, params={'order_statuses':'完成'}).json()['total'], 0)
         self.assertEqual(self.request('GET', scope + '/settlements').json()['total'], 1)
 
+    def test_order_settlement_status_and_seller_sku_prefix_filters(self):
+        path = f'/hub-v5/environments/{self.env}'
+        data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+                '10001,22/11/2026 01:00:00,OTHER,1,已发货\n'
+                '10001,22/11/2026 01:00:00,AB%_红-M,1,已发货\n'
+                '10002,23/11/2026 01:00:00,AB12-L,1,已取消\n'
+                '10003,24/11/2026 01:00:00,XAB%_红-L,1,已发货\n')
+        reports = {
+            'cross_border': [['2026/11/25', 's1', 'MYR', '订单', number, 'sku', amount, amount]
+                             for number, amount in [('10001', '35.99'), ('10002', '0')]],
+            'local': [[number, '订单', '2026/11/22', '2026/11/25', 'MYR', amount, amount]
+                      for number, amount in [('10001', '35.99'), ('10002', '0')]],
+        }
+
+        def search(**filters):
+            response = self.request('GET', path + '/orders', params=filters)
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            return result['total'], [row['order_number'] for row in result['orders']]
+
+        for shop_type, rows in reports.items():
+            with self.subTest(shop_type=shop_type):
+                with self.sessions() as db:
+                    db.get(MatrixEnvironment, self.env).shop_type = shop_type
+                    db.commit()
+                response = self.request('POST', path + '/orders/import', files={'file': ('orders.csv', data.encode())})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(search(settlement_status='no_record')[0], 3)
+                response = self.request('POST', path + '/settlements/import', files=self.settlement_report(rows, shop_type=shop_type))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(search(), (3, ['10003', '10002', '10001']))
+                self.assertEqual(search(settlement_status='settled', page_size=1), (2, ['10002']))
+                self.assertEqual(search(settlement_status='settled', page_size=1, page=2), (2, ['10001']))
+                self.assertEqual(search(settlement_status='no_record'), (1, ['10003']))
+                self.assertEqual(search(seller_sku_prefix=' AB%_红 '), (1, ['10001']))
+                self.assertEqual(search(seller_sku_prefix='ab12'), (0, []))
+                self.assertEqual(search(seller_sku_prefix='红-M'), (0, []))
+                self.assertEqual(search(seller_sku_prefix='AB', settlement_status='settled', order_statuses=['已发货'],
+                                        start='2026-11-22', end='2026-11-22'), (1, ['10001']))
+        self.assertEqual(self.request('GET', path + '/orders', params={'settlement_status': 'invalid'}).status_code, 422)
+
     def test_combined_report_sync_requires_orders_and_preserves_partial_results(self):
         from app.hub_v5.schemas import REPORTS_TASK
         from app.hub_v5.settlements import bounds

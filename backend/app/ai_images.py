@@ -17,6 +17,7 @@ from .config import get_settings
 from .database import SessionLocal, get_db
 from .models import (AIImageCandidate, AIImagePreparation, AIImagePreparationItem,
     Company, ImageFile, PodTask, Role, TaskStatus, User)
+from .print_fit import FIT, generation_stage, intermediate_path, is_intermediate_url
 from .security import current_creative_user, require_roles
 
 router = APIRouter()
@@ -45,8 +46,8 @@ def check_access(db, candidate, user):
 def freeze_storage_context(db, task):
     task = db.scalar(select(PodTask).where(PodTask.id == task.id).with_for_update()
         .execution_options(populate_existing=True))
-    if task.storage_context is not None and not task.storage_context.get("regenerate"):
-        context = dict(task.storage_context)
+    if task.status != TaskStatus.QUEUED or (task.storage_context is not None and not task.storage_context.get("regenerate")):
+        context = dict(task.storage_context or {})
         db.commit()
         return context
     settings = get_settings()
@@ -54,12 +55,20 @@ def freeze_storage_context(db, task):
     mode = owner.grsai_storage_mode if owner else "legacy"
     oss_id = owner.grsai_storage_id if mode == "custom" else company.grsai_storage_id if company and mode == "inherit" else None
     context = {"mode": "legacy", "run_id": uuid4().hex}
+    stage = generation_stage(task)
+    if stage:
+        previous = task.storage_context or {}
+        context.update(generation_stage=stage, unique_submission=True, fit_restarts=previous.get("fit_restarts", 0))
+        if intermediate := previous.get("intermediate"):
+            context["intermediate"] = intermediate
     if (task.storage_context or {}).get("regenerate"):
         context["unique_submission"] = True
+    if stage == FIT:
+        context["path"] = intermediate_path(task.company_id, task.id, context["run_id"])
     if getattr(settings, "grsai_direct_storage_enabled", False) and oss_id:
         _, bucket, _, base, _ = storage.configuration(settings)
         context.update(mode="direct", oss_id=oss_id, bucket=bucket, public_base_url=base,
-            path=f"pending/company/{task.company_id}/user/{task.created_by}/tasks/{task.id}/{context['run_id']}")
+            path=context.get("path") or f"pending/company/{task.company_id}/user/{task.created_by}/tasks/{task.id}/{context['run_id']}")
     task.storage_context = context
     db.commit()
     return context
@@ -125,6 +134,8 @@ def candidate_for_url(db, company_id, url):
 
 def require_prepared(db, company_id, url):
     """通用导入也经过此门禁；pending 绝不退回下载转存。"""
+    if is_intermediate_url(url):
+        raise HTTPException(409, "印花贴合中间图无法采用")
     candidate = candidate_for_url(db, company_id, url)
     if candidate:
         if candidate.image_file_id:
@@ -156,6 +167,8 @@ def source_result_url(db, task, url):
 
 
 def generation_reference(db, company_id, url):
+    if is_intermediate_url(url):
+        raise HTTPException(400, "印花贴合中间图仅供原任务使用")
     candidate = candidate_for_url(db, company_id, url)
     if candidate:
         if candidate.image_file_id:

@@ -1003,11 +1003,14 @@ def store_settlements(identity: int, page: int = Query(1, ge=1), page_size: int 
 @router.get("/environments/{identity}/orders")
 def store_orders(identity: int, start: date | None = None, end: date | None = None,
                  order_number: str | None = Query(None, max_length=120),
+                 seller_sku_prefix: str | None = Query(None, max_length=255),
                  order_statuses: list[OrderStatusValue] | None = Query(None, max_length=100),
+                 settlement_status: Literal["settled", "no_record"] | None = None,
                  page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
                  actor=Depends(matrix_user), db=Depends(get_db)):
     return orders.list_orders(db, actor, identity, start, end, page, page_size,
-                              order_number=order_number, order_statuses=order_statuses)
+                              order_number=order_number, seller_sku_prefix=seller_sku_prefix,
+                              order_statuses=order_statuses, settlement_status=settlement_status)
 
 
 @router.get("/environments/{identity}/orders/statuses")

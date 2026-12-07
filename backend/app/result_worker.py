@@ -16,7 +16,8 @@ import httpx
 from sqlalchemy import select, update
 
 from . import task_jobs as jobs
-from .ai_providers import GRSAI_PROVIDER_KEYS, ProviderError, ProviderRateLimitError, ProviderTaskTerminalError
+from .ai_providers import (GRSAI_PROVIDER_KEYS, ProviderEmptyResultError, ProviderError, ProviderRateLimitError,
+                           ProviderTaskTerminalError)
 from .models import AIProviderSetting, PodTask, TaskQueueSetting, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ def read_context(task_id: int) -> QueryContext | None:
         try:
             return QueryContext(ref, task.provider or "", task.provider_model, jobs._task_api_key(db, task, setting), storage_context=storage)
         except ProviderError as exc:
-            return QueryContext(ref, task.provider or "", task.provider_model, None, str(exc))
+            return QueryContext(ref, task.provider or "", task.provider_model, None, str(exc), storage_context=storage)
 
 
 def write_result(context: QueryContext, *, reason: str | None = None,
@@ -282,7 +283,9 @@ async def process_result(task_id: int, *, client: httpx.AsyncClient | None = Non
             if pacer and context:
                 key = context.ref.credential_key
                 pacer.cool_down(key, exc.retry_after_seconds)
-        elif isinstance(exc, ProviderTaskTerminalError):
+        elif isinstance(exc, ProviderTaskTerminalError) or (
+            isinstance(exc, ProviderEmptyResultError) and context and (context.storage_context or {}).get("generation_stage")
+        ):
             outcome = "failed"
         else:
             outcome = "retry"

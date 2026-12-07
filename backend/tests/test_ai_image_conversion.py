@@ -15,10 +15,14 @@ from PIL import Image
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app import ai_image_conversion as conversion, ai_images, image_convert_worker as worker, main
+from app import ai_image_conversion as conversion, ai_images, image_convert_worker as worker, main, print_fit, result_worker, task_jobs
+from app.ai_providers import ProviderEmptyResultError, ProviderTaskTerminalError
 from app.config import Settings
+from app.credentials import encrypt_secret
 from app.database import Base
-from app.models import AIImageCandidate, AIImageConversion, ImageFile, PodTask, TaskStatus
+from app.models import (AIImageCandidate, AIImageConversion, AIProviderSetting, Company, ImageFile, PodTask,
+                        ProductTemplate, Role, TaskStatus, User, UserAIProviderCredential)
+from app.schemas import ClaimMaterials, TaskBatchRetry
 
 
 def png(color):
@@ -78,11 +82,11 @@ class ConversionTests(IsolatedAsyncioTestCase):
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.r2.http))
         self.addAsyncCleanup(self.http.aclose)
         self.download, self.upload = conversion.BandwidthLimit(1000), conversion.BandwidthLimit(1000)
-        settings = Settings(_env_file=None, r2_endpoint="https://r2.example", r2_bucket="formal",
+        self.settings = Settings(_env_file=None, r2_endpoint="https://r2.example", r2_bucket="formal",
             r2_public_base_url="https://formal.example", r2_access_key_id="key", r2_secret_access_key="secret",
             r2_ai_pending_bucket="pending", r2_ai_pending_public_base_url="https://pending.example",
             r2_ai_storage_access_key_id="key", r2_ai_storage_secret_access_key="secret")
-        self.enterContext(patch.object(conversion, "get_settings", return_value=settings))
+        self.enterContext(patch.object(conversion, "get_settings", return_value=self.settings))
         self.enterContext(patch.object(conversion.formal_storage, "_r2_client", return_value=self.r2))
         self.enterContext(patch.object(conversion.pending_storage, "_r2_client", return_value=self.r2))
 
@@ -106,6 +110,233 @@ class ConversionTests(IsolatedAsyncioTestCase):
     async def run_next(self):
         identity, work = worker.claim_one(self.sessions)
         return await worker.process_one(identity, work, self.http, self.download, self.upload, self.sessions)
+
+    def print_fit_task(self, *, direct):
+        def get_db():
+            with self.sessions() as db:
+                yield db
+
+        self.settings.grsai_direct_storage_enabled = direct
+        for module in (ai_images, print_fit):
+            self.enterContext(patch.object(module, "get_settings", return_value=self.settings))
+        self.enterContext(patch.object(task_jobs, "get_db", get_db))
+        submit = self.enterContext(patch.object(task_jobs, "submit_async_generation", new_callable=AsyncMock))
+        submit.side_effect = [({"id": f"provider-{index}"}, None, None) for index in range(1, 5)]
+        poll = self.enterContext(patch.object(task_jobs, "poll_async_generation", new_callable=AsyncMock))
+        with self.sessions() as db:
+            db.add_all([
+                Company(id=1, name="测试公司", grsai_storage_id="test-storage"),
+                User(id=1, company_id=1, email="fit@example.org", name="试用人", password_hash="x", user_code="AA",
+                     role=Role.MEMBER),
+                UserAIProviderCredential(company_id=1, user_id=1, provider="grsai", secret_encrypted=encrypt_secret("fake")),
+                AIProviderSetting(provider="grsai", display_name="Grsai", model="nano", credential_provider="grsai"),
+                ProductTemplate(id=1, company_id=1, name="POLO"),
+            ])
+            task = PodTask(company_id=1, created_by=1, template_id=1, provider="grsai", provider_model="nano",
+                status=TaskStatus.QUEUED, parameters={
+                    "white_image_url": "https://formal.example/white.png", "print_urls": ["https://formal.example/print.png"],
+                    "creative_requirement": "将印花贴合到商品上", "ratio": "3:4",
+                    "second_stage": {"prompt": "制作街拍效果", "references": [
+                        {"library": library, "url": f"https://formal.example/{library}.png"}
+                        for library in ("models", "backgrounds", "poses")
+                    ]},
+                })
+            db.add(task)
+            db.commit()
+            return task.id, submit, poll
+
+    async def exercise_two_stage_pipeline(self, *, direct):
+        task_id, submit, poll = self.print_fit_task(direct=direct)
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+        first = submit.await_args.args[1]
+        self.assertEqual(first.template_url, "https://formal.example/white.png")
+        self.assertEqual(first.print_urls, ["https://formal.example/print.png"])
+        self.assertIn("将印花贴合到商品上", first.prompt)
+        old_context = result_worker.read_context(task_id)
+        path = old_context.storage_context["path"]
+        self.assertTrue(path.startswith(f"print-fit-intermediate/company/1/tasks/{task_id}/"))
+        with self.sessions() as db:
+            detail = main.get_task_detail(task_id, user=db.get(User, 1), db=db)
+            self.assertEqual(detail["first_stage_result"], {"provider_task_id": "provider-1", "image_url": None})
+        content = png((25, 30, 50, 90))
+        paths = [f"{path}/bad.png", f"{path}/valid.png", f"{path}/later.png"]
+        if direct:
+            self.r2.put("pending", paths[0], b"corrupt", "image/png")
+            self.r2.put("pending", paths[1], content, "application/octet-stream")
+            poll.return_value = [f"https://pending.example/{key}" for key in paths]
+        else:
+            poll.return_value = [f"https://origin.example/{key}" for key in paths]
+        self.assertEqual(await result_worker.process_result(task_id), "queued_conversion")
+        with patch.object(conversion, "_download_once", side_effect=[b"corrupt", content]) as download:
+            if direct:
+                self.assertEqual(await self.run_next(), "intermediate")
+                self.assertEqual(self.r2.transfers, [("GET", "pending", key) for key in paths[:2]])
+                download.assert_not_awaited()
+            else:
+                identity, work = worker.claim_one(self.sessions)
+                storage = conversion.ConversionStorage(work.context, work.company_id, self.http, self.download, self.upload)
+                await worker.produce_intermediate(identity, work, storage, self.sessions)
+                worker.checkpoint(identity, {"lease_expires_at": datetime.utcnow() - timedelta(seconds=1)}, self.sessions)
+                self.assertEqual(await self.run_next(), "intermediate")
+                self.assertEqual(download.await_count, 2)
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            self.assertEqual((task.status, task.result_urls, task.provider_task_id), (TaskStatus.QUEUED, [], None))
+            self.assertEqual(print_fit.generation_stage(task), "final")
+            temporary = task.storage_context["intermediate"]
+            self.assertTrue(temporary["key"].startswith(path + "/"))
+            self.assertEqual(temporary["provider_task_id"], "provider-1")
+            self.assertEqual(self.r2.objects[temporary["bucket"], temporary["key"]][0], content)
+            self.assertIsNone(db.scalar(select(AIImageCandidate)))
+            self.assertIsNone(db.scalar(select(ImageFile)))
+            with self.assertRaisesRegex(HTTPException, "中间图无法采用"):
+                main.ingest_url(db, 1, temporary["url"])
+
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+        self.assertEqual(submit.await_count, 2)
+        second = submit.await_args.args[1]
+        self.assertNotEqual(first.idempotency_key, second.idempotency_key)
+        self.assertEqual(second.template_url, temporary["url"])
+        self.assertEqual(second.print_urls, [f"https://formal.example/{library}.png" for library in ("models", "backgrounds", "poses")])
+        self.assertEqual((second.model, second.ratio, second.quality), (first.model, first.ratio, first.quality))
+        self.assertIn("图 2 是人模参考图。图 3 是背景参考图。图 4 是姿势参考图。", second.prompt)
+        self.assertIn("制作街拍效果", second.prompt)
+        self.assertEqual(result_worker.write_result(old_context, urls=["https://stale.example/old.png"]), "skipped")
+
+        poll.side_effect = ProviderTaskTerminalError("服务商失败")
+        self.assertEqual(await result_worker.process_result(task_id), "failed")
+        with self.sessions() as db:
+            user = db.get(User, 1)
+            if direct:
+                main.batch_retry_tasks(TaskBatchRetry(task_ids=[task_id]), user, db)
+            else:
+                main.retry_task(task_id, user, db)
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+        resumed = submit.await_args.args[1]
+        self.assertEqual(resumed.template_url, temporary["url"])
+        self.assertNotEqual(resumed.idempotency_key, second.idempotency_key)
+        poll.side_effect = None
+        poll.return_value = ["https://origin.example/final.png"]
+        if direct:
+            key = f"{resumed.storage_path}/final.png"
+            self.r2.put("pending", key, content, "image/png")
+            poll.return_value = [f"https://pending.example/{key}"]
+        poll.return_value.insert(0, temporary["url"])
+        self.assertEqual(await result_worker.process_result(task_id), "queued_conversion")
+        with patch.object(conversion, "_download_once", return_value=content):
+            self.assertEqual(await self.run_next(), "converted")
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            final, = task.result_urls
+            self.assertEqual(task.status, TaskStatus.AWAITING_SELECTION)
+            self.assertNotEqual(final, temporary["url"])
+            owner = db.get(User, 1)
+            detail = main.get_task_detail(task_id, user=owner, db=db)
+            self.assertEqual(detail["provider_task_id"], "provider-3")
+            self.assertEqual(detail["first_stage_result"],
+                             {"provider_task_id": "provider-1", "image_url": temporary["url"]})
+            self.assertNotIn("first_stage_result", main.serialize_task_view(
+                task, "试用人", "POLO", owner, include_details=False))
+            other_member = User(id=2, company_id=1, role=Role.MEMBER)
+            self.assertNotIn("first_stage_result", main.serialize_task_view(
+                task, "试用人", "POLO", other_member, include_details=True))
+            self.assertEqual(task.result_map, [{"print_url": first.print_urls[0], "result_urls": [final]}])
+            if direct:
+                self.assertEqual(db.scalar(select(AIImageCandidate)).source_url, final)
+            else:
+                claimed = main.claim_task_materials(task_id, ClaimMaterials(request_key="two-stages", result_urls=[final]),
+                                                    db.get(User, 1), db)
+                self.assertEqual(claimed["claimed"], 1)
+                self.assertEqual(task.status, TaskStatus.COMPLETED)
+
+    async def test_two_stage_direct_storage_then_batch_retry(self):
+        await self.exercise_two_stage_pipeline(direct=True)
+
+    async def test_two_stage_legacy_storage_resumes_checkpoint_and_adopts_final(self):
+        await self.exercise_two_stage_pipeline(direct=False)
+
+    async def test_two_stage_restarts_fit_after_expiration_but_not_on_r2_failure(self):
+        task_id, submit, poll = self.print_fit_task(direct=False)
+        await task_jobs.submit_task_once(task_id)
+        poll.return_value = ["https://origin.example/fit.png"]
+        await result_worker.process_result(task_id)
+        with patch.object(conversion, "_download_once", return_value=b"corrupt"):
+            self.assertEqual(await self.run_next(), "failed")
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            self.assertEqual(task.result_urls, [])
+            self.assertIn("未生成可用的中间图", task.failure_reason)
+            main.retry_task(task_id, db.get(User, 1), db)
+
+        await task_jobs.submit_task_once(task_id)
+        await result_worker.process_result(task_id)
+        with patch.object(conversion, "_download_once", return_value=png((25, 30, 50, 90))):
+            self.assertEqual(await self.run_next(), "intermediate")
+        with patch.object(self.r2, "head_object", side_effect=ClientError({"Error": {"Code": "503"}}, "HeadObject")):
+            self.assertEqual(await task_jobs.submit_task_once(task_id), "retry")
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            self.assertEqual(print_fit.generation_stage(task), "final")
+            self.assertEqual(task.storage_context["fit_restarts"], 0)
+            saved = task.storage_context["intermediate"]
+        self.r2.objects[saved["bucket"], saved["key"]][1]["Expiration"] = 'expiry-date="Sat, 01 Jan 2000 00:00:00 GMT"'
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "retry")
+        self.assertEqual(submit.await_count, 2)
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+        self.assertEqual(submit.await_args.args[1].template_url, "https://formal.example/white.png")
+        self.assertNotEqual(submit.await_args.args[1].idempotency_key, submit.await_args_list[1].args[1].idempotency_key)
+
+    async def exercise_two_stage_deleted_intermediate(self, *, direct):
+        task_id, submit, poll = self.print_fit_task(direct=direct)
+        content = png((25, 30, 50, 90))
+        for attempt in (1, 2):
+            self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+            self.assertEqual(submit.await_count, attempt)
+            request = submit.await_args.args[1]
+            self.assertEqual(request.template_url, "https://formal.example/white.png")
+            if direct:
+                key = f"{request.storage_path}/fit.png"
+                self.r2.put("pending", key, content, "image/png")
+                poll.return_value = [f"https://pending.example/{key}"]
+            else:
+                poll.return_value = ["https://origin.example/fit.png"]
+            self.assertEqual(await result_worker.process_result(task_id), "queued_conversion")
+            with patch.object(conversion, "_download_once", return_value=content):
+                self.assertEqual(await self.run_next(), "intermediate")
+            with self.sessions() as db:
+                saved = db.get(PodTask, task_id).storage_context["intermediate"]
+                del self.r2.objects[saved["bucket"], saved["key"]]
+            outcome = "retry" if attempt == 1 else "done"
+            self.assertEqual(await task_jobs.submit_task_once(task_id), outcome)
+            self.assertEqual(submit.await_count, attempt)
+
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            self.assertIn("已达到自动重跑上限", task.failure_reason)
+            self.assertEqual(task.storage_context["fit_restarts"], 1)
+            main.retry_task(task_id, db.get(User, 1), db)
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "retry")
+        self.assertEqual(await task_jobs.submit_task_once(task_id), "done")
+        self.assertEqual(submit.await_count, 3)
+        self.assertEqual(submit.await_args.args[1].template_url, "https://formal.example/white.png")
+
+    async def test_two_stage_direct_storage_restarts_fit_once_after_object_deletion(self):
+        await self.exercise_two_stage_deleted_intermediate(direct=True)
+
+    async def test_two_stage_legacy_storage_restarts_fit_once_after_object_deletion(self):
+        await self.exercise_two_stage_deleted_intermediate(direct=False)
+
+    async def test_two_stage_fails_when_provider_reports_success_without_images(self):
+        task_id, _, poll = self.print_fit_task(direct=False)
+        await task_jobs.submit_task_once(task_id)
+        poll.side_effect = ProviderEmptyResultError("服务商未返回图片地址")
+        self.assertEqual(await result_worker.process_result(task_id), "failed")
+        with self.sessions() as db:
+            task = db.get(PodTask, task_id)
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            self.assertEqual(task.result_urls, [])
+            self.assertIn("未返回图片地址", task.failure_reason)
 
     async def test_direct_one_attempt_falls_back_without_upload_and_preserves_order(self):
         task_id, urls = self.create_task(direct=True)

@@ -31,7 +31,8 @@ from .database import SessionLocal, engine, get_db
 from .models import AIImageConversion, AIProviderSetting, Company, HubAgent, HubAgentPairing, HubUploadTask, MaterialAsset, MaterialStyle, OperatorGroup, PodTask, ProductDraft, ProductLibraryDailySnapshot, ProductLibraryRankingTask, ProductLibraryOrder, ProductLibraryOrderProduct, ProductLibraryOrderSkuQuantity, ProductLibraryProduct, ProductLibrarySource, ProductTemplate, Role, Shop, TaskQueueSetting, TaskStatus, TemplateGroup, TiktokCategoryCatalog, User, UserAIProviderCredential, UserShop, UserTemplatePrompt, UserTemplateWhiteImage
 from .product_library_statistics import order_facts, sku_statistics
 from .product_library import parse_order_workbook
-from .material_styles import router as material_styles_router, style_for_white_image, task_style_id
+from .material_styles import (get_or_create_style, rename_white_image_styles, router as material_styles_router,
+                              style_for_white_image, task_material_style)
 from .material_import import MAX_IMPORT_BYTES, build_import_template, parse_import_workbook, validate_image_link
 from .schemas import MaterialImportConfirmInput, ImageUploadCompleteInput
 from .schemas import MaterialInfringementInput, MaterialInfringementBatchInput
@@ -48,6 +49,7 @@ from .creative_resource_sizes import read_white_image_sizes
 from .image_files import (InvalidImageUploadError, by_url, create_material, file_ticket, finish_upload, ingest_url, prepare_upload, resolve_export_images, ticket_file)
 from .ai_images import candidate_views, prefetch_candidate_views, source_result_url, require_prepared
 from .image_convert_worker import PUBLIC_FAILURE, failed_conversion_tasks, queue_overview as image_queue_overview
+from .print_fit import FIT, generation_stage
 from .logging_config import configure_logging
 from .tiktok_export import build_workbook as build_tiktok_workbook, catalog_listing_options, category_base_requirements, parse_listing_options, resolve_shipping_insurance, validate_attributes
 from .shopee_export import build_workbook as build_shopee_workbook, parse_listing_options as parse_shopee_listing_options
@@ -336,7 +338,7 @@ app.include_router(agent_installers_router)
 from .hub_v5.limits import MatrixRequestLimit
 app.add_middleware(MatrixRequestLimit)
 app.include_router(material_styles_router)
-from .creative_materials import router as creative_materials_router
+from .creative_materials import print_fit_reference_snapshot, router as creative_materials_router
 app.include_router(creative_materials_router)
 from .creative_tasks import router as creative_tasks_router, validate_task_association
 app.include_router(creative_tasks_router)
@@ -1732,13 +1734,17 @@ def list_user_template_resources(
     owner_names = dict(db.execute(select(User.id, User.name).where(
         User.company_id == user.company_id, User.id.in_(owner_ids),
     )).all()) if owner_ids else {}
+    prompts_by_stage: dict[str, list[dict]] = {"first": [], "second": []}
+    for item in prompts:
+        prompts_by_stage[item.stage].append(serialize_record(item) | {"user_name": owner_names.get(item.user_id, "历史成员")})
     return {
         "user_id": owner.id if owner is not None else None,
         "scope": scope,
         "white_image_status": white_image_status,
         "template_id": template_id,
         "white_images": [serialize_record(item) | {"user_name": owner_names.get(item.user_id, "历史成员")} for item in white_images],
-        "prompts": [serialize_record(item) | {"user_name": owner_names.get(item.user_id, "历史成员")} for item in prompts],
+        "prompts": prompts_by_stage["first"],
+        "second_stage_prompts": prompts_by_stage["second"],
     }
 
 
@@ -1795,9 +1801,7 @@ def update_user_template_white_image(
     item = get_managed_white_image(db, user, item_id)
     if item.deleted_at is not None:
         raise HTTPException(400, "已删除的白底图不能编辑")
-    style = style_for_white_image(db, item)
-    item.name = payload.name
-    style.name = payload.name
+    rename_white_image_styles(db, item, payload.name)
     item.updated_at = datetime.utcnow()
     commit_template_resource(db, "该模板下已有同名白底图"); db.refresh(item)
     return serialize_record(item)
@@ -1822,17 +1826,23 @@ def create_user_template_prompt(
 ):
     template = get_usable_template(db, user, payload.template_id)
     owner = get_resource_owner(db, user, payload.user_id)
+    from .supply_common import lock_company
+    lock_company(db, user.company_id)
+    label = "二段提示词" if payload.stage == "second" else "创作要求"
     count = db.scalar(select(func.count()).select_from(UserTemplatePrompt).where(
         UserTemplatePrompt.user_id == owner.id,
         UserTemplatePrompt.template_id == template.id,
+        UserTemplatePrompt.stage == payload.stage,
     )) or 0
     if count >= 50:
-        raise HTTPException(400, "每个模板最多保存 50 条创作要求")
+        raise HTTPException(400, f"每个模板最多保存 50 条{label}")
     item = UserTemplatePrompt(
         company_id=user.company_id, user_id=owner.id, template_id=template.id,
-        name=payload.name, content=payload.content,
+        stage=payload.stage, name=payload.name, content=payload.content,
     )
-    db.add(item); commit_template_resource(db, "该模板下已有同名创作要求"); db.refresh(item)
+    db.add(item)
+    commit_template_resource(db, f"该模板下已有同名{label}")
+    db.refresh(item)
     return serialize_record(item)
 
 
@@ -1854,7 +1864,9 @@ def update_user_template_prompt(
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(item, field, value)
     item.updated_at = datetime.utcnow()
-    commit_template_resource(db, "该模板下已有同名创作要求"); db.refresh(item)
+    label = "二段提示词" if item.stage == "second" else "创作要求"
+    commit_template_resource(db, f"该模板下已有同名{label}")
+    db.refresh(item)
     return serialize_record(item)
 
 
@@ -2187,11 +2199,13 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
     if not include_details:
         parameters.pop("print_urls", None)
         parameters.pop("reference_urls", None)
+        parameters.pop("second_stage", None)
         parameters["print_url"] = print_urls[0] if print_urls else None
     if viewer.role not in {Role.COMPANY_ADMIN, Role.SUPER_ADMIN} and viewer.id != task.created_by:
         for key in ("white_image_id", "white_image_url", "white_image_name", "personal_prompt_id", "personal_prompt_name"):
             parameters.pop(key, None)
         parameters["creative_requirement"] = None
+        parameters.pop("second_stage", None)
         parameters["private_creative_configuration"] = True
     result = serialize_record(task, columns=columns) | {
         "result_images": candidate_views(task, preview_only=not include_details),
@@ -2209,7 +2223,15 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
             "percent": 100 if task.status in (TaskStatus.AWAITING_SELECTION, TaskStatus.COMPLETED, TaskStatus.FAILED) else 0,
         },
     }
-    if image_failed:
+    if stage := generation_stage(task):
+        result["generation_stage"] = stage
+        if include_details and parameters.get("second_stage"):
+            intermediate = (task.storage_context or {}).get("intermediate") or {}
+            result["first_stage_result"] = {
+                "provider_task_id": task.provider_task_id if stage == FIT else intermediate.get("provider_task_id"),
+                "image_url": intermediate.get("url"),
+            }
+    elif image_failed:
         result.update(image_retry="regenerate", failure_reason=PUBLIC_FAILURE)
     return result
 
@@ -2310,9 +2332,13 @@ def get_task_detail(task_id: int, sku_query: str | None = Query(None, max_length
     task = readable_task(db, user, task_id, sku_query)
     creator = db.get(User, task.created_by)
     template = db.get(ProductTemplate, task.template_id)
-    return enrich_task_views(db, user, [task], [serialize_task_view(task, creator.name if creator else "历史记录缺失",
+    view = serialize_task_view(task, creator.name if creator else "历史记录缺失",
         template.name if template else "历史模板已删除", user, include_details=True,
-        image_failed=task.id in failed_conversion_tasks(db, [task]))])[0]
+        image_failed=task.id in failed_conversion_tasks(db, [task]))
+    if not view["parameters"].get("private_creative_configuration"):
+        if style := task_material_style(db, task):
+            view["material_style"] = {"id": style.id, "name": style.name}
+    return enrich_task_views(db, user, [task], [view])[0]
 
 
 @app.get("/material-assets/import-template")
@@ -2710,6 +2736,8 @@ def admin_data_creative_resources(
     conditions = [resource.company_id == company_id]
     if resource_type == "white-images":
         conditions.append(UserTemplateWhiteImage.deleted_at.is_(None))
+    else:
+        conditions.append(UserTemplatePrompt.stage == "first")
     if creator_id is not None:
         conditions.append(resource.user_id == creator_id)
     if template_id is not None:
@@ -2960,11 +2988,15 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
     ))
     if not credential:
         raise HTTPException(400, f"尚未配置个人 {provider.display_name} 平台密钥，请联系公司管理员配置")
-    images_per_task = max(1, provider.images_per_task or 1)
+    second_stage, style_references = None, {}
+    if payload.second_stage is not None:
+        second_stage, style_references = print_fit_reference_snapshot(db, user.company_id, payload.second_stage)
+    images_per_task = 1 if second_stage else max(1, provider.images_per_task or 1)
     chunks = [print_urls[start:start + images_per_task] for start in range(0, len(print_urls), images_per_task)]
-    style = style_for_white_image(db, white_image)
+    style, style_created = get_or_create_style(db, white_image,
+        created_by=user.id if second_stage else white_image.user_id, references=style_references)
     common_parameters = payload.model_dump(exclude={
-        "print_urls", "print_url", "white_image_id", "creative_task_id", "creative_material_image_ids",
+        "print_urls", "print_url", "white_image_id", "creative_task_id", "creative_material_image_ids", "second_stage",
     }) | {
         "style_id": style.id,
         "white_image_id": white_image.id,
@@ -2973,6 +3005,8 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
         "quality": "1K",
         "ratio": image_task_ratio(provider, payload.ratio),
     }
+    if second_stage:
+        common_parameters["second_stage"] = second_stage
     tasks = [
         PodTask(
             company_id=user.company_id,
@@ -2989,10 +3023,11 @@ def create_task(payload: PodTaskCreate, user: User = Depends(creative_user), db:
         )
         for chunk in chunks
     ]
+    material_style = {"id": style.id, "name": style.name, "created": style_created}
     db.add_all(tasks); db.commit()
     for task in tasks:
         db.refresh(task)
-    return {"items": [serialize_record(task) for task in tasks], "total": len(tasks)}
+    return {"items": [serialize_record(task) for task in tasks], "total": len(tasks), "material_style": material_style}
 
 
 @app.get("/ai-providers")
@@ -3034,13 +3069,17 @@ def reset_failed_task(task: PodTask) -> None:
 
 
 def requeue_failed_tasks(db, tasks: list[PodTask], *, regenerate: bool):
-    image_failures = failed_conversion_tasks(db, tasks)
+    image_failures = failed_conversion_tasks(db, [task for task in tasks if not generation_stage(task)])
     if image_failures and not regenerate:
         raise HTTPException(409, "部分原图已无法使用，请确认重新作图")
     for task in tasks:
+        stage = generation_stage(task)
+        intermediate = (task.storage_context or {}).get("intermediate")
         reset_failed_task(task)
-        if task.id in image_failures:
+        if stage or task.id in image_failures:
             task.storage_context = {"regenerate": True}
+            if intermediate:
+                task.storage_context = task.storage_context | {"intermediate": intermediate}
 
 
 @app.post("/tasks/batch-retry")
@@ -3090,12 +3129,13 @@ def claim_task_materials(task_id: int, payload: ClaimMaterials, user: User = Dep
         if not template or not owner:
             raise HTTPException(400, "任务缺少产品模板或创作人信息")
         validate_material_sku_source(template, owner)
+        style = task_material_style(db, task)
         for url in selected_urls:
             require_prepared(db, task.company_id, url)
         for url in selected_urls:
             image_file = ingest_url(db, task.company_id, url)
             result = create_material(db, image_file=image_file, template=template, owner=owner,
-                is_infringing=payload.is_infringing, style_id=task_style_id(db, task),
+                is_infringing=payload.is_infringing, style_id=style.id if style else None,
                 request_key=hashlib.sha256(f"claim:{user.id}:{task_id}:{payload.request_key}:{url}".encode()).hexdigest(),
                 force_create=payload.force_create, source_type="ai_created", source_task_id=task.id,
                 name=f"AI 创作 #{task.id}")

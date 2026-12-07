@@ -52,8 +52,6 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertIn('stop_requested', run_columns)
         self.assertNotIn('frozen', run_columns)
         creds = self.attention_claim(info['check_id'])
-        blocked = self.attention_decide(item, info, 'completed', rid)
-        self.assertEqual(blocked.status_code, 409)
         with self.sessions() as db:
             check = db.get(MatrixAttentionCheck, info['check_id'])
             check.expires_at = s.utcnow()-timedelta(seconds=1)
@@ -108,6 +106,7 @@ class AttentionChecksTests(FlashSaleTests):
         start=s.utcnow()
         r=self.ar('POST',f"/agent/attention-checks/{info['check_id']}/report",json={**creds,'outcome':'completed','message':'已核对唯一活动及商品','new_activity_id':'unique-new','starts_at':start.isoformat()+'Z','ends_at':(start+timedelta(hours=72)).isoformat()+'Z'})
         self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(self.attention_decide(item,info,'not-executed',rid).status_code,409)
         with self.sessions() as db:
             self.assertEqual(db.get(MatrixItem,item).status,'succeeded')
             self.assertEqual(db.get(MatrixFlashRenewal,rid).new_activity_id,'unique-new')
@@ -255,6 +254,39 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertEqual(self.ar('POST',f'/agent/items/{item}/submission',json=creds).status_code,200)
         self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed','message':'回执丢失'})
         return item
+
+    def test_attention_listing_can_confirm_before_or_during_an_environment_check(self):
+        for state in ('idle', 'queued', 'running'):
+            with self.subTest(state=state):
+                item = self.attention_listing_setup()
+                path = f'/hub-v5/run-items/{item}/attention'
+                check_id = self.attention_start(item)['check_id'] if state != 'idle' else None
+                creds = self.attention_claim(check_id) if state == 'running' else None
+                response = self.request('GET', path)
+                self.assertEqual(response.status_code, 200, response.text)
+                info = response.json()
+                self.assertEqual(info['state'], state)
+                self.assertEqual(info['check_id'], check_id)
+                self.assertEqual([action['action'] for action in info['manual_actions']], ['completed', 'not-executed'])
+
+                done = self.attention_decide(item, info, 'completed')
+                self.assertEqual(done.status_code, 200, done.text)
+                self.assertIsNone(done.json()['check_id'])
+                if state == 'queued':
+                    queue = self.ar('GET', '/agent/attention-checks')
+                    self.assertEqual(queue.json()['items'], [])
+                elif state == 'running':
+                    late = self.ar('POST', f'/agent/attention-checks/{check_id}/report', json={
+                        **creds, 'outcome': 'unknown', 'file_sha256': 'a'*64,
+                        'listing_receipt': {'accepted': [0], 'rejected': [], 'receipt': '迟到的部分回执'},
+                    })
+                    self.assertEqual(late.status_code, 409, late.text)
+                with self.sessions() as db:
+                    row = db.get(MatrixItem, item)
+                    self.assertEqual(row.submission, 'confirmed')
+                    self.assertEqual(row.result['attention_decisions']['item']['source'], 'manual')
+                    checks = db.query(MatrixAttentionCheck).filter_by(item_id=item).all()
+                    self.assertEqual([check.status for check in checks], ['expired'] if check_id else [])
 
     def test_attention_listing_restores_only_receipt_for_original_file(self):
         item=self.attention_listing_setup()

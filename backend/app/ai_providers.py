@@ -28,6 +28,10 @@ class ProviderTaskTerminalError(ProviderError):
     """外部异步任务已明确结束且失败，不应作为查询故障自动重新提交。"""
 
 
+class ProviderEmptyResultError(ProviderError):
+    """服务商报告成功，但响应未包含图片地址。"""
+
+
 class ProviderRateLimitError(ProviderError):
     """结果查询被限流；不携带可能包含签名地址的供应商响应正文。"""
 
@@ -142,7 +146,7 @@ class GrsaiProvider:
         if status == "succeeded":
             urls = [item["url"] for item in result.get("results", []) if isinstance(item, dict) and isinstance(item.get("url"), str)]
             if not urls:
-                raise ProviderError("grsai 任务成功但未返回图片地址")
+                raise ProviderEmptyResultError("grsai 任务成功但未返回图片地址")
             return urls
         if status in {"failed", "violation"}:
             raise ProviderTaskTerminalError(f"grsai 任务{status}：{result.get('error') or '未提供原因'}")

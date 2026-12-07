@@ -18,11 +18,13 @@ from .database import get_db
 from .credentials import decrypt_secret
 from .main import map_task_results, persist_generated_images
 from .models import AIProviderSetting, PodTask, ProductTemplate, TaskQueueSetting, TaskStatus, UserAIProviderCredential
+from .print_fit import FINAL, final_prompt, intermediate_is_available
 
 
 logger = logging.getLogger(__name__)
 SleepCallable = Callable[[float], Awaitable[None]]
 MAX_SUBMIT_ATTEMPTS = 3
+MAX_FIT_RESTARTS = 1
 
 
 def queue_interval(kind: str) -> float:
@@ -53,20 +55,27 @@ def _request_for(task: PodTask, template: ProductTemplate) -> GenerationRequest:
     parameters = (task.parameters or {}) | {"quality": "1K"}
     if task.provider_model == "gpt-image-2":
         parameters["ratio"] = "1:1"
-    if task.task_type == "sku_image":
+    storage = task.storage_context or {}
+    if storage.get("generation_stage") == FINAL:
+        second_stage = parameters["second_stage"]
+        template_url = storage["intermediate"]["url"]
+        print_urls = [reference["url"] for reference in second_stage["references"]]
+        prompt = final_prompt(second_stage, parameters["ratio"], parameters["quality"])
+    elif task.task_type == "sku_image":
         print_urls = list(parameters.get("print_urls") or ([parameters["print_url"]] if parameters.get("print_url") else []))
         template_url = parameters.get("white_image_url") or template.cover_url or ""
+        prompt = build_prompt(parameters, template.name)
     else:
         references = list(parameters.get("reference_urls") or [])
         template_url = references[0] if references else ""
         print_urls = references[1:]
-    storage = task.storage_context or {}
+        prompt = build_prompt(parameters, template.name)
     idempotency_key = f"haitoro-task-{task.id}"
     if storage.get("mode") == "direct" or storage.get("unique_submission"):
         idempotency_key += f"-{storage['run_id']}"
     return GenerationRequest(
         model=task.provider_model or "",
-        prompt=build_prompt(parameters, template.name),
+        prompt=prompt,
         template_url=template_url,
         print_urls=print_urls,
         ratio=parameters["ratio"],
@@ -99,6 +108,7 @@ def _task_api_key(db, task: PodTask, setting: AIProviderSetting | None = None) -
 async def submit_task_once(task_id: int) -> str:
     """提交一次；返回 done、retry 或 skipped。"""
     db = next(get_db())
+    run_id = None
     try:
         task = db.get(PodTask, task_id)
         if not task or task.status != TaskStatus.QUEUED:
@@ -123,19 +133,42 @@ async def submit_task_once(task_id: int) -> str:
         if not setting or not setting.enabled:
             raise ProviderError("任务所选模型已停用或不存在")
         from .ai_images import freeze_storage_context, generation_reference
-        freeze_storage_context(db, task)
+        storage = freeze_storage_context(db, task)
         if task.status != TaskStatus.QUEUED:
             return "skipped"
         request = _request_for(task, template)
-        request.template_url = generation_reference(db, task.company_id, request.template_url)
+        run_id = storage.get("run_id")
+        if storage.get("generation_stage") == FINAL:
+            if not await asyncio.to_thread(intermediate_is_available, storage["intermediate"], task.company_id, task.id):
+                task = db.get(PodTask, task_id, with_for_update=True, populate_existing=True)
+                if not task or task.status != TaskStatus.QUEUED or (task.storage_context or {}).get("run_id") != run_id:
+                    return "skipped"
+                fit_restarts = task.storage_context.get("fit_restarts", 0)
+                if fit_restarts >= MAX_FIT_RESTARTS:
+                    task.status = TaskStatus.FAILED
+                    task.failure_reason = "印花贴合中间图仍不可用，已达到自动重跑上限"
+                    task.completed_at = datetime.utcnow()
+                    db.commit()
+                    logger.warning("印花贴合中间图仍不可用，已达到自动重跑上限 | task_id=%s", task_id)
+                    return "done"
+                task.storage_context = {"regenerate": True, "fit_restarts": fit_restarts + 1}
+                task.submit_attempts = 0
+                task.failure_reason = None
+                db.commit()
+                logger.info("印花贴合中间图已失效，重新执行第一段 | task_id=%s", task_id)
+                return "retry"
+        else:
+            request.template_url = generation_reference(db, task.company_id, request.template_url)
         request.print_urls = [generation_reference(db, task.company_id, url) for url in request.print_urls]
         api_key = _task_api_key(db, task, setting)
-        initial_result, _, _ = await submit_async_generation(task.provider or "", request, api_key)
+        provider = task.provider or ""
+        db.commit()
+        initial_result, _, _ = await submit_async_generation(provider, request, api_key)
         provider_task_id = initial_result.get("id")
         if not isinstance(provider_task_id, str) or not provider_task_id:
             raise ProviderError("grsai 异步任务未返回任务 ID")
-        task = db.get(PodTask, task_id)
-        if not task or task.status != TaskStatus.QUEUED:
+        task = db.get(PodTask, task_id, with_for_update=True, populate_existing=True)
+        if not task or task.status != TaskStatus.QUEUED or (task.storage_context or {}).get("run_id") != run_id:
             return "skipped"
         task.provider_task_id = provider_task_id
         task.status = TaskStatus.RUNNING
@@ -146,8 +179,8 @@ async def submit_task_once(task_id: int) -> str:
         return "done"
     except Exception as exc:
         db.rollback()
-        task = db.get(PodTask, task_id)
-        if not task or task.status != TaskStatus.QUEUED:
+        task = db.get(PodTask, task_id, with_for_update=True, populate_existing=True)
+        if not task or task.status != TaskStatus.QUEUED or (run_id and (task.storage_context or {}).get("run_id") != run_id):
             logger.warning(
                 "印花任务提交异常后状态已变化 | task_id=%s exception_type=%s reason=%s",
                 task_id, type(exc).__name__, exc,

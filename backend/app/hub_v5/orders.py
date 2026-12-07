@@ -5,7 +5,7 @@ import io
 from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from ..models import User
 
 from . import service as s, settlements
@@ -272,7 +272,19 @@ def order_trend(db, actor, identity):
     ]}
 
 
-def list_orders(db, actor, identity, start, end, page, size, *, order_number=None, order_statuses=None):
+def matches_seller_sku_prefix(db, prefix):
+    items = MatrixSettlementOrder.order_items
+    if db.bind.dialect.name == "sqlite":
+        skus = func.json_each(items).table_valued("value")
+        sku = func.json_extract(skus.c.value, "$.seller_sku")
+        return select(1).select_from(skus).where(func.instr(sku, prefix) == 1).exists()
+    # MySQL 将关联 JSON_TABLE 的 EXISTS 用作过滤条件时可能漏掉匹配行。
+    pattern = prefix.replace("/", "//").replace("%", "/%").replace("_", "/_") + "%"
+    return func.json_search(items, "one", pattern, literal_column("'/'"), "$[*].seller_sku").is_not(None)
+
+
+def list_orders(db, actor, identity, start, end, page, size, *, order_number=None, seller_sku_prefix=None,
+                order_statuses=None, settlement_status=None):
     env = settlements.environment(db, actor, identity, require_profile=False)
     if start and end and start > end:
         s.fail("开始日期不能晚于结束日期", 422)
@@ -280,14 +292,20 @@ def list_orders(db, actor, identity, start, end, page, size, *, order_number=Non
     number = (order_number or "").strip()
     if number:
         query = query.where(MatrixSettlementOrder.order_number == number)
+    prefix = (seller_sku_prefix or "").strip()
+    if prefix:
+        query = query.where(matches_seller_sku_prefix(db, prefix))
     if order_statuses:
         query = query.where(MatrixSettlementOrder.order_status.in_(order_statuses))
     if start:
         query = query.where(MatrixSettlementOrder.order_created_at >= datetime.combine(start, time.min))
     if end:
         query = query.where(MatrixSettlementOrder.order_created_at <= datetime.combine(end, time.max))
-    total = db.scalar(select(func.count()).select_from(query.subquery()))
     model = settlements.line_model(env)
+    if settlement_status is not None:
+        has_settlement = select(model.id).where(model.order_id == MatrixSettlementOrder.id).exists()
+        query = query.where(has_settlement if settlement_status == "settled" else ~has_settlement)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
     settle_day = select(func.max(model.settled_on)).where(model.order_id == MatrixSettlementOrder.id)
     orders = db.scalars(query.order_by(MatrixSettlementOrder.order_created_at.desc(), settle_day.scalar_subquery().desc(),
                                       MatrixSettlementOrder.id.desc()).offset((page - 1) * size).limit(size)).all()

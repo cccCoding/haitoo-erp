@@ -1,3 +1,8 @@
+import type { PrintFitLibrary } from './creative-materials'
+
+export const materialStyleKinds = { white_image: '白底图', combination: '二段组合' } as const
+export type MaterialStyleKind = keyof typeof materialStyleKinds
+
 export type MaterialStyle = {
   id: number
   template_id: number
@@ -7,6 +12,8 @@ export type MaterialStyle = {
   source_exists: boolean
   white_image_url: string | null
   material_count: number
+  kind: MaterialStyleKind
+  references: { library: PrintFitLibrary; name: string; source_exists: boolean }[]
 }
 
 export function styleOptions(styles: MaterialStyle[], templateId: number | null) {

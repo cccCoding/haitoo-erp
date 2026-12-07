@@ -18,9 +18,10 @@ from .ai_image_storage import key_from_url
 from .ai_images import digest
 from .ai_providers import ProviderError
 from .database import SessionLocal, engine
-from .image_download import UnsafeImageAddress, _validate_url
+from .image_download import ImageDownloadError, UnsafeImageAddress, _validate_url
 from .image_files import add_address, by_content
 from .models import AIImageCandidate, AIImageConversion, ImageFile, PodTask, TaskQueueSetting, TaskStatus
+from .print_fit import FIT, is_intermediate_url
 
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 90
@@ -36,15 +37,31 @@ class LostLease(Exception):
 def enqueue(db, task: PodTask, urls: list[str]):
     from .main import map_task_results
 
-    map_task_results(task, urls)
-    if any(not isinstance(url, str) or not url or len(url) > 4096 for url in urls):
-        raise ProviderError("模型返回的图片地址格式不受支持")
+    def valid_url(url):
+        return isinstance(url, str) and bool(url) and len(url) <= 4096
+
     context = dict(task.storage_context or {})
+    intermediate = context.get("generation_stage") == FIT
+    if intermediate:
+        urls = list(dict.fromkeys(url for url in urls if valid_url(url)))
+        if not urls:
+            raise ProviderError("第一段未返回可用的图片地址")
+    else:
+        if not all(valid_url(url) for url in urls):
+            raise ProviderError("模型返回的图片地址格式不受支持")
+        if context.get("intermediate"):
+            urls = [url for url in urls if not is_intermediate_url(url)]
+            if not urls:
+                raise ProviderError("第二段未返回可用的效果图")
+        map_task_results(task, urls)
     context.setdefault("run_id", uuid4().hex)
     task.storage_context = context
     task.provider_result_urls = urls
     task.status, task.failure_reason = TaskStatus.PROCESSING_IMAGES, None
     task.result_urls, task.result_map, task.completed_at = [], [], None
+    if intermediate:
+        db.add(AIImageConversion(task_id=task.id, run_id=context["run_id"], position=0))
+        return
     seen = set()
     for position, url in enumerate(urls):
         if url not in seen:
@@ -105,6 +122,7 @@ class Work:
     output: dict | None
     original_only: bool
     created_at: datetime
+    intermediate_urls: tuple[str, ...] = ()
 
 
 def claim_one(session_factory=SessionLocal):
@@ -122,7 +140,8 @@ def claim_one(session_factory=SessionLocal):
             db.commit()
             return None
         work = Work(task.id, image.position, task.company_id, task.storage_context, task.provider_result_urls[image.position],
-                    image.source, image.output, image.original_only, image.created_at)
+                    image.source, image.output, image.original_only, image.created_at,
+                    tuple(task.provider_result_urls) if task.storage_context.get("generation_stage") == FIT else ())
         image.state, image.lease_token = "processing", uuid4().hex
         image.lease_expires_at = at + timedelta(seconds=LEASE_SECONDS)
         identity = (image.id, image.lease_token)
@@ -215,6 +234,23 @@ def finalize_task(db, task, images, finished_at):
     task.completed_at = finished_at
 
 
+def finish_intermediate(task, image, output, error):
+    if error:
+        image.state, image.error = "failed", str(error)
+        image.source_unavailable = error.source_unavailable
+        task.status, task.failure_reason = TaskStatus.FAILED, str(error)
+        task.completed_at = image.finished_at
+        return
+    output = {**output, "provider_task_id": task.provider_task_id}
+    image.state, image.output, image.error = "ready", output, None
+    task.storage_context = {"regenerate": True, "intermediate": output,
+        "fit_restarts": task.storage_context.get("fit_restarts", 0)}
+    task.status, task.failure_reason = TaskStatus.QUEUED, None
+    task.provider_task_id = task.provider_result_urls = None
+    task.submitted_at = task.completed_at = None
+    task.submit_attempts = 0
+
+
 def finish(identity, work: Work, output=None, error: ProcessingError | None = None, session_factory=SessionLocal):
     with session_factory() as db:
         task = db.scalar(select(PodTask).where(PodTask.id == work.task_id).with_for_update())
@@ -225,6 +261,12 @@ def finish(identity, work: Work, output=None, error: ProcessingError | None = No
         image.finished_at = datetime.utcnow()
         image.lease_token, image.lease_expires_at = None, None
         mode = work.context.get("mode") or "legacy"
+        if work.intermediate_urls:
+            if error:
+                image.output = {**(image.output or {}), "storage_mode": mode}
+            finish_intermediate(task, image, output, error)
+            db.commit()
+            return
         if error is not None:
             image.state, image.error = "failed", str(error)
             image.output = {**(image.output or {}), "storage_mode": mode}
@@ -239,6 +281,36 @@ def finish(identity, work: Work, output=None, error: ProcessingError | None = No
             AIImageConversion.run_id == image.run_id).order_by(AIImageConversion.position)).all()
         finalize_task(db, task, siblings, image.finished_at)
         db.commit()
+
+
+async def produce_intermediate(identity, work, storage: ConversionStorage, session_factory):
+    def record(output):
+        return {**output, "kind": "intermediate", "storage_mode": work.context["mode"],
+                "bucket": storage.bucket, "base": storage.base, "run_id": work.context["run_id"]}
+
+    if work.output and (ready := await storage.recover(work.output)):
+        return record(ready)
+    for raw_url in work.intermediate_urls:
+        try:
+            source = await storage.source_metadata(raw_url)
+            content = await storage.read(raw_url, source)
+            mime = await asyncio.to_thread(validate_source, content, storage.max_bytes)
+            if storage.direct and source["mime"] != mime:
+                raise ProcessingError("R2 原图类型声明与文件内容不一致", source_unavailable=True)
+        except ProcessingError as exc:
+            if exc.source_unavailable:
+                continue
+            raise
+        except ImageDownloadError as exc:
+            if not exc.retryable:
+                continue
+            raise
+        if storage.direct:
+            return record({**source, "url": storage.url(source["key"]), "original_size": len(content)})
+        output = storage.target(content, mime, "intermediate", work.task_id, work.position, len(content))
+        await asyncio.to_thread(checkpoint, identity, {"output": output}, session_factory)
+        return record(await storage.store(content, output))
+    raise ProcessingError("第一段未生成可用的中间图", source_unavailable=True)
 
 
 async def produce(identity, work, storage: ConversionStorage, session_factory):
@@ -325,6 +397,8 @@ async def process_one(identity, work: Work, http, download, upload, session_fact
 
     async def process():
         storage = ConversionStorage(work.context, work.company_id, http, download, upload)
+        if work.intermediate_urls:
+            return await produce_intermediate(identity, work, storage, session_factory)
         return await produce(identity, work, storage, session_factory)
 
     started = time.monotonic()
@@ -346,6 +420,8 @@ async def process_one(identity, work: Work, http, download, upload, session_fact
             logger.warning("AI 图片传输失败 | task_id=%s position=%s exception_type=%s",
                            work.task_id, work.position, type(exc).__name__)
             error = processing_failure("处理原图", exc)
+        if error and work.intermediate_urls:
+            error = processing_failure("准备印花贴合中间图", error)
         await asyncio.to_thread(finish, identity, work, output, error, session_factory)
         outcome = "failed" if error else output["kind"]
     except LostLease:

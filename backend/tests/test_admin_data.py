@@ -171,6 +171,8 @@ class AdminDataTests(unittest.TestCase):
             ):
                 db.add(UserTemplatePrompt(id=item_id, company_id=company_id, user_id=user_id,
                     template_id=template_id, name=name, content=content, updated_at=updated))
+            db.add(UserTemplatePrompt(id=6, company_id=1, user_id=2, template_id=1,
+                stage='second', name='自然贴合', content='保持花朵清晰', updated_at=updated))
             for item_id, company_id, url in (
                 (1, 1, 'https://cdn.invalid/template-white/company/1/a.png'),
                 (2, 2, 'https://cdn.invalid/template-white/company/2/b.png'),

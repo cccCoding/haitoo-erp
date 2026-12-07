@@ -7,7 +7,9 @@ const emit=defineEmits<{changed:[];close:[];unauthorized:[]}>()
 const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8000'})
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`,...(props.installUuid?{'X-Matrix-Install-UUID':props.installUuid}:{})}})
 const platformNotice=ref('')
-const info=ref<any>(null),error=ref(''),busy=ref(false),manual=ref(false),choice=ref<any>(null)
+type AttentionAction={action:string;label:string}
+const info=ref<any>(null),error=ref(''),busy=ref(false),manual=ref(false)
+const choice=ref<(AttentionAction & {revision:string})|null>(null)
 const pending=computed(()=>['queued','running'].includes(info.value?.state))
 const path=()=>`/hub-v5/run-items/${props.itemId}/attention`
 let disposed=false,generation=0,timer:ReturnType<typeof setInterval>|undefined,polling=false
@@ -19,10 +21,17 @@ async function refresh(start=false){
   if(disposed||id!==generation)return
   const wasPending=pending.value
   info.value=data
+  if(choice.value&&choice.value.revision!==data.revision){
+   choice.value=null
+   error.value='任务状态已变化，请核对最新结果后再处理。'
+  }
+  if(!data.manual_actions.length)manual.value=false
   if(wasPending&&!pending.value)emit('changed')
  }catch(e){if(!disposed&&id===generation)handle(e)}
 }
-async function check(){if(busy.value)return;busy.value=true;error.value='';choice.value=null;manual.value=false;try{await refresh(true)}finally{busy.value=false}}
+function loadStatus(){error.value='';return refresh()}
+async function check(){if(busy.value||pending.value)return;busy.value=true;error.value='';try{await refresh(true)}finally{busy.value=false}}
+function select(action:AttentionAction){error.value='';choice.value={...action,revision:info.value.revision}}
 async function openPlatform(){
  if(busy.value)return
  busy.value=true;error.value=''
@@ -32,42 +41,42 @@ async function save(){
  if(!choice.value||busy.value)return
  const selected=choice.value;++generation;busy.value=true;error.value=''
  try{
-  const {data}=await api.post(`${path()}/resolve`,{renewal_id:props.renewalId,revision:info.value.revision,action:selected.action},auth())
+  const {data}=await api.post(`${path()}/resolve`,{renewal_id:props.renewalId,revision:selected.revision,action:selected.action},auth())
   if(disposed)return
   info.value=data;choice.value=null;manual.value=false;emit('changed')
   if(selected.action==='continue'||selected.action==='end')emit('close')
  }catch(e){handle(e);await refresh()}finally{busy.value=false}
 }
-function consequence(action:string){return ({completed:'将记录为人工确认完成，系统不会再次提交或发布。','not-executed':'确认未执行后，系统将允许继续执行；执行前会再次检查平台。',terminated:'将保留旧活动已结束的记录，继续前检查是否已有新活动。',continue:'将继续尚未完成的步骤，已完成步骤会跳过。',end:'将结束后续执行，已完成的平台操作会保留。'} as Record<string,string>)[action]}
-watch([()=>props.itemId,()=>props.renewalId],()=>{info.value=null;manual.value=false;choice.value=null;platformNotice.value='';void check()})
-onMounted(()=>{void check();timer=setInterval(async()=>{if(disposed||busy.value||polling||!pending.value)return;polling=true;try{await refresh()}finally{polling=false}},3000)})
+function consequence(action:string){return ({completed:'将记录为人工确认完成，系统不会再次提交或发布。','not-executed':'将登记为尚未执行。请核实平台结果，后续可单独选择继续执行。',terminated:'将保留旧活动已结束的记录，继续前检查是否已有新活动。',continue:'将继续尚未完成的步骤，已完成步骤会跳过。',end:'将结束后续执行，已完成的平台操作会保留。'} as Record<string,string>)[action]}
+watch([()=>props.itemId,()=>props.renewalId],()=>{info.value=null;manual.value=false;choice.value=null;platformNotice.value='';void loadStatus()},{immediate:true})
+onMounted(()=>{timer=setInterval(async()=>{if(disposed||busy.value||polling||!pending.value)return;polling=true;try{await refresh()}finally{polling=false}},3000)})
 onUnmounted(()=>{disposed=true;++generation;if(timer)clearInterval(timer)})
 </script>
 
 <template>
-<section class="attention-panel" aria-label="处理问题" :aria-busy="busy||pending">
+<section class="attention-panel" aria-label="处理问题" :aria-busy="busy">
  <p v-if="error" class="attention-error" role="alert">{{error}}</p>
  <template v-if="info">
   <p v-if="info.completed" role="status">已完成</p>
   <div><b>发生了什么</b><p>{{info.problem}}</p></div>
-  <div aria-live="polite"><b>系统查到了什么</b><p>{{info.message}}</p><small v-if="info.source==='manual'">本项结果包含人工确认记录</small></div>
+  <div aria-live="polite"><b>核对状态</b><p>{{pending?(info.state==='queued'?'等待原设备核对…':'正在核对平台结果…'):info.message}}</p><small v-if="info.source==='manual'">本项结果包含人工确认记录</small></div>
   <p v-if="platformNotice" role="status">{{platformNotice}}</p>
-  <p v-if="pending" role="status">{{info.state==='queued'?'等待原设备检查…':'正在检查平台结果…'}} 检查不会提交商品或创建活动。</p>
-  <p v-if="info.check_unavailable_reason">{{info.check_unavailable_reason}}</p>
+  <p v-if="info.check_unavailable_reason&&(pending||info.check_unavailable_reason!==info.message)">{{info.check_unavailable_reason}}</p>
   <div v-if="!choice" class="attention-actions">
-   <button v-for="action in info.actions" :key="action.action" type="button" :disabled="busy||pending" @click="choice=action">{{action.label}}</button>
-   <button type="button" :disabled="busy||pending||!info.check_available" @click="check">重新检查</button>
+   <button v-if="info.manual_actions.length" class="attention-primary" type="button" :aria-expanded="manual" :disabled="busy" @click="manual=!manual">人工确认</button>
+   <button v-for="action in info.actions" :key="action.action" type="button" :disabled="busy||pending" @click="select(action)">{{action.label}}</button>
    <button type="button" :disabled="busy||!info.check_available" @click="openPlatform">查看平台</button>
-   <button v-if="info.manual_actions.length" type="button" :disabled="busy||pending" @click="manual=!manual">人工确认</button>
+   <button type="button" :disabled="busy||pending||!info.check_available" @click="check">{{info.state==='completed'?'重新核对':'自动核对'}}</button>
    <button type="button" :disabled="busy" @click="emit('close')">稍后处理</button>
   </div>
-  <div v-if="manual&&!choice" class="attention-manual"><p>请先在原 HubStudio 环境查看平台实际结果，再选择：</p><button v-for="action in info.manual_actions" :key="action.action" type="button" :disabled="busy" @click="choice=action">{{action.label}}</button></div>
-  <div v-if="choice" class="attention-confirm"><p>{{consequence(choice.action)}}</p><button type="button" :disabled="busy" @click="choice=null">返回</button><button type="button" :disabled="busy" @click="save">确认{{choice.label}}</button></div>
+  <div v-if="manual&&!choice" class="attention-manual"><p>请根据原 HubStudio 环境中的平台实际结果选择。</p><button v-for="action in info.manual_actions" :key="action.action" type="button" :disabled="busy" @click="select(action)">{{action.label}}</button></div>
+  <div v-if="choice" class="attention-confirm"><p>{{consequence(choice.action)}}</p><button type="button" :disabled="busy" @click="choice=null">返回</button><button class="attention-primary" type="button" :disabled="busy" @click="save">{{choice.label.startsWith('确认')?choice.label:`确认${choice.label}`}}</button></div>
  </template>
- <div v-else><p role="status">{{error?'未取得当前处理状态':'正在检查处理状态…'}}</p><button v-if="error" type="button" :disabled="busy" @click="check">重新检查</button></div>
+ <div v-else><p role="status">{{error?'未取得当前处理状态':'正在加载处理状态…'}}</p><button v-if="error" type="button" @click="loadStatus">重新加载</button></div>
 </section>
 </template>
 
 <style scoped>
 .attention-panel{display:grid;gap:16px;padding:18px;border:1px solid var(--erp-border);border-radius:8px;background:var(--erp-surface-subtle);color:#556078;font-size:13px}.attention-panel b{color:#424c64;font-weight:600}.attention-panel p{margin:6px 0;line-height:1.7;overflow-wrap:anywhere}.attention-panel small{color:var(--erp-muted)}.attention-actions,.attention-manual,.attention-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.attention-manual p,.attention-confirm p{width:100%}.attention-panel button,.attention-panel a{margin:0;padding:7px 12px;border:1px solid var(--erp-control-border);border-radius:6px;background:white;color:var(--erp-primary);font:inherit;font-size:12px;text-decoration:none;cursor:pointer}.attention-panel button:disabled{opacity:.45;cursor:not-allowed}.attention-panel button:focus-visible,.attention-panel a:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}.attention-error{color:#b84a51}
+.attention-panel .attention-primary{background:var(--erp-primary);border-color:var(--erp-primary);color:white}
 </style>
