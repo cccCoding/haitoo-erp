@@ -21,6 +21,7 @@ import TaskResultGallery from './TaskResultGallery.vue'
 import AIImagePreparationPanel from './AIImagePreparationPanel.vue'
 import MemberAISettings from './MemberAISettings.vue'
 import MemberGroupCard from './MemberGroupCard.vue'
+import SupplyAccountMenu from './SupplyAccountMenu.vue'
 import { uploadCreativeImages, type CreativeSubmissionNotice, type CreativeUploadAsset } from './creative-upload'
 import InfringementToggle from './InfringementToggle.vue'
 import InfringementBadge from './InfringementBadge.vue'
@@ -3432,9 +3433,21 @@ onUnmounted(() => {
         </div>
       </nav>
     </aside>
-    <section class="content"><header><div><h1>{{ pageTitle }}</h1></div><div class="context"><button v-if="canEditMyAccount" class="member account-button" @click="openMyAccountDialog">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</button><span v-else class="member">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</span><button class="ghost" @click="logout">退出</button></div></header>
+    <section class="content">
+      <header :class="{ 'supply-user-header': user?.role === 'supply_user' }">
+        <div><h1>{{ pageTitle }}</h1></div>
+        <SupplyAccountMenu v-if="user?.role === 'supply_user'" :key="user.id" :name="user.name" :expires-at="user.supply_expires_at" @logout="logout" />
+        <div v-else class="context">
+          <button v-if="canEditMyAccount" class="member account-button" @click="openMyAccountDialog">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</button>
+          <span v-else class="member">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</span>
+          <button class="ghost" @click="logout">退出</button>
+        </div>
+      </header>
       <TitleLibrary v-if="page==='title-library'" :token="token" :user="user" />
-      <SupplyCatalog v-if="page==='supply'" :token="token" :user="user" :initial-tab="String(route.query.tab || '')" @unauthorized="logout" />
+      <template v-if="page === 'supply'">
+        <SupplyCatalog v-if="user" :token="token" :user="user" :initial-tab="String(route.query.tab || '')"
+          @unauthorized="logout" @expiry-loaded="user && (user.supply_expires_at = $event)" />
+      </template>
       <OperationStatistics v-else-if="page==='operation-statistics' && user?.role==='company_admin'" :token="token" />
       <FinancePage v-else-if="page==='finance' && user?.role==='company_admin'" :token="token" :user="user" @unauthorized="logout" />
       <section v-else-if="page==='templates'" class="page"><div class="toolbar"><input v-model="templateQuery" placeholder="搜索模板名称"/><div v-if="user?.role==='company_admin'" class="toolbar-actions"><button class="primary" @click="openTemplateDialog()">新增模板</button></div></div><div class="template-layout"><section class="groups"><div class="groups-heading"><h3>模板分类</h3><button v-if="user?.role==='company_admin'" class="add-group" @click="showGroupDialog=true">新增</button></div><button :class="{selected:activeGroupId===null}" @click="activeGroupId=null">全部模板</button><div v-for="group in templateGroups" :key="group.id" class="template-group-item"><button :class="{selected:activeGroupId===group.id}" @click="activeGroupId=group.id">{{group.name}}</button><button v-if="user?.role==='company_admin' && !group.is_platform && templateGroupIsEmpty(group.id)" class="template-group-delete" :aria-label="`删除空模板分类 ${group.name}`" :title="`删除空模板分类 ${group.name}`" @click.stop="deleteTemplateGroup(group)">×</button></div></section><section><div class="section-heading"><h2>{{activeGroupId ? templateGroups.find(g=>g.id===activeGroupId)?.name : '全部模板'}}</h2><span>共 {{filteredTemplates.length}} 个模板</span></div><div class="template-grid"><article v-for="t in filteredTemplates" :key="t.id" class="template-card"><button v-if="hasTemplateCover(t)" type="button" class="template-image hasCover template-image-button" :aria-label="`查看 ${t.name} 大图`" title="查看大图" @click="openTemplateCoverPreview(t)"><img :src="templateCoverUrl(t)" :alt="t.name"/></button><div v-else class="template-image"><span>{{t.name.includes('T恤')?'♧':'♔'}}</span></div><h3>{{t.name}}</h3><p v-if="t.description" class="template-description">{{t.description}}</p><section v-if="isDesignRole && t.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{t.design_note}}</p></section><span v-if="['company_admin','design_leader'].includes(user?.role)" class="template-public-badge">{{t.design_public ? '已公开给美工部' : '未公开给美工部'}}</span><div class="template-actions"><button v-if="['company_admin','design_leader'].includes(user?.role)" :disabled="templateVisibilityBusy===t.id" @click="toggleTemplateVisibility(t)">{{t.design_public ? '取消公开' : '公开给美工部'}}</button><button v-if="user?.role==='design_leader'" @click="openTemplateNote(t)">{{t.design_note ? '编辑备注' : '添加备注'}}</button><button @click="useTemplate(t)">AI 创作 →</button><template v-if="!t.is_platform && user?.role==='company_admin'"><button @click="openTemplateDialog(t)">编辑</button><button class="danger" @click="deleteTemplate(t)">删除</button></template></div></article><p v-if="!filteredTemplates.length" class="empty">没有符合条件的模板。</p></div></section></div></section>
@@ -4515,6 +4528,12 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.supply-user-header { gap:12px; }
+.supply-user-header h1 { white-space:nowrap; }
+@media (max-width:560px) {
+  .content header.supply-user-header { gap:8px; padding-inline:12px; }
+  .supply-user-header h1 { font-size:18px; }
+}
 .sku-task-table .task-list-grid {
   grid-template-columns:.42fr .55fr .75fr .8fr .95fr 1.2fr 1.1fr .75fr minmax(0,1.35fr) 1.05fr .75fr minmax(0,1.3fr) 1.65fr;
   min-width:1420px;
