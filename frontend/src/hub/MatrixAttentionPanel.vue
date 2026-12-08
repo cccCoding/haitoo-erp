@@ -2,16 +2,16 @@
 import {ref,computed,onMounted,onUnmounted,watch} from 'vue'
 import axios from 'axios'
 import {matrixRequestError} from './matrix'
-const props=defineProps<{token:string;installUuid?:string;itemId:number;renewalId?:number}>()
-const emit=defineEmits<{changed:[];close:[];unauthorized:[]}>()
-const api=axios.create({baseURL:import.meta.env.VITE_API_URL||'http://localhost:8000'})
+const props=defineProps<{token:string;installUuid?:string;itemId:number;renewalId?:number;companyId?:number}>()
+const emit=defineEmits<{changed:[];close:[];unauthorized:[];busy:[value:boolean]}>()
+const api=axios.create({baseURL:import.meta.env.VITE_API_URL||(props.companyId?'http://localhost:8001':'http://localhost:8000')})
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`,...(props.installUuid?{'X-Matrix-Install-UUID':props.installUuid}:{})}})
 const platformNotice=ref('')
 type AttentionAction={action:string;label:string}
 const info=ref<any>(null),error=ref(''),busy=ref(false),manual=ref(false)
 const choice=ref<(AttentionAction & {revision:string})|null>(null)
 const pending=computed(()=>['queued','running'].includes(info.value?.state))
-const path=()=>`/hub-v5/run-items/${props.itemId}/attention`
+const path=()=>`${props.companyId?`/admin/matrix/companies/${props.companyId}`:'/hub-v5'}/run-items/${props.itemId}/attention`
 let disposed=false,generation=0,timer:ReturnType<typeof setInterval>|undefined,polling=false
 function handle(e:any){if(e.response?.status===401)emit('unauthorized');error.value=matrixRequestError(e)}
 async function refresh(start=false){
@@ -48,7 +48,8 @@ async function save(){
  }catch(e){handle(e);await refresh()}finally{busy.value=false}
 }
 function consequence(action:string){return ({completed:'将记录为人工确认完成，系统不会再次提交或发布。','not-executed':'将登记为尚未执行。请核实平台结果，后续可单独选择继续执行。',terminated:'将保留旧活动已结束的记录，继续前检查是否已有新活动。',continue:'将继续尚未完成的步骤，已完成步骤会跳过。',end:'将结束后续执行，已完成的平台操作会保留。'} as Record<string,string>)[action]}
-watch([()=>props.itemId,()=>props.renewalId],()=>{info.value=null;manual.value=false;choice.value=null;platformNotice.value='';void loadStatus()},{immediate:true})
+watch([()=>props.companyId,()=>props.itemId,()=>props.renewalId],()=>{info.value=null;manual.value=false;choice.value=null;platformNotice.value='';void loadStatus()},{immediate:true})
+watch(busy,value=>emit('busy',value),{flush:'sync'})
 onMounted(()=>{timer=setInterval(async()=>{if(disposed||busy.value||polling||!pending.value)return;polling=true;try{await refresh()}finally{polling=false}},3000)})
 onUnmounted(()=>{disposed=true;++generation;if(timer)clearInterval(timer)})
 </script>

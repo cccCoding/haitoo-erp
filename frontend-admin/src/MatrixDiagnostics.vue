@@ -2,6 +2,7 @@
 import {computed,onMounted,onUnmounted,ref,watch} from 'vue'
 import axios from 'axios'
 import MatrixDateRangePicker from './MatrixDateRangePicker.vue'
+import MatrixAttentionPanel from '../../frontend/src/hub/MatrixAttentionPanel.vue'
 import MatrixRunViewer from '../../frontend/src/hub/MatrixRunViewer.vue'
 import {createRunViewer,formatRunLogs} from '../../frontend/src/hub/run-viewer'
 import {label} from '../../frontend/src/hub/matrix'
@@ -17,6 +18,9 @@ const defaults=()=>({start:day(new Date(Date.now()-6*86400000)),end:day(new Date
 const filters=ref({...defaults(),...props.initialFilters}),applied=ref({...filters.value})
 const kind=ref<'runs'|'fires'>('runs'),page=ref(1),rows=ref<any[]>([]),total=ref<number|null>(null),loading=ref(false),error=ref(''),asOf=ref('')
 const selectedRun=ref(false),runView=ref<'overview'|'logs'>('overview'),notice=ref('')
+type RenewalTarget={id:number;name:string;external_id:string}
+const resolution=ref<{itemId:number;environmentName:string;renewals:RenewalTarget[];renewalId?:number}|null>(null)
+const resolutionBusy=ref(false)
 const fireStatus:Record<string,string>={created:'已创建运行',missed:'未执行',waiting_device:'待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'}
 const statuses=['queued','running','succeeded','failed','partial_success','awaiting_attention','waiting_verification','cancelled']
 const size=computed(()=>props.issues?10:25),pages=computed(()=>Math.max(1,Math.ceil((total.value||0)/size.value)))
@@ -49,8 +53,14 @@ async function switchKind(value:'runs'|'fires'){
  kind.value=value;filters.value.status='';filters.value.unresolved=false;filters.value.run_id='';filters.value.q='';page.value=1;rows.value=[];total.value=null;await query()
 }
 async function paginate(value:number){page.value=value;await load()}
-async function openRun(id:number,item:number|null=null){selectedRun.value=true;runView.value='overview';notice.value='';await viewer.open({id},item)}
-function closeRun(){selectedRun.value=false;viewer.close()}
+async function openRun(id:number,item:number|null=null){closeResolution();selectedRun.value=true;runView.value='overview';notice.value='';await viewer.open({id},item)}
+function closeRun(){closeResolution();selectedRun.value=false;viewer.close()}
+function openResolution(item:any){
+ const renewals:RenewalTarget[]=item.attention_renewals||[]
+ resolution.value={itemId:item.id,environmentName:item.environment_name||`环境 #${item.environment_id}`,renewals,renewalId:renewals[0]?.id}
+}
+function closeResolution(){resolution.value=null;resolutionBusy.value=false}
+function resolutionChanged(){void viewer.load();void load(true)}
 async function copyLogs(){try{await navigator.clipboard.writeText(formatRunLogs(events.value));notice.value=more.value?'已复制已加载日志，仍有更多日志可加载':'当前范围日志已复制'}catch{notice.value='复制失败，请检查剪贴板权限后重试'}}
 watch(()=>props.initialFilters,async value=>{if(!value||props.issues)return;kind.value='runs';filters.value={...defaults(),...value};await query()})
 watch(()=>props.companyId,()=>{++sequence;closeRun();rows.value=[];total.value=null;filters.value=defaults();applied.value={...filters.value};page.value=1;void load()})
@@ -92,10 +102,25 @@ defineExpose({refresh:()=>load()})
   </tbody></table></div>
   <footer><span>{{total===null?'尚未加载':`共 ${total} 条`}}<small v-if="issues&&asOf"> · 更新于 {{time(asOf)}}</small></span><div><button class="secondary" :disabled="loading||page<=1" @click="paginate(page-1)">上一页</button><span>{{page}} / {{pages}}</span><button class="secondary" :disabled="loading||page>=pages" @click="paginate(page+1)">下一页</button></div></footer>
  </div>
- <MatrixRunViewer v-if="selectedRun&&run" :run="run" :events="events" :item-id="itemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="more" :busy="false" :from-history="true" :can-manage="false" :resolving="false" :notice="notice" :flash-sales-available="false" @close="closeRun" @back="closeRun" @select="viewer.select" @refresh="viewer.load()" @copy="copyLogs"/>
+ <MatrixRunViewer v-if="selectedRun&&run" :run="run" :events="events" :item-id="itemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="more" :busy="resolutionBusy" :from-history="true" :can-manage="false" can-resolve :resolving="!!resolution" :notice="notice" :flash-sales-available="false" @close="resolution?closeResolution():closeRun()" @back="closeRun" @select="viewer.select" @refresh="viewer.load()" @copy="copyLogs" @resolve="openResolution">
+  <template #resolution>
+   <template v-if="resolution">
+    <p class="dx-resolution-environment">{{resolution.environmentName}}</p>
+    <label v-if="resolution.renewals.length" class="dx-resolution-renewal">续期活动
+     <select v-model="resolution.renewalId" :disabled="resolutionBusy">
+      <option v-for="renewal in resolution.renewals" :key="renewal.id" :value="renewal.id">{{renewal.name}} · {{renewal.external_id}}</option>
+     </select>
+    </label>
+    <MatrixAttentionPanel :key="resolution.renewalId??resolution.itemId" :token="token" :company-id="companyId" :item-id="resolution.itemId" :renewal-id="resolution.renewalId" @changed="resolutionChanged" @close="closeResolution" @busy="resolutionBusy=$event" @unauthorized="emit('unauthorized')"/>
+   </template>
+  </template>
+ </MatrixRunViewer>
 </section>
 </template>
 <style scoped>
+.dx-resolution-environment{margin:0 0 12px;color:var(--admin-muted);overflow-wrap:anywhere}
+.dx-resolution-renewal{display:grid;gap:6px;max-width:440px;margin:0 0 12px;color:var(--admin-muted);font-size:12px}
+.dx-resolution-renewal select{min-width:0;width:100%}
 .diagnostics{min-width:0}.dx-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:16px 20px;margin-bottom:16px}.dx-heading h2{margin:0;font-size:16px}.dx-heading h2 span{margin-left:10px;color:var(--admin-primary);font-size:13px}.dx-heading p,.dx-note{margin:8px 0;color:var(--admin-muted);font-size:12px;line-height:1.7}.dx-modes{display:flex;gap:12px;margin:0 0 14px}.dx-modes button{min-height:40px;padding:8px 14px;border-radius:6px;font:inherit;font-size:12px;cursor:pointer;width:auto;background:var(--admin-surface);color:var(--admin-muted);border:1px solid var(--admin-border)}.dx-modes button.active{color:var(--admin-primary);border-color:var(--admin-primary)}.dx-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;padding:16px 18px;margin-bottom:12px}.dx-filters label{display:flex;flex:1 1 145px;min-width:0;flex-direction:column;gap:6px;font-size:12px;color:var(--admin-muted)}.dx-filters input,.dx-filters select{width:100%;min-height:40px;font-size:12px}.dx-filters label.dx-check{flex-direction:row;align-items:center;min-height:40px;flex-basis:195px}.dx-check input{width:16px;height:16px;min-height:0}.dx-filters button{width:auto}.dx-scroll{overflow:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-size:12px;text-align:left}th,td{padding:12px 16px;border-bottom:1px solid var(--admin-border);line-height:1.7;vertical-align:top;min-width:100px}th{white-space:nowrap;background:var(--admin-surface-soft,#f8fafc);color:var(--admin-muted);font-size:11px;font-weight:500}td small{display:block;color:var(--admin-muted);font-size:11px;overflow-wrap:anywhere}td b{font-weight:600}.dx-environments{min-width:180px;max-width:320px;overflow-wrap:anywhere}.dx-environment-name{display:block}.dx-environment-name+.dx-environment-name{margin-top:4px}.dx-reason{min-width:220px;max-width:400px;overflow-wrap:anywhere}.dx-empty{text-align:center;padding:32px;color:var(--admin-muted)}.dx-results{margin-bottom:18px}.dx-results footer{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;font-size:12px;color:var(--admin-muted)}footer>div{display:flex;gap:12px;align-items:center}footer small{font-size:11px}.dx-link{width:auto;min-height:30px;margin:0;padding:0;border:0;background:transparent;color:var(--admin-primary);font:inherit;cursor:pointer;text-align:left}.dx-link:hover{text-decoration:underline}.dx-error{padding:12px;color:#b4233b;background:#fff1f2;border-radius:var(--admin-radius);font-size:12px}.dx-error button{margin-left:10px}.diagnostics :deep(.rv-dialog .rv-primary){background:var(--admin-primary);border-color:var(--admin-primary)}.diagnostics :deep(.rv-tabs button.active){color:var(--admin-primary);border-color:var(--admin-primary)}.diagnostics :deep(.rv-environments button.selected){color:var(--admin-primary);background:var(--admin-primary-soft);border-color:var(--erp-primary-border)}
 @media(max-width:700px){.dx-filters{padding:14px}.dx-filters label{flex-basis:calc(50% - 6px)}.dx-filters button{flex:1}.dx-heading{padding:14px}.dx-results footer{align-items:flex-start;flex-direction:column}.dx-results footer>div{align-self:flex-end}.dx-modes button{flex:1}.dx-heading p{max-width:100%}}
 </style>

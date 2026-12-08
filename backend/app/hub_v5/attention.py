@@ -9,8 +9,8 @@ from .. import hub
 from ..models import HubAgent, HubUploadTask, User, SupplyJob
 from ..supply_common import digest
 from . import service as s, permissions, flash_sales as flash, listing
-from .models import (MatrixAttentionCheck as Check, MatrixItem, MatrixRun, MatrixEnvironment,
-                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixCollection, MatrixShop)
+from .models import (MatrixAttentionCheck as Check, MatrixCompany, MatrixItem, MatrixRun, MatrixEnvironment,
+                     MatrixDevice, MatrixAccess, MatrixAttempt, MatrixCollection, MatrixShop, MatrixCommand)
 
 CAPABILITY = 'attention.check'
 EDITABLE = {'awaiting_attention', 'failed', 'partial_success'}
@@ -26,13 +26,23 @@ def revision(db, item):
 
 def target(db, actor, item_id, renewal_id=None):
     item = s.owned(db, MatrixItem, item_id, actor)
-    run = s.run_access(db, actor, item.run_id, manage=True)
-    if not db.scalar(select(MatrixAccess.id).where(MatrixAccess.environment_id == item.environment_id, MatrixAccess.environment_id.in_(s.accessible_ids(db, actor)))): s.fail('环境已不可访问', 403)
+    if getattr(actor, 'platform_management', False):
+        run = s.owned(db, MatrixRun, item.run_id, actor)
+        s.owned(db, MatrixEnvironment, item.environment_id, actor)
+    else:
+        run = s.run_access(db, actor, item.run_id, manage=True)
+        if not db.scalar(select(MatrixAccess.id).where(MatrixAccess.environment_id == item.environment_id, MatrixAccess.environment_id.in_(s.accessible_ids(db, actor)))): s.fail('环境已不可访问', 403)
     row = None
     if renewal_id is not None:
         row = s.owned(db, flash.Renewal, renewal_id, actor)
         if row.item_id != item.id: s.fail('活动不属于此执行项', 404)
     return item, run, row
+
+
+def original_access(db, item):
+    return db.scalar(select(MatrixAccess.id).where(MatrixAccess.agent_id == item.agent_id,
+        MatrixAccess.environment_id == item.environment_id, MatrixAccess.available.is_(True),
+        MatrixAccess.seen_at >= s.utcnow()-timedelta(minutes=5)))
 
 
 def active(db, agent_id=None, company_id=None):
@@ -61,6 +71,7 @@ def invalidate(db, item):
 
 
 def context(db, actor, item, run, row):
+    platform = getattr(actor, 'platform_management', False)
     version = revision(db, item)
     unstarted = row is not None and flash.is_unstarted(item, row)
     check = db.scalar(select(Check).where(Check.item_id == item.id, Check.renewal_id == (row.id if row else None))
@@ -70,8 +81,8 @@ def context(db, actor, item, run, row):
     state = check.status if usable else 'idle'
     device, agent = db.get(MatrixDevice, item.agent_id), db.get(HubAgent, item.agent_id)
     reason = None
-    target_env = s.frozen_target(run, item)
-    key = s.profile_key(target_env)
+    target_env = next((env for env in run.frozen.get('environments', []) if env['id'] == item.environment_id), {})
+    key = s.profile_key(target_env) if target_env.get('site') and target_env.get('container_code') else None
     retry_label = '继续执行' if unstarted else '重新检查'
     if not key:
         reason = '当前站点或店铺类型暂不支持秒杀续期' if unstarted else '当前站点或店铺类型暂不支持处理检查'
@@ -81,6 +92,13 @@ def context(db, actor, item, run, row):
         reason = '原设备的 Hub 团队身份已变化，请检查设备配置'
     elif device.paused or device.local_paused or not device.hub_connected:
         reason = f'请恢复原设备连接并解除暂停后{retry_label}'
+    elif platform:
+        owner = db.get(User, run.owner_id)
+        company = db.get(MatrixCompany, item.company_id)
+        if not company or not company.enabled:
+            reason = '当前公司未启用矩阵，原设备无法核对'
+        elif not owner or agent.user_id != run.owner_id or not permissions.tasks_allowed(db, owner, run.frozen['config']['tasks']) or not original_access(db, item):
+            reason = '原设备已无此任务或环境的访问权限'
     resume_reason = reason
     if not reason and not s.device_supports(device, CAPABILITY, key, target_env['container_code']):
         reason = '原连接器不支持处理检查，请更新连接器；仍可人工确认'
@@ -127,7 +145,7 @@ def context(db, actor, item, run, row):
             'problem': ('本项已完成' if row and row.stage == 'published' or not row and item.status == 'succeeded' else row.error if row and row.error else item.error or '执行中断，需要检查当前结果'),
             'message': result.get('message') or reason or ('正在读取原环境结果…' if pending else '尚未检查当前结果'),
             'outcome': result.get('outcome'), 'source': decision.get('source') or result.get('source'), 'actions': actions, 'completed': bool(row and row.stage == 'published' or not row and item.status == 'succeeded'),
-            'manual_actions': manual, 'check_available': not reason and not unstarted and (editable if row else item.status not in {'queued', 'running'}),
+            'manual_actions': manual, 'check_available': not reason and not unstarted and (editable if row or platform else item.status not in {'queued', 'running'}),
             'check_unavailable_reason': reason, 'continue_unavailable_reason': resume_reason if unstarted else None,
             'platform_url': platform_url(key, row is not None)}
 
@@ -157,15 +175,34 @@ def start(db, actor, item_id, renewal_id=None):
     return context(db, actor, item, run, row)
 
 
+def open_platform(db, actor, item_id, renewal_id=None):
+    s.guard(db, actor.company_id)
+    item, run, row = target(db, actor, item_id, renewal_id)
+    info = context(db, actor, item, run, row)
+    if not info['check_available']: s.fail(info['check_unavailable_reason'] or '当前不可打开原环境')
+    env = db.get(MatrixEnvironment, item.environment_id)
+    existing = db.scalar(select(MatrixCommand.id).where(MatrixCommand.agent_id == item.agent_id,
+        MatrixCommand.kind == 'open_platform', MatrixCommand.acknowledged_at.is_(None), MatrixCommand.expires_at > s.utcnow(),
+        MatrixCommand.payload['container_code'].as_string() == env.container_code,
+        MatrixCommand.payload['hub_identity'].as_string() == env.hub_identity,
+        MatrixCommand.payload['url'].as_string() == info['platform_url']))
+    if not existing:
+        db.add(MatrixCommand(company_id=actor.company_id, agent_id=item.agent_id, kind='open_platform',
+            payload={'container_code': env.container_code, 'hub_identity': env.hub_identity, 'url': info['platform_url']},
+            expires_at=s.utcnow()+timedelta(minutes=2)))
+    s.audit(db, actor, 'attention.open_platform', item.id, {'renewal_id': renewal_id})
+    db.commit()
+    return {'message': '已通知原设备打开平台，请切换到对应的 HubStudio 环境查看'}
+
+
 def agent_context(db, agent, check):
     if not check or check.company_id != agent.company_id or check.agent_id != agent.id: s.fail('检查不存在', 404)
     item, run, row = target(db, db.get(User, agent.user_id), check.item_id, check.renewal_id)
-    if run.owner_id != agent.user_id: s.fail('检查设备身份已变化', 403)
+    if item.agent_id != agent.id or run.owner_id != agent.user_id: s.fail('检查设备身份已变化', 403)
     s.enabled(db, agent.company_id)
     permissions.require_tasks(db, db.get(User, agent.user_id), run.frozen['config']['tasks'])
     env, device = db.get(MatrixEnvironment, item.environment_id), db.get(MatrixDevice, agent.id)
-    access = db.scalar(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id, MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))
-    if not device or device.hub_identity != env.hub_identity or not access or access.seen_at < s.utcnow()-timedelta(minutes=5): s.fail('原环境身份或访问权限已变化')
+    if not device or device.hub_identity != env.hub_identity or not original_access(db, item): s.fail('原环境身份或访问权限已变化')
     require_idle(db, item)
     if not s.profile_key(s.frozen_target(run, item)): s.fail('当前站点或店铺类型暂不支持处理检查', 422)
     if check.expires_at <= s.utcnow() or check.revision != revision(db, item): s.fail('检查已过期，请重新检查')

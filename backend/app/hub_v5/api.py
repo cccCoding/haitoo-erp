@@ -1147,22 +1147,4 @@ def attention_report(identity: int, payload: AttentionReport, agent=Depends(agen
 @router.post('/run-items/{identity}/attention/platform')
 def attention_open_platform(identity: int, payload: AttentionTarget, actor=Depends(matrix_user), db=Depends(get_db)):
     from . import attention
-    s.guard(db, actor.company_id)
-    item, run, row = attention.target(db, actor, identity, payload.renewal_id)
-    info = attention.context(db, actor, item, run, row)
-    if not info['check_available']: s.fail(info['check_unavailable_reason'] or '当前不可打开原环境')
-    env = db.get(MatrixEnvironment, item.environment_id)
-    device = db.get(MatrixDevice, item.agent_id)
-    if device.hub_identity != env.hub_identity: s.fail('原环境身份已变化')
-    existing = db.scalar(select(MatrixCommand.id).where(MatrixCommand.agent_id == item.agent_id,
-        MatrixCommand.kind == 'open_platform', MatrixCommand.acknowledged_at.is_(None), MatrixCommand.expires_at > s.utcnow(),
-        MatrixCommand.payload['container_code'].as_string() == env.container_code,
-        MatrixCommand.payload['hub_identity'].as_string() == env.hub_identity,
-        MatrixCommand.payload['url'].as_string() == info['platform_url']))
-    if not existing:
-        db.add(MatrixCommand(company_id=actor.company_id, agent_id=item.agent_id, kind='open_platform',
-            payload={'container_code': env.container_code, 'hub_identity': env.hub_identity, 'url': info['platform_url']},
-            expires_at=s.utcnow()+timedelta(minutes=2)))
-    s.audit(db, actor, 'attention.open_platform', item.id, {'renewal_id': payload.renewal_id})
-    db.commit()
-    return {'message': '已通知原设备打开平台，请切换到对应的 HubStudio 环境查看'}
+    return attention.open_platform(db, actor, identity, payload.renewal_id)

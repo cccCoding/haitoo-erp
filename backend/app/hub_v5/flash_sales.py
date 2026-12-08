@@ -82,7 +82,7 @@ def remember_transferred_result(previous, row, activity, next_run_id):
     }}}
 
 
-def add_run_results(db, detail, company_id, environment_query=None):
+def add_run_results(db, detail, company_id, environment_query=None, *, include_attention=False):
     if TASK not in detail['tasks'] or not detail['items']:
         return detail
     items = detail['items']
@@ -119,11 +119,14 @@ def add_run_results(db, detail, company_id, environment_query=None):
 
     results = {item['id']: {} for item in items}
     item_statuses = {item['id']: item['status'] for item in items}
+    attention_renewals = {item['id']: [] for item in items} if include_attention else {}
     published = {}
     for row, activity, name in records:
         outcome = result_row(row, activity, item_statuses.get(row.item_id), summaries.get(row.item_id, {}), name)
         if row.item_id in results:
             results[row.item_id][activity.id] = outcome
+        if row.item_id in attention_renewals and row.stage not in {'published', 'cancelled', 'skipped'}:
+            attention_renewals[row.item_id].append({'id': row.id, 'name': activity.name, 'external_id': activity.external_id})
         if row.stage == 'published':
             published[activity.id] = outcome
 
@@ -144,6 +147,8 @@ def add_run_results(db, detail, company_id, environment_query=None):
                 else:
                     outcomes[activity_id] = {**saved, 'status': status, 'name': saved.get('name') or activity_names.get(activity_id)}
         item['flash_sale_results'] = list(outcomes.values())
+        if include_attention:
+            item['attention_renewals'] = attention_renewals[item['id']]
     return detail
 
 

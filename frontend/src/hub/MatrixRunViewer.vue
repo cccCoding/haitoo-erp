@@ -4,7 +4,7 @@ import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus,shopTypeLabel,historyTaskName,
  collectionStepOptions,collectionStepResult,type CollectionStep} from './matrix'
 import FlashSaleResults from './FlashSaleResults.vue'
-const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean;collectionRetryError?:string}>()
+const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;canResolve?:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean;collectionRetryError?:string}>()
 const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number];'retry-collection':[itemId?:number,step?:CollectionStep]}>()
 const items=computed(()=>props.run.items||[])
 const verification=computed(()=>verificationItems(props.run))
@@ -45,7 +45,7 @@ let resolutionTrigger:HTMLElement|null=null
 watch(()=>props.resolving,async value=>{
  if(value)resolutionTrigger=document.activeElement instanceof HTMLElement?document.activeElement:null
  await nextTick()
- if(value)resolutionPanel.value?.querySelector<HTMLElement>('select,button')?.focus()
+ if(value)(resolutionPanel.value?.querySelector<HTMLElement>('select,button')||resolutionPanel.value?.querySelector<HTMLElement>('h3'))?.focus()
  else if(resolutionTrigger?.isConnected)resolutionTrigger.focus()
 })
 function tabKeys(event:KeyboardEvent){
@@ -75,7 +75,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
   <div class="rv-progress-row"><span>执行进度 <b>{{finished}} / {{items.length}}</b> 个环境结束</span><div class="rv-progress" role="progressbar" aria-label="环境完成进度" :aria-valuenow="finished" :aria-valuemax="items.length||1" aria-valuemin="0"><i :style="{width:`${items.length?finished/items.length*100:0}%`}"></i></div><button v-if="canRetryAll&&!resolving" :disabled="busy" @click="emit('retry-collection')">重试未完成采集</button></div>
   <div v-if="verification.length" class="rv-verification" role="alert"><b>⚠ 需要你完成验证码或安全验证 · {{verification.length}} 个环境</b><p>请切换到执行设备 {{run.device_name||'对应电脑'}} 的 HubStudio 环境，手动完成 TikTok 邮箱/短信验证码或安全验证。最多等待 10 分钟，完成后任务自动继续。</p><button v-for="item in verification" :key="item.id" @click="emit('select',item.id)">定位 {{item.environment_name||`环境 #${item.environment_id}`}}</button></div>
  </header>
- <div v-if="resolving" ref="resolutionPanel" class="rv-resolution"><h3>处理问题</h3><slot name="resolution"/></div>
+ <div v-if="resolving" ref="resolutionPanel" class="rv-resolution"><h3 tabindex="-1">处理问题</h3><slot name="resolution"/></div>
  <div v-show="!resolving" class="rv-body">
   <aside class="rv-environments" aria-label="运行环境"><div class="rv-nav-title">执行环境 <span>{{items.length}}</span></div><button :class="{selected:itemId===null}" :aria-pressed="itemId===null" @click="emit('select',null)"><b>全部环境</b><span>{{items.length}} 个</span></button><button v-for="item in items" :key="item.id" :class="{selected:itemId===item.id}" :aria-pressed="itemId===item.id" @click="emit('select',item.id)"><b>{{item.environment_name||`环境 #${item.environment_id}`}}</b><span class="rv-dot" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span></button></aside>
   <main class="rv-main">
@@ -104,7 +104,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
       <div v-if="item.status!=='succeeded'&&item.error" class="rv-failure"><b>异常原因</b><p>{{item.error}}</p></div><p v-if="run.tasks?.includes('listing.catalog')&&item.result?.listing" class="rv-result-note">平台结果：{{listingSummary(item.result.listing)}}</p>
       <FlashSaleResults v-if="flashRenewal" :key="item.id" :results="item.flash_sale_results" :summary="item.result?.flash_sale"/>
       <button v-if="flashSalesAvailable!==false&&flashRenewal" @click="emit('flash-sales',item.id)">查看秒杀活动明细</button>
-      <footer class="rv-result-footer"><details class="rv-attempts"><summary>执行尝试 · {{item.attempts?.length||0}} 次</summary><p v-for="attempt in item.attempts" :key="attempt.id">第 {{attempt.number}} 次 · {{label(attempt.status)}} · {{time(attempt.started_at)}}</p><p v-if="!item.attempts?.length">尚未开始执行</p></details><div><button @click="steps(item)">查看步骤 →</button><button v-if="canManage&&['awaiting_attention','failed','partial_success'].includes(item.status)" class="rv-primary" :disabled="busy" @click="emit('resolve',item)">处理问题</button></div></footer>
+      <footer class="rv-result-footer"><details class="rv-attempts"><summary>执行尝试 · {{item.attempts?.length||0}} 次</summary><p v-for="attempt in item.attempts" :key="attempt.id">第 {{attempt.number}} 次 · {{label(attempt.status)}} · {{time(attempt.started_at)}}</p><p v-if="!item.attempts?.length">尚未开始执行</p></details><div><button @click="steps(item)">查看步骤 →</button><button v-if="(canResolve||canManage)&&['awaiting_attention','failed','partial_success'].includes(item.status)" class="rv-primary" :disabled="busy" @click="emit('resolve',item)">处理问题</button></div></footer>
      </article><p v-if="!selectedItems.length&&!loading&&!error" class="rv-empty">暂无执行环境</p>
     </section>
     <section v-show="view==='logs'" id="run-logs-panel" role="tabpanel" aria-labelledby="run-logs-tab" class="rv-logs">

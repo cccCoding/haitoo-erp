@@ -11,8 +11,8 @@ from ..security import current_user, create_matrix_view_token
 from .api import matrix_admin, config as matrix_config, set_connection as set_device_connection, device_command as run_device_command
 from .installers import installers_impl, installer_download, installer_download_url
 from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment, MatrixShop, MatrixEvent, MatrixAttempt, MatrixPlan, MatrixPlanVersion, MatrixFire, MatrixCollection
-from .schemas import MemberPermissionInput, ConnectionInput, DeviceCommand
-from . import service as s, permissions
+from .schemas import MemberPermissionInput, ConnectionInput, DeviceCommand, AttentionTarget, AttentionDecision
+from . import service as s, permissions, attention
 
 router = APIRouter(prefix="/hub-v5/admin", tags=["矩阵管理"])
 # 平台管理员没有公司会话；按所选公司生成受限操作身份，审计仍记录平台管理员本人。
@@ -257,7 +257,7 @@ def platform_installer_download_url(company_id:int,platform:str,arch:str,release
     return installer_download_url(platform,arch,release_id,distribution,agent_id,actor=actor,db=db)
 
 
-# 平台诊断仅允许只读查询，不借用成员令牌，不改变成员或本机的权限边界。
+# 平台诊断使用独立的公司范围，不借用成员令牌。
 def diagnostic_scope(db, actor, user_id=None, agent_id=None):
     for model, identity in ((User, user_id), (HubAgent, agent_id)):
         if identity:
@@ -365,7 +365,7 @@ def platform_run(db, actor, identity):
 def platform_run_detail(company_id:int, identity:int, actor=Depends(platform_actor), db=Depends(get_db)):
     from . import flash_sales
     detail = s.run_view(db, platform_run(db, actor, identity))
-    return flash_sales.add_run_results(db, detail, company_id)
+    return flash_sales.add_run_results(db, detail, company_id, include_attention=True)
 
 
 @platform_router.get("/companies/{company_id}/runs/{identity}/events")
@@ -384,6 +384,28 @@ def platform_run_events(company_id:int, identity:int, after_seq:int=Query(0,ge=0
         "item_id":attempts[e.attempt_id].item_id if e.attempt_id in attempts else e.payload.get('item_id'),
         "attempt_number":attempts[e.attempt_id].number if e.attempt_id in attempts else None}
         for e in db.scalars(query.order_by(MatrixEvent.seq).limit(500))]
+
+
+@platform_router.get('/companies/{company_id}/run-items/{identity}/attention')
+def platform_attention_state(identity: int, renewal_id: int | None = Query(None, gt=0),
+    actor=Depends(platform_actor), db=Depends(get_db)):
+    item, run, row = attention.target(db, actor, identity, renewal_id)
+    return attention.context(db, actor, item, run, row)
+
+
+@platform_router.post('/companies/{company_id}/run-items/{identity}/attention/checks')
+def platform_attention_start(identity: int, payload: AttentionTarget, actor=Depends(platform_actor), db=Depends(get_db)):
+    return attention.start(db, actor, identity, payload.renewal_id)
+
+
+@platform_router.post('/companies/{company_id}/run-items/{identity}/attention/resolve')
+def platform_attention_resolve(identity: int, payload: AttentionDecision, actor=Depends(platform_actor), db=Depends(get_db)):
+    return attention.decide(db, actor, identity, payload)
+
+
+@platform_router.post('/companies/{company_id}/run-items/{identity}/attention/platform')
+def platform_attention_open(identity: int, payload: AttentionTarget, actor=Depends(platform_actor), db=Depends(get_db)):
+    return attention.open_platform(db, actor, identity, payload.renewal_id)
 
 
 @platform_router.get("/companies/{company_id}/fires")

@@ -1,13 +1,14 @@
 """平台矩阵排障的租户隔离、筛选、跨日期异常及调度证据。"""
 from datetime import datetime, timedelta
 from app.hub_v5.models import (MatrixRun, MatrixItem, MatrixEnvironment, MatrixShop, MatrixEvent,
-    MatrixPlan, MatrixPlanVersion, MatrixFire)
+    MatrixPlan, MatrixPlanVersion, MatrixFire, MatrixAttentionCheck, MatrixAudit, MatrixCompany, MatrixAccess,
+    MatrixDevice, MatrixCommand, MatrixFlashActivity, MatrixFlashRenewal)
 import unittest
 from tests.test_supply_catalog import SupplyFixture, TEST_PASSWORD_HASH
 from app.hub_v5.api import router
 from app.hub_v5.management import platform_router
-from app.models import User, Role, HubAgent
-from app.security import create_access_token
+from app.models import User, Role, HubAgent, HubUploadTask, SupplyJob
+from app.security import create_access_token, create_matrix_view_token
 
 
 class AdminMatrixDiagnosticsTests(SupplyFixture, unittest.TestCase):
@@ -120,4 +121,90 @@ class AdminMatrixDiagnosticsTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(self.get('fires?agent_id=101')['items'][0]['id'],101)
         self.assertEqual(self.get('fires?agent_id=104')['items'][0]['id'],102)
         self.assertEqual(self.get('fires?page_size=1&page=2')['items'][0]['id'],102)
+
+    def test_platform_admin_can_end_offline_unsubmitted_item(self):
+        self.seed_diagnostics()
+        suffix = 'run-items/101/attention'
+        info = self.get(suffix)
+        self.assertFalse(info['check_available'])
+        self.assertEqual([action['action'] for action in info['actions']], ['end'])
+        path = f'/admin/matrix/companies/1/{suffix}/resolve'
+        body = {'revision': info['revision'], 'action': 'end'}
+        self.assertEqual(self.request('POST',path,uid=1,json=body).status_code,403)
+        with self.sessions() as db:
+            view_token = create_matrix_view_token(db.get(User,8),db.get(User,1))
+        self.assertEqual(self.client.post(path,json=body,headers={'Authorization':f'Bearer {view_token}'}).status_code,403)
+        other_company = self.request('POST','/admin/matrix/companies/2/run-items/101/attention/resolve',uid=8,json=body)
+        self.assertEqual(other_company.status_code,404)
+        running = self.get('run-items/102/attention')
+        self.assertEqual(self.request('POST','/admin/matrix/companies/1/run-items/102/attention/resolve',uid=8,
+            json={'revision':running['revision'],'action':'end'}).status_code,409)
+        self.assertEqual(self.request('POST',path,uid=8,json=body).status_code,200)
+        self.assertEqual(self.request('POST',path,uid=8,json=body).status_code,409)
+        self.assertEqual([run['id'] for run in self.get('runs?unresolved=true')['items']],[102])
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixItem,101).status,'cancelled')
+            audit = db.query(MatrixAudit).filter_by(action='attention.end', subject_id=101).one()
+            self.assertEqual((audit.company_id,audit.actor_id),(1,8))
+            self.assertEqual(db.query(MatrixAttentionCheck).count(),0)
+
+    def test_platform_admin_checks_and_confirms_unknown_upload_under_own_identity(self):
+        now = self.seed_diagnostics()
+        with self.sessions() as db:
+            item = db.get(MatrixItem,101)
+            item.submission = 'unknown'
+            item.upload_task_id = 101
+            item.supply_job_id = 101
+            db.get(MatrixRun,101).frozen = {'config':{'tasks':['listing.catalog']},
+                'environments':[{'id':101,'name':'环境101','container_code':'env-101','site':'MY','shop_type':'cross_border'}]}
+            db.add(HubUploadTask(id=101,company_id=1,created_by=1,agent_id=101,matrix_item_id=101,
+                export_filename='products.xlsx',status='awaiting_attention'))
+            db.add(SupplyJob(id=101,company_id=1,user_id=1,idempotency_key='products',request_hash='hash',
+                template_id=1,category_catalog_id=1,state='completed',snapshot={'strategy':{'link_count':1}}))
+            db.add(MatrixCompany(company_id=1,enabled=True,listing_enabled=True))
+            db.add(MatrixDevice(agent_id=101,install_uuid='00000000-0000-4000-8000-000000000101',version='5.6.1',
+                hub_identity='team',hub_connected=True,capabilities={'attention.check':['MY']}))
+            db.add(MatrixAccess(agent_id=101,environment_id=101,seen_at=now))
+            db.get(HubAgent,101).last_seen_at = now
+            db.commit()
+        suffix = 'run-items/101/attention'
+        path = f'/admin/matrix/companies/1/{suffix}'
+        info = self.get(suffix)
+        self.assertTrue(info['check_available'])
+        self.assertEqual(info['state'],'idle')
+        self.assertIsNone(info['check_id'])
+        self.assertEqual([action['action'] for action in info['manual_actions']],['completed','not-executed'])
+        self.assertEqual(self.request('POST',path+'/platform',uid=8,json={}).status_code,200)
+        queued = self.request('POST',path+'/checks',uid=8,json={})
+        self.assertEqual(queued.status_code,200,queued.text)
+        self.assertEqual(queued.json()['state'],'queued')
+        self.assertEqual(self.request('POST',path+'/resolve',uid=8,json={'revision':info['revision'],'action':'end'}).status_code,409)
+        done = self.request('POST',path+'/resolve',uid=8,json={'revision':info['revision'],'action':'completed'})
+        self.assertEqual(done.status_code,200,done.text)
+        self.assertTrue(done.json()['completed'])
+        with self.sessions() as db:
+            self.assertEqual(db.get(HubUploadTask,101).resolved_by,8)
+            check = db.get(MatrixAttentionCheck,queued.json()['check_id'])
+            self.assertEqual((check.actor_id,check.status),(8,'expired'))
+            self.assertEqual(db.query(MatrixCommand).filter_by(kind='open_platform',agent_id=101).count(),1)
+
+    def test_platform_attention_targets_only_renewals_of_the_selected_item(self):
+        now = self.seed_diagnostics()
+        with self.sessions() as db:
+            run = db.get(MatrixRun,101)
+            run.frozen = {**run.frozen,'config':{'tasks':['promotion.flash_sale.renew']}}
+            for identity, item, stage in ((111,101,'unknown'),(112,101,'published'),(113,102,'unknown')):
+                db.add(MatrixFlashActivity(id=identity,company_id=1,environment_id=item,external_id=str(identity),
+                    name=f'活动{identity}',status='expired',ends_at=now,observed_at=now,source_item_id=item))
+                db.add(MatrixFlashRenewal(id=identity,company_id=1,activity_id=identity,item_id=item,stage=stage))
+            db.commit()
+        target = self.get('runs/101')['items'][0]['attention_renewals']
+        self.assertEqual([row['id'] for row in target],[111])
+        suffix = 'run-items/101/attention'
+        path = f'/admin/matrix/companies/1/{suffix}'
+        self.assertEqual(self.request('GET',path+'?renewal_id=113',uid=8).status_code,404)
+        info = self.get(suffix+'?renewal_id=111')
+        done = self.request('POST',path+'/resolve',uid=8,json={'renewal_id':111,'revision':info['revision'],'action':'completed'})
+        self.assertEqual(done.status_code,200,done.text)
+        self.assertEqual(self.get('runs/101')['items'][0]['attention_renewals'],[])
 
