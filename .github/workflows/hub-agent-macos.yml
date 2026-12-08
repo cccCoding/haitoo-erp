@@ -10,6 +10,14 @@ on:
         options:
           - internal_release
           - release
+      arch:
+        description: '目标架构：all 双架构 / arm64 Apple 芯片 / x64 Intel'
+        type: choice
+        default: all
+        options:
+          - all
+          - arm64
+          - x64
 
 permissions:
   contents: read
@@ -20,12 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.runner }}
+        arch: ${{ fromJSON(inputs.arch == 'arm64' && '["arm64"]' || inputs.arch == 'x64' && '["x64"]' || '["arm64", "x64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -136,4 +140,4 @@ jobs:
             hub_agent/dist/HaitooHubAgent-macos-${{ matrix.arch }}-*-manifest.json
           if-no-files-found: error
           compression-level: 0
-          retention-days: 14
+          retention-days: 3

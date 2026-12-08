@@ -565,7 +565,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
                 self.assertNotIn('listing_receipt', journal)
                 self.assertIn('collection', journal)
-            if path.endswith('/listing-result'):return {'status':'confirmed'}
+            if path.endswith('/listing-result'):return {'status':'confirmed','partial':partial}
             if path.endswith('/flash-sales/scan'):return {'renewals':[]}
             if path.endswith('/flash-sales/complete'):return {'complete':True}
             return {}
@@ -618,7 +618,10 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 open_page.assert_not_awaited();collect.assert_not_awaited()
             hub.bound_account.assert_not_awaited()
             runtime.upload.assert_awaited_once();page.close.assert_awaited_once()
-            self.assertEqual(client.post.await_args_list[-1].kwargs['json']['status'],'succeeded')
+            report = client.post.await_args_list[-1].kwargs['json']
+            self.assertEqual(report['status'], 'partial_success' if partial else 'succeeded')
+            if partial:
+                self.assertIn('成功 6 款、失败 4 款', report['message'])
             if retry:
                 journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
                 self.assertEqual(journal['listing_receipt']['accepted'], list(range(10)))

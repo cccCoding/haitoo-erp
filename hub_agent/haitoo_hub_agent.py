@@ -224,14 +224,16 @@ class ImportDataError(RuntimeError):
     pass
 
 
-async def check_import_data_error(page, expected_count=None, allowed_error_count=None):
-    """检查当前页弹窗、可见 iframe 和由当前页打开的独立弹窗。"""
+async def check_import_data_error(page, expected_count=None, allowed_error_count=None, *, import_total=None, waiting_for_count=False):
+    """检查可见报错。提交后可以将新增的明确报错数量作为部分导入结果。"""
     pages = [page]
     for popup in list(page.context.pages):
         if popup is not page and not popup.is_closed() and await popup.opener() is page:
             pages.append(popup)
     count_pattern = re.compile(r"(?<![\d,])([1-9]\d*(?:,\d{3})*)\s*[款件个]\s*商品\s*存在错误")
     pattern = re.compile(r"出错\s*(?:的\s*)?商品|" + count_pattern.pattern)
+    partial_error_counts = set()
+    generic_error = False
     for candidate_page in pages:
         scopes = [candidate_page]
         for frame in candidate_page.frames:
@@ -267,6 +269,13 @@ async def check_import_data_error(page, expected_count=None, allowed_error_count
                             invalid = int(matched.group(1).replace(',', ''))
                             if expected_count is not None and 0 < invalid < expected_count:continue
                             if allowed_error_count is not None and invalid == allowed_error_count:continue
+                            # 提交前的报错数可能仍显示。提交后新增的失败计入导入结果。
+                            if import_total is not None and (allowed_error_count or 0) < invalid < import_total:
+                                partial_error_counts.add(invalid)
+                                continue
+                        elif import_total is not None:
+                            generic_error = True
+                            continue
                         detail = f"平台提示 {matched.group(1)} 款商品存在错误；" if matched else ""
                         raise ImportDataError(f"上传成功，添加商品失败（数据错误）；{detail}已停止自动操作，请在 TikTok 下载错误文件或查看在线编辑器中的出错商品并处理")
             except PlaywrightError:
@@ -274,26 +283,45 @@ async def check_import_data_error(page, expected_count=None, allowed_error_count
                     raise
                 # iframe 跳转时只跳过本轮，不阻塞主页面检测。
                 continue
+    if len(partial_error_counts) == 1:
+        return partial_error_counts.pop()
+    if partial_error_counts:
+        raise ImportDataError(f"平台返回的报错数量不一致（{sorted(partial_error_counts)}），请核对本次导入结果")
+    if generic_error and not waiting_for_count:
+        raise ImportDataError("平台提示商品存在错误，但缺少明确的失败数量，请核对本次导入结果")
 
 
-async def wait_import_result(page, success, check_stop=None, allowed_error_count=None):
-    """同时等待导入成功或明确的数据错误；结束时清理监控协程。"""
+async def wait_import_result(page, success, check_stop=None, allowed_error_count=None, *, import_total=None):
+    """同时等待导入成功、部分导入的失败数量或明确的数据错误。"""
+    async def check_errors(*, waiting_for_count=False):
+        return await check_import_data_error(page, allowed_error_count=allowed_error_count, import_total=import_total,
+                                             waiting_for_count=waiting_for_count)
+
     async def watch_errors():
         while True:
             if check_stop:await check_stop()
-            await check_import_data_error(page, allowed_error_count=allowed_error_count)
+            failed = await check_errors(waiting_for_count=True)
+            if failed is not None:
+                return failed
             await asyncio.sleep(0.5)
 
-    await check_import_data_error(page, allowed_error_count=allowed_error_count)
+    failed = await check_errors(waiting_for_count=True)
+    if failed is not None:
+        return failed
     success_wait = asyncio.create_task(success.wait_for(state="visible", timeout=60_000))
     error_wait = asyncio.create_task(watch_errors())
     try:
         done, _ = await asyncio.wait((success_wait, error_wait), return_when=asyncio.FIRST_COMPLETED)
         if error_wait in done:
-            await error_wait
-        await success_wait
-        # 同时出现部分成功和错误时，整项任务按数据错误处理。
-        await check_import_data_error(page, allowed_error_count=allowed_error_count)
+            return await error_wait
+        try:
+            await success_wait
+        except PlaywrightTimeoutError:
+            failed = await check_errors()
+            if failed is not None:
+                return failed
+            raise
+        return await check_errors()
     finally:
         for task in (success_wait, error_wait):
             if not task.done():
@@ -663,7 +691,7 @@ async def wait_for_upload_page(page, on_login_required=None, account=None, uploa
 
 
 async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None, on_login_required=None, on_upload_ready=None, account=None, on_progress=None, expected_count=None, site=None, page=None, upload_url=None, check_stop=None, login_session=None):
-    """上传后点击一次导入，明确导入成功才完成；未知结果交由人工核对。"""
+    """上传后点击一次导入，依据成功回执或提交后新增的失败数量记录结果。"""
     if xlsx_path.suffix.lower() != ".xlsx":
         raise RuntimeError("TikTok 批量上传仅支持 .xlsx 文件，尚未上传")
     if xlsx_path.stat().st_size > MAX_UPLOAD_BYTES:
@@ -729,14 +757,22 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                 if await success.nth(index).is_visible():
                     raise RuntimeError("页面已有导入成功提示，无法确认它属于本次导入；尚未点击导入")
             await check_duplicate_upload(page)
-            await check_import_data_error(page, allowed_error_count=expected_count - ready_count if expected_count is not None else None)
+            unready_count = expected_count - ready_count if expected_count is not None else None
+            await check_import_data_error(page, allowed_error_count=unready_count)
             # 先持久化导入阶段，报告失败时不执行点击。
             if before_import:
                 await before_import()
             operation = "点击导入并等待导入成功"
             import_started = True
             await import_button.click()
-            await wait_import_result(page, success, check_stop, expected_count - ready_count if expected_count is not None else None)
+            failed_count = await wait_import_result(
+                page, success, check_stop, unready_count, import_total=expected_count,
+            )
+            if failed_count is not None:
+                accepted = expected_count - failed_count
+                await progress(on_progress, 'listing_receipt', f'导入结果：共 {expected_count} 款，按平台报错数记为成功 {accepted} 款、失败 {failed_count} 款')
+                return {"accepted_count": accepted, "imported_count": expected_count,
+                        "receipt": f"平台提示 {failed_count} 款商品存在错误"}
             errors = page.get_by_role("alert").filter(has_text=re.compile(r"error|failed|invalid|失败|错误", re.I))
             if await errors.count() and await errors.first.is_visible():
                 raise RuntimeError("平台同时返回错误，请人工核对本次导入结果")

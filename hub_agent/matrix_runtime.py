@@ -484,6 +484,7 @@ class MatrixRuntime:
                         attempt_login=local_login
                     login_session=SellerLogin(hub,environment['container_code'],attempt_login)
                     failures = []
+                    partial_listing = None
                     if collection_only:
                         download_session = await browser.new_browser_cdp_session() if set(selected_steps) & {'orders', 'settlements'} else None
                         collection_report_phase = True
@@ -597,7 +598,12 @@ class MatrixRuntime:
                         atomic(journal_path, journal)
                         response=await self.client.post(self.path('listing-result'),json={**self.credentials(),**result})
                         listing_confirmed=response['status']=='confirmed'
-                        if response.get('partial'):raise RuntimeError('平台部分商品拒绝，请核对明细')
+                        if response.get('partial'):
+                            if not listing_confirmed or not count_receipt:
+                                raise RuntimeError('平台部分商品拒绝，请核对明细')
+                            accepted = result['accepted_count']
+                            rejected = result['imported_count'] - accepted
+                            partial_listing = f'上品部分成功，成功 {accepted} 款、失败 {rejected} 款'
                     if selected_steps:
                         if set(selected_steps) & {'orders', 'settlements'}:
                             download_session = await browser.new_browser_cdp_session()
@@ -648,8 +654,12 @@ class MatrixRuntime:
                             collection_report_phase = True
                             download_session = await browser.new_browser_cdp_session()
                             await self.sync_order_and_settlement_reports(page, site, login_session, item['result'], **profile_args)
+                    status = 'failed' if failures else 'succeeded'
+                    if partial_listing:
+                        status = 'partial_success'
+                        failures.insert(0, partial_listing)
                     await self.client.post(self.path('report'),json={**self.credentials(),
-                        'status':'failed' if failures else 'succeeded',
+                        'status':status,
                         'message':'；'.join(failures)[:500] if failures else '全部必需步骤及数据确认完成'})
                 except BaseException:
                     keep = not (report_only or collection_report_phase)

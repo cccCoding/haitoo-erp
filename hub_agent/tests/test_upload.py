@@ -710,6 +710,63 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         before.assert_awaited_once();page.import_button.click.assert_awaited_once()
         self.assertGreater(stop.await_count,0)
 
+    async def test_matrix_uses_updated_error_count_after_import_without_success_notice(self):
+        from plugins.tiktok import profile
+
+        _, submit, _, page = self.controls()
+        page.url = profile('MY')['upload_url']
+        ready = AsyncMock()
+        ready.count.return_value = 1
+        ready.inner_text.return_value = '30款商品准备就绪'
+        success = AsyncMock()
+        success.count.return_value = 0
+        error = AsyncMock()
+        error.count.return_value = 1
+        error.inner_text.return_value = '10 款商品存在错误'
+
+        async def click_import():
+            error.inner_text.return_value = '查看出错商品'
+
+        async def wait_for_success(*, state, timeout):
+            if timeout == 60_000:
+                error.inner_text.return_value = '11 款商品存在错误'
+                await asyncio.Event().wait()
+
+        def text(value, **kwargs):
+            if isinstance(value, re.Pattern):
+                if '准备就绪' in value.pattern:
+                    return ready
+                if value.search('11 款商品存在错误'):
+                    return error
+            return success
+
+        page.import_button.click.side_effect = click_import
+        success.wait_for.side_effect = wait_for_success
+        page.get_by_text.side_effect = text
+        before_import, progress = AsyncMock(), AsyncMock()
+        result = await self.agent.upload_and_import(
+            1234, Path(self.temp.name) / 'test.xlsx', page=page, site='MY', expected_count=40,
+            upload_url=profile('MY')['upload_url'], before_import=before_import, on_progress=progress,
+        )
+
+        self.assertEqual(result, {'accepted_count': 29, 'imported_count': 40, 'receipt': '平台提示 11 款商品存在错误'})
+        self.assertIn('成功 29 款、失败 11 款', progress.await_args.args[1])
+        before_import.assert_awaited_once()
+        page.import_button.click.assert_awaited_once()
+        submit.click.assert_not_awaited()
+
+    async def test_unusable_error_counts_do_not_confirm_an_import(self):
+        page = MagicMock()
+        errors = AsyncMock()
+        page.get_by_text.return_value = errors
+        for counts in ([9], [40], [41], [11, 12]):
+            matches = [AsyncMock(**{'inner_text.return_value': f'{count} 款商品存在错误'}) for count in counts]
+            errors.count.return_value = len(matches)
+            errors.inner_text.return_value = f'{counts[0]} 款商品存在错误'
+            errors.nth = MagicMock(side_effect=matches.__getitem__)
+            with self.subTest(counts=counts), self.assertRaises(self.agent.ImportDataError):
+                await self.agent.check_import_data_error(page, allowed_error_count=10, import_total=40)
+
     async def test_stopped_matrix_upload_never_selects_file(self):
         _,_,file_input,page=self.controls()
         with self.assertRaises(asyncio.CancelledError):

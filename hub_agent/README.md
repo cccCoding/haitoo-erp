@@ -27,7 +27,7 @@ Windows 电脑改由另一个 ERP 账号使用时，先处理旧设备的未结�
 - Hub 团队身份在 ERP 保存。修改身份会清除该设备的旧目录访问关系，等待重新同步；设备有排队、运行中或待人工处理的运行时，禁止修改身份。
 - 方案、定时、站点覆盖、任务预览、执行、停止及人工处理都在 ERP 操作。公司开关与成员的采集、上品授权均由服务端校验；收回权限后不接新任务，已有任务收到停止请求并保留结果记录。新版连接器只领取 ERP 矩阵任务，不再使用旧本机策略领取协议4任务。历史上品记录和锁保留，旧任务需先核对平台结果再处理。
 - 超过五分钟未成功上传的目录不用于领取新的浏览器任务；固定采集包重传不重新打开浏览器。同环境任务继续使用服务器串行锁和 fencing。
-- 马来西亚（MY）跨境店使用 `seller.tiktokshopglobalselling.com`，本土店使用 `seller-my.tiktok.com`。连接器按站点和店铺类型选择入口，导入前校验文件及商品数、记录提交意图，再按明确的成功导入数量核对回执。结果不明时进入人工处理。公司开关和成员「使用矩阵」授权由 ERP 控制。
+- 马来西亚（MY）跨境店使用 `seller.tiktokshopglobalselling.com`，本土店使用 `seller-my.tiktok.com`。连接器按站点和店铺类型选择入口，导入前校验文件及商品数并记录提交意图。提交后若平台明确提示的失败数增加且小于文件总数，按平台提示结算为部分成功。其余情况按成功回执核对，结果不明时进入人工处理。公司开关和成员「使用矩阵」授权由 ERP 控制。
 - 连接器使用当前 HubStudio 登录态，按所选环境编号启动浏览器。本土店核对当前卖家身份，结果按环境和店铺类型归档。
 - 新建采集可选择订单、商品和结算单，默认选中订单。组合任务按自动上品、店铺采集、秒杀续期执行。采集步骤各自保存，运行详情可重试单项或本次未完成的采集。未设置子步骤的旧方案沿用原执行流程。
 - 商品先保存为本机固定包，再按每片最多 100 个上传。重试使用原分片边界，继续上传服务器缺少的分片。订单 CSV 待 ERP 确认保存后清除本机副本，结算单从首个未保存批次继续。
@@ -83,7 +83,7 @@ cd hub_agent
 .\build_windows.ps1 -RunTests -InternalRelease
 ```
 
-在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」，默认模式为 `internal_release`。每次运行分别构建 Apple 芯片（arm64）和 Intel（x64）包，可从运行详情的 Artifacts 下载。Windows 工作流只勾选 `internal_release`。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
+在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」，默认模式为 `internal_release`。`arch` 默认选 `all` 构建双架构，也可选 `arm64`（Apple 芯片）或 `x64`（Intel）单独构建。Windows 工作流只勾选 `internal_release`。两端产物可在运行详情的 Artifacts 下载，保留 3 天。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
 
 内部发布生成首次安装 ZIP、`-update.zip` 与 `-manifest.json`。安装程序与更新包共享公司签名清单，仍检查 Ed25519、包和文件摘要、协议、系统与架构。渠道写入构建元数据及签名清单，不能用服务器参数或环境开关让正式安装跳过系统签名检查。内部模式仅不强制商业代码签名与 Apple 公证；系统仍可拒绝运行，不能承诺静默更新。
 
