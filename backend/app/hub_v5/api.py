@@ -9,7 +9,7 @@ from decimal import Decimal
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, File, Form, Request, Query, Response, HTTPException, UploadFile
-from pydantic import StringConstraints
+from pydantic import PositiveInt, StringConstraints
 from sqlalchemy import and_, select, func, or_, String
 from sqlalchemy.orm import defer
 from ..database import get_db
@@ -20,7 +20,7 @@ from ..supply_common import digest
 from ..finance_import import MAX_BYTES
 from .models import *
 from .schemas import *
-from . import service as s, collections as c, listing, orders, permissions, settlements
+from . import service as s, collections as c, listing, orders, permissions, settlements, shop_templates
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
 OrderStatusValue = Annotated[str, StringConstraints(min_length=1, max_length=120)]
@@ -1004,13 +1004,15 @@ def store_settlements(identity: int, page: int = Query(1, ge=1), page_size: int 
 def store_orders(identity: int, start: date | None = None, end: date | None = None,
                  order_number: str | None = Query(None, max_length=120),
                  seller_sku_prefix: str | None = Query(None, max_length=255),
+                 product_template: PositiveInt | Literal["unclassified"] | None = None,
                  order_statuses: list[OrderStatusValue] | None = Query(None, max_length=100),
                  settlement_status: Literal["settled", "no_record"] | None = None,
                  page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
                  actor=Depends(matrix_user), db=Depends(get_db)):
     return orders.list_orders(db, actor, identity, start, end, page, page_size,
                               order_number=order_number, seller_sku_prefix=seller_sku_prefix,
-                              order_statuses=order_statuses, settlement_status=settlement_status)
+                              order_statuses=order_statuses, settlement_status=settlement_status,
+                              product_template=product_template)
 
 
 @router.get("/environments/{identity}/orders/statuses")
@@ -1019,8 +1021,54 @@ def store_order_statuses(identity: int, actor=Depends(matrix_user), db=Depends(g
 
 
 @router.get("/environments/{identity}/orders/trend")
-def store_order_trend(identity: int, actor=Depends(matrix_user), db=Depends(get_db)):
-    return orders.order_trend(db, actor, identity)
+def store_order_trend(identity: int, start: date | None = None, end: date | None = None,
+                      include_summary: bool = True, actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.order_trend(db, actor, identity, start=start, end=end, include_summary=include_summary)
+
+
+@router.get("/environments/{identity}/shop-settings")
+def shop_settings(identity: int, actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.settings(db, actor, identity)
+
+
+@router.get("/environments/{identity}/shop-settings/supply-templates")
+def shop_supply_templates(identity: int, q: str = Query("", max_length=120), actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.search_supply_templates(db, actor, identity, q)
+
+
+@router.post("/environments/{identity}/shop-settings/templates", status_code=201)
+def create_shop_template(identity: int, payload: shop_templates.ProductTemplateInput,
+                         actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.create_template(db, actor, identity, payload)
+
+
+@router.post("/environments/{identity}/shop-settings/smart-match/preview")
+def preview_shop_smart_match(identity: int, page: int = Query(1, ge=1), actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.smart_match(db, actor, identity, page)
+
+
+@router.post("/environments/{identity}/shop-settings/smart-match/confirm")
+def confirm_shop_smart_match(identity: int, payload: shop_templates.ConfirmPreviewInput,
+                             actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.smart_match(db, actor, identity, version=payload.version)
+
+
+@router.post("/environments/{identity}/shop-settings/templates/{template_id}/automation/preview")
+def preview_shop_template_automation(identity: int, template_id: int, payload: shop_templates.AutomationInput,
+                                     page: int = Query(1, ge=1), actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.automation(db, actor, identity, template_id, payload.enabled, page)
+
+
+@router.post("/environments/{identity}/shop-settings/templates/{template_id}/automation/confirm")
+def confirm_shop_template_automation(identity: int, template_id: int, payload: shop_templates.ConfirmAutomationInput,
+                                     actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.automation(db, actor, identity, template_id, payload.enabled, version=payload.version)
+
+
+@router.patch("/environments/{identity}/orders/sku-templates")
+def set_order_sku_templates(identity: int, payload: shop_templates.SetSkuTemplatesInput,
+                            actor=Depends(matrix_user), db=Depends(get_db)):
+    return shop_templates.set_sku_templates(db, actor, identity, payload)
 
 
 @router.post("/environments/{identity}/orders/sync")

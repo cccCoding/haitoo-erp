@@ -5,14 +5,15 @@ import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {financeRangePreset, validateFinanceDateRange} from '../finance'
 import {label, matrixRequestError, matrixTime} from './matrix'
-import MatrixOrderTrend from './MatrixOrderTrend.vue'
+import type {ShopTemplateSettings, SkuTemplate} from './shop-templates'
 import './matrix-shop-detail.css'
 
 type Amounts = {currency:string; revenue:string; settlement:string}
 type Statement = {statement_number:string|null; settled_on:string; totals:Amounts[]; skus:(Amounts & {sku_number:string})[]}
+type OrderSku = {seller_sku:string; sku_id?:string; quantity:number; template?:SkuTemplate}
 type OrderRow = {
   id:number; order_number:string; created_at:string|null; order_status:string|null;
-  items:{seller_sku:string;quantity:number}[]|null; totals:Amounts[]; statements:Statement[];
+  items:OrderSku[]|null; totals:Amounts[]; statements:Statement[];
 }
 type SyncRun = {id:number; status:string; stage:string; error:string|null; saved_batches?:number; total_batches?:number}
 type ReportRun = SyncRun & {orders_saved:boolean; collection_pending?:boolean; skip_reason?:string|null; selected_steps?:('orders'|'settlements')[]}
@@ -32,11 +33,14 @@ const syncPaths = {orders:'orders/sync', settlements:'settlements/sync', both:'o
 type SyncKind = keyof typeof syncPaths
 type ImportKind = '' | 'orders' | 'settlements'
 type SettlementStatus = 'settled' | 'no_record'
-type OrderFilters = {start:string; end:string; order_number?:string; seller_sku_prefix?:string; order_statuses?:string[]; settlement_status?:SettlementStatus}
-type OrderDay = {date:string; count:number|null}
+type ProductTemplateFilter = number | 'unclassified'
+type OrderFilters = {start:string; end:string; order_number?:string; seller_sku_prefix?:string; product_template?:ProductTemplateFilter; order_statuses?:string[]; settlement_status?:SettlementStatus}
 
-const props = defineProps<{token:string; installUuid?:string; readOnly?:boolean; environment:{id:number; name:string}}>()
-const emit = defineEmits<{changed:[]; unauthorized:[]}>()
+const props = defineProps<{
+  token:string; installUuid?:string; readOnly?:boolean; environment:{id:number; name:string}; classificationRevision:number;
+  activeView:'orders'|'order-analysis'|null; historyVisited:boolean;
+}>()
+const emit = defineEmits<{changed:[]; unauthorized:[]; 'open-settings':[]}>()
 const api = axios.create({baseURL:import.meta.env.VITE_API_URL || 'http://localhost:8000'})
 const endpoint = `/hub-v5/environments/${props.environment.id}`
 const dateLayer = `matrix-order-date-layer-${props.environment.id}`
@@ -44,8 +48,6 @@ const auth = () => ({Authorization:`Bearer ${props.token}`, ...(props.installUui
 const pageSizes = [20, 50, 100, 500]
 const pageSize = ref(50), page = ref(1), expanded = ref<number|null>(null)
 const data = ref<OrderList|null>(null), scroll = ref<HTMLElement|null>(null)
-const trend = ref<OrderDay[]|null>(null), trendLoading = ref(false), trendError = ref('')
-let trendRequest:AbortController|undefined
 const loading = ref(false), submitting = ref(false), loadingError = ref(''), submitError = ref(''), notice = ref('')
 const syncDialog = ref(false), syncError = ref('')
 const syncSelection = ref({orders:false, settlements:false})
@@ -55,6 +57,7 @@ const file = ref<File|null>(null), sheets = ref<string[]>([]), sheet = ref('')
 const defaultRange = financeRangePreset('last30')
 const start = ref(defaultRange.start), end = ref(defaultRange.end), orderNumber = ref('')
 const sellerSkuPrefix = ref('')
+const selectedProductTemplate = ref<ProductTemplateFilter | ''>('')
 const filters = ref<OrderFilters>(defaultRange)
 const selectedStatuses = ref<string[]>([]), availableStatuses = ref<string[]>([])
 const selectedSettlementStatus = ref<SettlementStatus | ''>('')
@@ -87,6 +90,23 @@ const visibleRuns = computed(() => {
 const visibleReport = computed(() => visibleRuns.value.some(entry => entry.kind === 'both') ? statusRun.value : null)
 const hasSyncStatus = computed(() => !!visibleRuns.value.length || !!data.value?.synced_at || !!data.value?.settlement.covered_through)
 const profileReady = computed(() => !!(data.value?.site && data.value.shop_type))
+const selectedSkus = ref(new Map<string,number>())
+const pageSkus = computed(() => {
+  const skus = new Map<string,number>()
+  for (const order of data.value?.orders || []) {
+    for (const item of order.items || []) {
+      if (selectableSku(item) && !skus.has(item.seller_sku)) skus.set(item.seller_sku, order.id)
+    }
+  }
+  return skus
+})
+const selectedOnPage = computed(() => Array.from(pageSkus.value.keys()).filter(sku => selectedSkus.value.has(sku)).length)
+const templateSettings = ref<ShopTemplateSettings|null>(null)
+const noShopTemplates = computed(() => templateSettings.value?.status === 'ready' && !templateSettings.value.templates.length)
+const assignmentDialog = ref(false), assignmentTemplate = ref<ProductTemplateFilter|null>(null)
+const assignmentLoading = ref(false), assignmentSaving = ref(false), assignmentError = ref('')
+const templateLoadError = ref('')
+let templateRequest = 0
 const syncSupported = computed(() => ({
   both:!!data.value?.report_sync_supported,
   orders:!!data.value?.sync_supported,
@@ -150,10 +170,11 @@ function failure(cause:unknown) {
 
 async function load(quiet = false) {
   const id = ++request
+  const history = props.historyVisited
   if (!quiet) loading.value = true
   try {
     const response = await api.get<OrderList>(`${endpoint}/orders`, {headers:auth(), paramsSerializer:{indexes:null}, params:{
-      page:page.value, page_size:pageSize.value, ...filters.value,
+      ...(history ? {page:page.value, page_size:pageSize.value, ...filters.value} : {page:1, page_size:1, ...defaultRange}),
     }})
     if (disposed || id !== request) return
     const wasActive = anyActive.value
@@ -165,8 +186,12 @@ async function load(quiet = false) {
       if (attempt && run && run.id !== attempt.previousRun) delete pendingSync[kind]
     }
     loadingError.value = ''
-    if (wasActive && !anyActive.value) emit('changed')
-    if ((previous && previous.synced_at !== data.value.synced_at) || (wasActive && !anyActive.value)) void loadTrend()
+    if ((previous && previous.synced_at !== data.value.synced_at) || (wasActive && !anyActive.value)) emit('changed')
+    if (history && page.value > pageCount.value) {
+      page.value = pageCount.value
+      expanded.value = null
+      await load(quiet)
+    }
   } catch (cause) {
     if (!disposed && id === request && (!quiet || !data.value)) loadingError.value = failure(cause)
   } finally {
@@ -174,19 +199,102 @@ async function load(quiet = false) {
   }
 }
 
-async function loadTrend() {
-  trendRequest?.abort()
-  const controller = new AbortController()
-  trendRequest = controller
-  trendLoading.value = true
-  trendError.value = ''
+async function loadTemplates() {
+  if (props.readOnly || !props.historyVisited || !profileReady.value) return
+  const id = ++templateRequest
+  assignmentLoading.value = true
+  templateLoadError.value = ''
   try {
-    const {data:result} = await api.get<{daily:OrderDay[]}>(`${endpoint}/orders/trend`, {headers:auth(), signal:controller.signal})
-    if (!controller.signal.aborted) trend.value = result.daily
+    const {data:result} = await api.get<ShopTemplateSettings>(`${endpoint}/shop-settings`, {headers:auth()})
+    if (!disposed && id === templateRequest) templateSettings.value = result
   } catch (cause) {
-    if (!controller.signal.aborted && !axios.isCancel(cause)) trendError.value = failure(cause)
+    if (!disposed && id === templateRequest) templateLoadError.value = failure(cause)
   } finally {
-    if (!controller.signal.aborted) trendLoading.value = false
+    if (id === templateRequest) assignmentLoading.value = false
+  }
+}
+
+watch(profileReady, () => { void loadTemplates() })
+watch(() => props.activeView, view => {
+  if (view !== 'orders') return
+  void load()
+  void loadTemplates()
+})
+watch(() => props.classificationRevision, () => {
+  if (!props.historyVisited) return
+  void loadTemplates()
+  void load(true)
+})
+watch(filters, () => { selectedSkus.value.clear() })
+
+function selectableSku(item:OrderSku) {
+  if (!item.seller_sku) return false
+  const {product_template:template, seller_sku_prefix:prefix} = filters.value
+  if (template === undefined) return true
+  const matchingTemplate = template === 'unclassified' ? !item.template : item.template?.id === template
+  return matchingTemplate && item.seller_sku.startsWith(prefix || '')
+}
+
+function selectSku(sku:string, orderId:number, checked:boolean) {
+  if (checked) selectedSkus.value.set(sku, orderId)
+  else selectedSkus.value.delete(sku)
+}
+
+function selectPage(checked:boolean) {
+  for (const [sku, orderId] of pageSkus.value) {
+    if (!checked || !selectedSkus.value.has(sku)) selectSku(sku, orderId, checked)
+  }
+}
+
+function openAssignment() {
+  if (props.readOnly || !selectedSkus.value.size) return
+  assignmentDialog.value = true
+  assignmentTemplate.value = null
+  assignmentError.value = ''
+  void loadTemplates()
+}
+
+function closeAssignment() {
+  if (!assignmentSaving.value) assignmentDialog.value = false
+}
+
+function openSettings() {
+  closeAssignment()
+  emit('open-settings')
+}
+
+async function saveAssignment() {
+  const templateId = assignmentTemplate.value
+  if (!assignmentDialog.value || !selectedSkus.value.size || templateId === null || assignmentLoading.value ||
+      assignmentSaving.value || templateLoadError.value) return
+  const skus = Array.from(selectedSkus.value, ([seller_sku, order_id]) => ({seller_sku, order_id}))
+  if (skus.length > 10_000) {
+    assignmentError.value = '每次最多处理 10,000 个卖家 SKU，请减少选择后重试。'
+    return
+  }
+  assignmentSaving.value = true
+  assignmentError.value = ''
+  try {
+    await api.patch(`${endpoint}/orders/sku-templates`, {
+      skus, template_id:templateId,
+    }, {headers:auth()})
+    if (disposed) return
+    const template = templateSettings.value?.templates.find(item => item.id === templateId)
+    notice.value = templateId === 'unclassified' ? `已将所选 ${skus.length} 个卖家 SKU 设为未归类。`
+      : `已将所选 ${skus.length} 个卖家 SKU 固定归类到「${template?.name ?? ''}」。`
+    selectedSkus.value.clear()
+    assignmentDialog.value = false
+    await load(true)
+  } catch (cause) {
+    if (!disposed) {
+      assignmentError.value = failure(cause)
+      if (axios.isAxiosError(cause) && cause.response?.status === 409) {
+        selectedSkus.value.clear()
+        void load(true)
+      }
+    }
+  } finally {
+    assignmentSaving.value = false
   }
 }
 
@@ -203,6 +311,7 @@ function applyFilters() {
   filters.value = {
     start:start.value, end:end.value, order_number:orderNumber.value.trim() || undefined,
     seller_sku_prefix:sellerSkuPrefix.value.trim() || undefined,
+    product_template:selectedProductTemplate.value || undefined,
     order_statuses:[...selectedStatuses.value],
     settlement_status:selectedSettlementStatus.value || undefined,
   }
@@ -354,10 +463,7 @@ async function upload() {
       ignored = adjustments.length ? `，另有 ${counts.ignored} 条非订单记录，合计 ${adjustments.join('、')}` : `，忽略 ${counts.ignored} 条非订单记录`
     }
     notice.value = `导入完成，新增 ${counts.created}、更新 ${counts.updated}、未变化 ${counts.unchanged} ${unit}${ignored}。`
-    if (kind === 'orders') {
-      emit('changed')
-      void loadTrend()
-    }
+    if (kind === 'orders') emit('changed')
     changePage(1)
   } catch (cause) {
     if (disposed) return
@@ -377,14 +483,12 @@ async function upload() {
 onMounted(() => {
   document.addEventListener('pointerdown', closeStatusFilterOutside)
   void load()
-  void loadTrend()
   timer = setInterval(() => {
     if (!loading.value && !submitting.value && !uploading.value && !savingProfile.value && (anyActive.value || !syncSupported.value.both || Object.keys(pendingSync).length)) void load(true)
   }, 5000)
 })
 onUnmounted(() => {
   disposed = true
-  trendRequest?.abort()
   document.removeEventListener('pointerdown', closeStatusFilterOutside)
   if (timer) clearInterval(timer)
   clearTimeout(skuSearchTimer)
@@ -392,7 +496,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div :inert="importing || syncDialog">
+  <div :inert="importing || syncDialog || assignmentDialog">
     <div v-if="hasSyncStatus || !readOnly" class="mx-shop-topbar order-topbar">
       <div v-if="hasSyncStatus" class="order-status" role="status">
         <div class="mx-shop-meta order-sync-meta">
@@ -424,49 +528,6 @@ onUnmounted(() => {
         </button>
       </div>
     </div>
-    <MatrixOrderTrend :daily="trend" :loading="trendLoading" :error="trendError" @retry="loadTrend"/>
-    <div :id="dateLayer"></div>
-    <div class="mx-shop-toolbar order-toolbar">
-      <form class="order-filters" aria-label="订单筛选" @submit.prevent="applyFilters">
-        <label class="order-text-filter">
-          <span>订单 ID</span>
-          <input v-model="orderNumber" type="search" placeholder="请输入订单 ID" maxlength="120" autocomplete="off">
-        </label>
-        <label class="order-text-filter">
-          <span>卖家 SKU</span>
-          <input v-model="sellerSkuPrefix" type="search" placeholder="输入卖家 SKU 前缀" maxlength="255" autocomplete="off">
-        </label>
-        <div class="order-status-filter">
-          <span>订单状态</span>
-          <details ref="statusDetails" @toggle="statusDetails?.open && loadStatuses()" @keydown.esc.stop="closeStatusFilter(true)">
-            <summary :aria-label="`订单状态，${statusLabel}`" :title="selectedStatuses.join('、')">{{statusLabel}}</summary>
-            <div class="order-status-options" :aria-busy="statusLoading">
-              <button v-if="selectedStatuses.length" class="order-link" type="button" @click="selectedStatuses=[]">清除选择</button>
-              <p v-if="statusLoading" role="status">正在读取订单状态…</p>
-              <p v-else-if="statusError" role="alert">{{statusError}} <button class="order-link" type="button" @click="loadStatuses">重试</button></p>
-              <p v-else-if="!statusOptions.length">暂无可选订单状态</p>
-              <label v-for="status in statusOptions" :key="status">
-                <input v-model="selectedStatuses" type="checkbox" :value="status"/>
-                <span>{{status}}</span>
-              </label>
-            </div>
-          </details>
-        </div>
-        <label class="order-status-filter">
-          <span>结算状态</span>
-          <select v-model="selectedSettlementStatus">
-            <option value="">全部状态</option>
-            <option value="settled">已结算</option>
-            <option value="no_record">无结算记录</option>
-          </select>
-        </label>
-        <div class="order-date">
-          <FinanceDateRangePicker v-model:start="start" v-model:end="end" :clearable="false" :teleport-to="'#'+dateLayer"/>
-        </div>
-        <button type="submit" class="mx-shop-button" :disabled="loading || !!dateError">查询</button>
-      </form>
-    </div>
-
     <form v-if="data && !readOnly && !profileReady" class="order-profile" @submit.prevent="saveProfile">
       <p>设置站点和店铺类型后即可导入或同步。</p>
       <label v-if="!data.site">站点
@@ -485,61 +546,171 @@ onUnmounted(() => {
       <button type="submit" class="mx-shop-button" :disabled="!canSaveProfile || savingProfile">保存设置</button>
     </form>
     <p v-else-if="data && !readOnly && !syncAvailable" class="order-hint">请更新或重启连接器以使用订单和结算单同步。</p>
-
     <p v-if="loadingError" class="order-message order-error" role="alert">{{loadingError}} <button type="button" class="order-link" :disabled="loading" @click="load()">重试</button></p>
     <p v-if="submitError" class="order-message order-error" role="alert">{{submitError}}</p>
     <p v-if="notice" class="order-message" role="status">{{notice}}</p>
 
-    <div ref="scroll" class="mx-shop-table order-table" :aria-busy="loading">
-      <table>
-        <thead><tr><th scope="col">订单 ID</th><th scope="col">创建时间</th><th scope="col">卖家 SKU</th><th scope="col" class="number-cell">数量</th><th scope="col">订单状态</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th><th scope="col">操作</th></tr></thead>
-        <tbody>
-          <tr v-if="loading || loadingError || !data?.orders.length"><td colspan="8" class="order-empty">
-            <span v-if="loading" role="status">正在读取订单…</span>
-            <template v-else-if="!loadingError">
-              <span v-if="filters.seller_sku_prefix">当前筛选条件下未找到以「{{filters.seller_sku_prefix}}」开头的卖家 SKU。<template v-if="/[O0]/.test(filters.seller_sku_prefix)">请核对字母 O 和数字 0。</template></span>
-              <span v-else>{{filters.order_statuses?.length || filters.settlement_status ? '未找到符合条件的订单' : filters.order_number ? '所选日期范围内未找到该订单' : '所选日期范围内暂无订单'}}</span>
-            </template>
-          </td></tr>
-          <template v-else v-for="order in data.orders" :key="order.id">
-            <tr :class="{'order-expanded':expanded === order.id}">
-              <td class="order-id">{{order.order_number}}</td><td>{{order.created_at ? matrixTime(order.created_at) : '—'}}</td>
-              <td><div v-for="sku in order.items" :key="sku.seller_sku">{{sku.seller_sku || '—'}}</div><span v-if="!order.items">—</span></td>
-              <td class="number-cell"><div v-for="sku in order.items" :key="sku.seller_sku">{{sku.quantity}}</div><span v-if="!order.items">—</span></td>
-              <td><span v-if="order.order_status" class="order-pill" :data-tone="orderTone(order.order_status)">{{order.order_status}}</span><span v-else>—</span></td>
-              <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.revenue)}}</div><span v-if="!order.totals.length">—</span></td>
-              <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.settlement)}}</div><span v-if="!order.totals.length">—</span></td>
-              <td><button v-if="order.statements.length" class="order-link" type="button" :aria-expanded="expanded === order.id" :aria-label="`${expanded === order.id ? '收起' : '展开'}订单 ${order.order_number} 的结算明细`" @click="expanded = expanded === order.id ? null : order.id">{{expanded === order.id ? '收起' : '结算明细'}}</button><span v-else>—</span></td>
-            </tr>
-            <tr v-if="expanded === order.id">
-              <td colspan="8" class="order-details">
-                <section v-for="statement in order.statements" :key="`${statement.statement_number}-${statement.settled_on}`">
-                  <div class="order-statement-header">
-                    <h3 v-if="statement.statement_number !== null">结算单 {{statement.statement_number}} <span>{{statement.settled_on}}</span></h3>
-                    <h3 v-else>结算日期 {{statement.settled_on}}</h3>
-                    <span v-for="total in statement.totals" :key="total.currency">{{total.currency}} 收入 {{amount(total.revenue)}} · 结算 {{amount(total.settlement)}}</span>
-                  </div>
-                  <table v-if="statement.skus.length">
-                    <thead><tr><th scope="col">SKU ID</th><th scope="col">币种</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th></tr></thead>
-                    <tbody><tr v-for="sku in statement.skus" :key="sku.sku_number"><td>{{sku.sku_number}}</td><td>{{sku.currency}}</td><td class="number-cell">{{amount(sku.revenue)}}</td><td class="number-cell">{{amount(sku.settlement)}}</td></tr></tbody>
-                  </table>
-                </section>
-              </td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
-    </div>
+    <div v-show="activeView === 'orders'" id="mx-shop-panel-orders" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-orders">
+      <template v-if="historyVisited">
+        <div :id="dateLayer"></div>
+        <div class="mx-shop-toolbar order-toolbar">
+          <form class="order-filters" aria-label="订单筛选" @submit.prevent="applyFilters">
+            <label class="order-text-filter">
+              <span>订单 ID</span>
+              <input v-model="orderNumber" type="search" placeholder="请输入订单 ID" maxlength="120" autocomplete="off">
+            </label>
+            <label class="order-status-filter">
+              <span>产品模板</span>
+              <select v-model="selectedProductTemplate" :disabled="!profileReady || assignmentLoading">
+                <option value="">全部模板</option>
+                <option value="unclassified">未归类</option>
+                <option v-for="item in templateSettings?.templates" :key="item.id" :value="item.id">{{item.name}}</option>
+              </select>
+            </label>
+            <label class="order-text-filter">
+              <span>卖家 SKU</span>
+              <input v-model="sellerSkuPrefix" type="search" placeholder="输入卖家 SKU 前缀" maxlength="255" autocomplete="off">
+            </label>
+            <div class="order-status-filter">
+              <span>订单状态</span>
+              <details ref="statusDetails" @toggle="statusDetails?.open && loadStatuses()" @keydown.esc.stop="closeStatusFilter(true)">
+                <summary :aria-label="`订单状态，${statusLabel}`" :title="selectedStatuses.join('、')">{{statusLabel}}</summary>
+                <div class="order-status-options" :aria-busy="statusLoading">
+                  <button v-if="selectedStatuses.length" class="order-link" type="button" @click="selectedStatuses=[]">清除选择</button>
+                  <p v-if="statusLoading" role="status">正在读取订单状态…</p>
+                  <p v-else-if="statusError" role="alert">{{statusError}} <button class="order-link" type="button" @click="loadStatuses">重试</button></p>
+                  <p v-else-if="!statusOptions.length">暂无可选订单状态</p>
+                  <label v-for="status in statusOptions" :key="status">
+                    <input v-model="selectedStatuses" type="checkbox" :value="status"/>
+                    <span>{{status}}</span>
+                  </label>
+                </div>
+              </details>
+            </div>
+            <label class="order-status-filter">
+              <span>结算状态</span>
+              <select v-model="selectedSettlementStatus">
+                <option value="">全部状态</option>
+                <option value="settled">已结算</option>
+                <option value="no_record">无结算记录</option>
+              </select>
+            </label>
+            <div class="order-date">
+              <FinanceDateRangePicker v-model:start="start" v-model:end="end" :clearable="false" :teleport-to="'#'+dateLayer"/>
+            </div>
+            <button type="submit" class="mx-shop-button" :disabled="loading || !!dateError">查询</button>
+          </form>
+        </div>
 
-    <footer v-if="data" class="mx-shop-pagination" aria-label="订单分页">
-      <span>共 {{data.total.toLocaleString('zh-CN')}} 笔订单</span>
-      <label>每页 <select v-model.number="pageSize" :disabled="loading" @change="changePage(1)"><option v-for="size in pageSizes" :key="size" :value="size">{{size}}</option></select> 条</label>
-      <button type="button" class="mx-shop-button" :disabled="loading || page <= 1" @click="changePage(page - 1)">上一页</button>
-      <span>第 {{page}} / {{pageCount}} 页</span>
-      <button type="button" class="mx-shop-button" :disabled="loading || page >= pageCount" @click="changePage(page + 1)">下一页</button>
-    </footer>
+        <div v-if="!readOnly && profileReady && (selectedSkus.size || noShopTemplates)" class="order-sku-actions">
+          <template v-if="selectedSkus.size">
+            <span>已选 {{selectedSkus.size}} 个卖家 SKU</span>
+            <button type="button" class="order-link" @click="selectedSkus.clear()">取消选择</button>
+            <button type="button" class="mx-shop-button" aria-haspopup="dialog" @click="openAssignment">设置产品模板</button>
+          </template>
+          <template v-if="noShopTemplates">
+            <span>本店暂无产品模板。</span>
+            <button type="button" class="order-link" @click="openSettings">前往店铺设置</button>
+          </template>
+        </div>
+
+        <div ref="scroll" class="mx-shop-table order-table" :aria-busy="loading">
+          <table>
+            <thead><tr><th scope="col">订单 ID</th><th scope="col">创建时间</th><th scope="col">
+              <label class="sku-order-line"><input v-if="!readOnly && profileReady" type="checkbox" aria-label="全选当前页卖家 SKU"
+                :checked="pageSkus.size > 0 && selectedOnPage === pageSkus.size" :indeterminate="selectedOnPage > 0 && selectedOnPage < pageSkus.size"
+                :disabled="loading || !!loadingError || !pageSkus.size" @change="selectPage(($event.target as HTMLInputElement).checked)" />卖家 SKU</label>
+            </th><th scope="col">产品模板</th><th scope="col" class="number-cell">数量</th><th scope="col">订单状态</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th><th scope="col">操作</th></tr></thead>
+            <tbody>
+              <tr v-if="loading || loadingError || !data?.orders.length"><td colspan="9" class="order-empty">
+                <span v-if="loading" role="status">正在读取订单…</span>
+                <template v-else-if="!loadingError">
+                  <span v-if="filters.product_template">未找到符合所选产品模板和其他筛选条件的订单。</span>
+                  <span v-else-if="filters.seller_sku_prefix">当前筛选条件下未找到以「{{filters.seller_sku_prefix}}」开头的卖家 SKU。<template v-if="/[O0]/.test(filters.seller_sku_prefix)">请核对字母 O 和数字 0。</template></span>
+                  <span v-else>{{filters.order_statuses?.length || filters.settlement_status ? '未找到符合条件的订单' : filters.order_number ? '所选日期范围内未找到该订单' : '所选日期范围内暂无订单'}}</span>
+                </template>
+              </td></tr>
+              <template v-else v-for="order in data.orders" :key="order.id">
+                <tr :class="{'order-expanded':expanded === order.id}">
+                  <td class="order-id">{{order.order_number}}</td><td>{{order.created_at ? matrixTime(order.created_at) : '—'}}</td>
+                  <td>
+                    <div v-for="(sku, index) in order.items" :key="index" class="sku-order-line">
+                      <label v-if="!readOnly && profileReady && selectableSku(sku)" class="sku-order-line">
+                        <input type="checkbox" :checked="selectedSkus.has(sku.seller_sku)" :aria-label="`选择订单 ${order.order_number} 的卖家 SKU ${sku.seller_sku}`"
+                          @change="selectSku(sku.seller_sku, order.id, ($event.target as HTMLInputElement).checked)" />{{sku.seller_sku}}
+                      </label>
+                      <span v-else>{{sku.seller_sku || '—'}}</span>
+                    </div>
+                    <span v-if="!order.items?.length">—</span>
+                  </td>
+                  <td><div v-for="(sku, index) in order.items" :key="index" class="sku-order-line">
+                    {{sku.template?.name || (sku.seller_sku ? '未归类' : '—')}}
+                  </div><span v-if="!order.items?.length">—</span></td>
+                  <td class="number-cell"><div v-for="(sku, index) in order.items" :key="index" class="sku-order-quantity">{{sku.quantity}}</div><span v-if="!order.items?.length">—</span></td>
+                  <td><span v-if="order.order_status" class="order-pill" :data-tone="orderTone(order.order_status)">{{order.order_status}}</span><span v-else>—</span></td>
+                  <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.revenue)}}</div><span v-if="!order.totals.length">—</span></td>
+                  <td class="number-cell order-amount"><div v-for="total in order.totals" :key="total.currency">{{total.currency}} {{amount(total.settlement)}}</div><span v-if="!order.totals.length">—</span></td>
+                  <td><button v-if="order.statements.length" class="order-link" type="button" :aria-expanded="expanded === order.id" :aria-label="`${expanded === order.id ? '收起' : '展开'}订单 ${order.order_number} 的结算明细`" @click="expanded = expanded === order.id ? null : order.id">{{expanded === order.id ? '收起' : '结算明细'}}</button><span v-else>—</span></td>
+                </tr>
+                <tr v-if="expanded === order.id">
+                  <td colspan="9" class="order-details">
+                    <section v-for="statement in order.statements" :key="`${statement.statement_number}-${statement.settled_on}`">
+                      <div class="order-statement-header">
+                        <h3 v-if="statement.statement_number !== null">结算单 {{statement.statement_number}} <span>{{statement.settled_on}}</span></h3>
+                        <h3 v-else>结算日期 {{statement.settled_on}}</h3>
+                        <span v-for="total in statement.totals" :key="total.currency">{{total.currency}} 收入 {{amount(total.revenue)}} · 结算 {{amount(total.settlement)}}</span>
+                      </div>
+                      <table v-if="statement.skus.length">
+                        <thead><tr><th scope="col">SKU ID</th><th scope="col">币种</th><th scope="col" class="number-cell">收入</th><th scope="col" class="number-cell">结算金额</th></tr></thead>
+                        <tbody><tr v-for="sku in statement.skus" :key="sku.sku_number"><td>{{sku.sku_number}}</td><td>{{sku.currency}}</td><td class="number-cell">{{amount(sku.revenue)}}</td><td class="number-cell">{{amount(sku.settlement)}}</td></tr></tbody>
+                      </table>
+                    </section>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <footer v-if="data" class="mx-shop-pagination" aria-label="订单分页">
+          <span>共 {{data.total.toLocaleString('zh-CN')}} 笔订单</span>
+          <label>每页 <select v-model.number="pageSize" :disabled="loading" @change="changePage(1)"><option v-for="size in pageSizes" :key="size" :value="size">{{size}}</option></select> 条</label>
+          <button type="button" class="mx-shop-button" :disabled="loading || page <= 1" @click="changePage(page - 1)">上一页</button>
+          <span>第 {{page}} / {{pageCount}} 页</span>
+          <button type="button" class="mx-shop-button" :disabled="loading || page >= pageCount" @click="changePage(page + 1)">下一页</button>
+        </footer>
+      </template>
+    </div>
+    <div v-show="activeView === 'order-analysis'" id="mx-shop-panel-order-analysis" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-order-analysis">
+      <slot name="analysis"/>
+    </div>
   </div>
   <Teleport to="body">
+    <div v-if="assignmentDialog" class="modal-backdrop mx-template-backdrop" @click.self="closeAssignment">
+      <section v-dialog-focus="{close:closeAssignment,busy:assignmentSaving}" class="modal-card mx-template-dialog order-assignment-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-order-assignment-title">
+        <h2 id="matrix-order-assignment-title">设置产品模板</h2>
+        <p v-if="assignmentTemplate === 'unclassified'">所选 {{selectedSkus.size}} 个卖家 SKU 将在本店历史和新订单中保持未归类。</p>
+        <p v-else>设置所选 {{selectedSkus.size}} 个卖家 SKU 的产品模板，适用于本店的历史和新订单。</p>
+        <p v-if="assignmentLoading" role="status">正在读取本店产品模板…</p>
+        <p v-else-if="templateLoadError" class="order-error" role="alert">{{templateLoadError}}</p>
+        <template v-else-if="templateSettings?.status === 'ready'">
+          <label>产品模板
+            <select v-model="assignmentTemplate" :disabled="assignmentSaving">
+              <option :value="null" disabled>请选择产品模板</option>
+              <option value="unclassified">未归类</option>
+              <option v-for="item in templateSettings.templates" :key="item.id" :value="item.id">{{item.name}}</option>
+            </select>
+          </label>
+          <p v-if="!templateSettings.templates.length">本店暂无产品模板。<button type="button" class="order-link" @click="openSettings">前往店铺设置</button></p>
+        </template>
+        <p v-if="assignmentError" class="order-error" role="alert">{{assignmentError}}</p>
+        <div class="modal-actions">
+          <button type="button" class="mx-shop-button" :disabled="assignmentSaving" @click="closeAssignment">取消</button>
+          <button v-if="templateLoadError" type="button" class="mx-shop-button" :disabled="assignmentLoading" @click="loadTemplates">重试</button>
+          <button type="button" class="mx-shop-button primary" :disabled="assignmentSaving || !selectedSkus.size || assignmentTemplate === null || assignmentLoading || !!templateLoadError" @click="saveAssignment">{{assignmentSaving ? '保存中…' : '确认'}}</button>
+        </div>
+      </section>
+    </div>
     <div v-if="syncDialog" class="modal-backdrop order-sync-backdrop" @click.self="closeSync">
       <section v-dialog-focus="{close:closeSync,busy:submitting}" class="modal-card order-sync-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-order-sync-title" aria-describedby="matrix-order-sync-shop">
         <header class="order-sync-header">
@@ -610,12 +781,18 @@ onUnmounted(() => {
 .order-topbar{flex-wrap:wrap}
 .order-status{flex:1 1 320px;min-width:0}
 .order-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-left:auto}
+.order-sku-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-bottom:10px;font-size:12px;color:var(--erp-muted)}
+.sku-order-line{display:flex;align-items:center;gap:6px;min-height:24px}
+.sku-order-line input{width:14px;height:14px;padding:0;margin:0;accent-color:var(--erp-primary)}
+.sku-order-quantity{display:flex;align-items:center;justify-content:flex-end;min-height:24px}
+.modal-card.order-assignment-dialog{width:min(460px,100%)}
+.order-assignment-dialog .order-error{margin:10px 0 0;color:var(--erp-danger)}
 .order-toolbar{align-items:flex-end}
 .order-filters{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
-.order-text-filter{display:grid;gap:5px;width:184px;max-width:100%;margin:0;color:var(--erp-text-secondary);font-size:12px}
+.order-text-filter{display:grid;gap:5px;width:clamp(144px,11vw,184px);max-width:100%;margin:0;color:var(--erp-text-secondary);font-size:12px}
 .order-text-filter input{width:100%;min-width:0;height:34px;margin:0;padding:6px 12px;border:1px solid #dfe3ef;border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
 .order-text-filter input:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
-.order-status-filter{display:grid;gap:5px;width:164px;max-width:100%;min-width:0;margin:0;color:var(--erp-text-secondary);font-size:12px}
+.order-status-filter{display:grid;gap:5px;width:clamp(118px,9vw,164px);max-width:100%;min-width:0;margin:0;color:var(--erp-text-secondary);font-size:12px}
 .order-status-filter select{width:100%;min-width:0;height:34px;margin:0;padding:6px 10px;border:1px solid var(--erp-control-border);border-radius:6px;background:var(--erp-surface);color:var(--erp-text);font:inherit}
 .order-status-filter select:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
 .order-status-filter details{position:relative;min-width:0}
@@ -719,7 +896,7 @@ onUnmounted(() => {
 }
 @media(max-width:520px){
   .order-filters{display:grid;grid-template-columns:minmax(0,1fr) auto}
-  .order-text-filter,.order-status-filter{grid-column:1 / -1}
+  .order-text-filter,.order-status-filter{grid-column:1 / -1;width:100%}
   .order-sync-header,.order-sync-form{padding-inline:16px}
 }
 </style>

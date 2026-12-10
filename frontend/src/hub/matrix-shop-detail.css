@@ -61,6 +61,24 @@
   outline-offset: 2px;
 }
 
+.mx-template-backdrop {
+  z-index: 100;
+  padding: 12px;
+}
+
+.modal-card.mx-template-dialog {
+  width: min(720px, 100%);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  padding: clamp(16px, 4vw, 24px);
+  box-sizing: border-box;
+}
+
+.mx-template-dialog .modal-actions {
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+
 .mx-shop-table {
   max-width: 100%;
   max-height: 62vh;

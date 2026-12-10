@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {currentTaskSummary,display,percent,matrixTime,windowBuckets,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
+import {currentTaskSummary,display,percent,matrixTime,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
 
 test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
  assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
@@ -51,47 +51,29 @@ test('matrix filters omit an unset collected value and preserve explicit boolean
  }
 })
 test('unknown values remain different from real zero',()=>{assert.equal(display(null),'—');assert.equal(display(0),'0');assert.equal(percent(null),'—');assert.equal(percent(0),'0.00%')})
-test('order trend cards split today, yesterday and rolling windows while keeping unknown days',()=>{
- const daily=Array.from({length:30},(_,index)=>({
-  date:new Date(Date.UTC(2026,10,7+index)).toISOString().slice(0,10),
-  count:index===29?3:index===28?null:index===27?2:0,
- }))
- const cards=orderTrendCards(daily)
- assert.deepEqual(cards.map(({label,value})=>[label,value]),[
-  ['今日订单数','3'],['昨日订单数','—'],['近 7 天订单数','5'],['近 30 日订单数','5'],
+test('order and sales cards distinguish effective, total, zero and missing data',()=>{
+ const unknown={effective:null,total:null,missing_days:1}
+ const rows=[{id:1,name:'M05L',effective:0,total:3050}]
+ const cards=orderTrendCards([
+  {key:'selected',start:'2026-12-01',end:'2026-12-03',orders:{effective:2,total:4,missing_days:0},
+   sales:{effective:0,total:3050,missing_days:0,templates:rows}},
+  {key:'today',start:'2026-12-06',end:'2026-12-06',orders:{effective:0,total:3,missing_days:0},
+   sales:{effective:0,total:3050,missing_days:0,templates:rows}},
+  {key:'yesterday',start:'2026-12-05',end:'2026-12-05',orders:unknown,sales:{...unknown,templates:[]}},
+  {key:'week',start:'2026-11-30',end:'2026-12-06',orders:{effective:3,total:5,missing_days:1},
+   sales:{effective:20,total:3070,missing_days:2,templates:rows}},
+  {key:'history',start:'2025-11-12',end:'2026-12-06',orders:{effective:280,total:329,missing_days:0},
+   sales:{effective:510,total:4900,missing_days:0,templates:rows}},
  ])
- assert.equal(cards[0].note,'12-06')
- assert.equal(cards[0].accent,true)
- assert.equal(cards[0].missing,'')
- assert.equal(cards[1].note,'12-05')
- assert.equal(cards[1].missing,'未统计')
- assert.equal(cards[2].note,'11-30 至 12-06')
- assert.equal(cards[2].missing,'1 天未统计')
- assert.equal(cards[3].note,'11-07 至 12-06')
- assert.equal(cards[3].missing,'1 天未统计')
- const covered=orderTrendCards(Array.from({length:7},(_,index)=>({date:`2026-12-0${index+1}`,count:index===0?0:1})))
- assert.equal(covered[2].value,'6')
- assert.equal(covered[2].note,'12-01 至 12-07')
- assert.equal(covered[2].missing,'')
- assert.deepEqual(orderTrendCards(null).map(card=>card.value),['—','—','—','—'])
-})
-test('traffic cards combine markets in the same window without country prefixes',()=>{
- const windows=[{site:'MY',impressions:100,clicks:10},{site:'ID',impressions:900,clicks:0}]
- assert.equal(windowBuckets(windows,'impressions'),'1,000')
- assert.equal(windowBuckets(windows,'clicks'),'10')
- assert.equal(windowBuckets(windows,'ctr'),'1.00%')
-})
-test('traffic cards preserve unknown totals and explicit zero',()=>{
- assert.equal(windowBuckets([{site:'MY',impressions:null,clicks:null}],'impressions'),'—')
- assert.equal(windowBuckets([{site:'MY',impressions:0,clicks:0}],'clicks'),'0')
- assert.equal(windowBuckets([{site:'MY',impressions:0,clicks:0}],'ctr'),'—')
- assert.equal(windowBuckets([],'clicks'),'—')
-})
-test('traffic cards sum different date windows and calculate combined CTR',()=>{
- const windows=[{site:'MY',window_start:'2026-10-01',window_end:'2026-11-01',impressions:100,clicks:5},{site:'MY',window_start:'2026-10-02',window_end:'2026-11-02',impressions:200,clicks:20}]
- assert.equal(windowBuckets(windows,'impressions'),'300')
- assert.equal(windowBuckets(windows,'clicks'),'25')
- assert.equal(windowBuckets(windows,'ctr'),'8.33%')
+ assert.deepEqual(cards.map(({label,orders})=>[label,orders.effective,orders.total]),[['所选范围','2','4'],['今日','0','3'],['昨日','—','—'],['近 7 天','3','5'],['历史','280','329']])
+ assert.equal(cards[0].note,'2026-12-01 至 2026-12-03')
+ assert.equal(cards[0].sales.total,'3,050')
+ assert.deepEqual(cards[0].sales.templates,rows)
+ assert.equal(cards[1].note,'12-06')
+ assert.equal(cards[2].orders.missing,'未统计')
+ assert.equal(cards[3].note,'11-30 至 12-06')
+ assert.equal(cards[3].sales.missing,'2 天数据不完整')
+ assert.equal(cards[4].note,'2025-11-12 至 2026-12-06')
 })
 
 test('device readiness distinguishes member authorization from installed capabilities',()=>{

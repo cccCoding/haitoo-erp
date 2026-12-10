@@ -87,6 +87,33 @@ class MatrixSettlementOrder(TenantRow, Base):
     order_items: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
+class MatrixShopOrderScope:
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(Integer)
+    owner_id: Mapped[int] = mapped_column(Integer)
+    environment_id: Mapped[int] = mapped_column(Integer)
+    shop_type: Mapped[str] = mapped_column(String(16))
+
+
+class MatrixShopProductTemplate(MatrixShopOrderScope, Base):
+    __tablename__ = "matrix_shop_product_templates"
+    __table_args__ = (UniqueConstraint("company_id", "owner_id", "environment_id", "shop_type", "name",
+                                       name="uq_matrix_shop_template_name"),)
+    name: Mapped[str] = mapped_column(String(120).with_variant(String(120, collation="utf8mb4_bin"), "mysql", "mariadb"))
+    auto_match: Mapped[bool] = mapped_column(Boolean, server_default="1")
+    # 来源标识用于去重，货盘删除后继续保留店铺副本。
+    supply_template_id: Mapped[int | None] = mapped_column(Integer)
+
+
+class MatrixShopSkuTemplate(MatrixShopOrderScope, Base):
+    __tablename__ = "matrix_shop_sku_templates"
+    __table_args__ = (UniqueConstraint("company_id", "owner_id", "environment_id", "shop_type", "seller_sku",
+                                       name="uq_matrix_shop_sku_template"),)
+    seller_sku: Mapped[str] = mapped_column(String(255).with_variant(String(255, collation="utf8mb4_bin"), "mysql", "mariadb"))
+    # 有归类记录但没有模板表示手动设为未归类。
+    template_id: Mapped[int | None] = mapped_column(ForeignKey("matrix_shop_product_templates.id"))
+
+
 class MatrixSettlementLine(Base):
     __tablename__ = "matrix_settlement_lines"
     __table_args__ = (UniqueConstraint("order_id", "statement_number", "sku_number", name="uq_matrix_settlement_line"),)

@@ -48,32 +48,25 @@ export function gmvScope(snapshot?:SnapshotGmv|null){
 }
 
 export type OrderTrendDay={date:string;count:number|null}
-export type OrderTrendCard={key:string;label:string;value:string;note:string;missing:string;accent?:boolean}
-// 订单趋势卡片保留“未统计”的未知态，未覆盖的日期不会被算成 0 单。
-export function orderTrendCards(daily:OrderTrendDay[]|null|undefined):OrderTrendCard[] {
- const days=daily??[]
- const range=(size:number)=>{
-  const scope=days.slice(-size)
-  const known=scope.filter(day=>day.count!==null)
-  const total=known.reduce((sum,day)=>sum+(day.count??0),0)
-  const missing=scope.length-known.length
-  return {
-   value:known.length?display(total):'—',
-   note:scope.length?`${scope[0].date.slice(5)} 至 ${scope[scope.length-1].date.slice(5)}`:'—',
-   missing:missing?`${missing} 天未统计`:'',
-  }
- }
- const single=(offset:number)=>{
-  const day=days[days.length-1-offset]
-  if(!day)return {value:'—',note:'—',missing:''}
-  return {value:day.count===null?'—':display(day.count),note:day.date.slice(5),missing:day.count===null?'未统计':''}
- }
- return [
-  {key:'today',label:'今日订单数',...single(0),accent:true},
-  {key:'yesterday',label:'昨日订单数',...single(1)},
-  {key:'week',label:'近 7 天订单数',...range(7)},
-  {key:'month',label:'近 30 日订单数',...range(30)},
- ]
+type OrderTrendTotals={effective:number|null;total:number|null;missing_days:number}
+export type OrderTrendSummary={
+ key:'selected'|'today'|'yesterday'|'week'|'month'|'history';start:string|null;end:string|null;orders:OrderTrendTotals;
+ sales:OrderTrendTotals & {templates:{id:number|null;name:string;effective:number;total:number}[]};
+}
+
+const trendPeriodLabels={selected:'所选范围',today:'今日',yesterday:'昨日',week:'近 7 天',month:'近 30 天',history:'历史'}
+export function orderTrendCards(summary:OrderTrendSummary[]) {
+ return summary.map(({key,start,end,orders,sales}) => {
+  const single=start===end
+  const format=(totals:OrderTrendTotals)=>({
+   effective:display(totals.effective), total:display(totals.total),
+   missing:!totals.missing_days ? '' : !single ? `${totals.missing_days} 天数据不完整` : totals.total===null ? '未统计' : '数据不完整',
+  })
+  const dateLabel=(day:string)=>key==='selected'||key==='history'?day:day.slice(5)
+  const note=start && end ? (single ? dateLabel(start) : `${dateLabel(start)} 至 ${dateLabel(end)}`) : '全部已保存订单'
+  return {key, label:trendPeriodLabels[key], note,
+   orders:format(orders), sales:{...format(sales), templates:sales.templates}}
+ })
 }
 
 // 明细统一按 UTC+8 展示，避免受浏览器所在时区影响。
@@ -124,14 +117,6 @@ export function deviceSetup(device:MatrixDeviceStatus,config:{enabled:boolean;li
  const listing=device.permissions?.listing_enabled!==false&&config.listing_enabled&&!!device.capabilities?.['listing.catalog']?.length
  if(!collect&&!listing)return result('capabilities','环境可同步，执行能力未开放','可先同步和查看环境；采集或上品需设备开放对应站点能力。',true)
  return result('ready','基础连接已就绪','可在环境列表选择环境并创建方案，实际执行以预览校验为准。',true)
-}
-export function windowBuckets(windows:any[]=[],field:'impressions'|'clicks'|'ctr'){
-  const covered=windows.filter(value=>value.impressions!=null&&value.clicks!=null)
-  const impressions=covered.reduce((sum,value)=>sum+value.impressions,0)
-  const clicks=covered.reduce((sum,value)=>sum+value.clicks,0)
-  const totals={impressions:covered.length?impressions:null,clicks:covered.length?clicks:null,ctr:impressions>0?clicks/impressions:null}
-  const value=totals[field]
-  return field==='ctr'?percent(value):display(value)
 }
 
 // 按连续步骤分组，保留重试、重复步骤和不同店铺之间的时间顺序。

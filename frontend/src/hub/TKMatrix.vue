@@ -6,7 +6,7 @@ import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {
  analysisPeriodLabel,currentTaskSummary,deviceSetup,display,environmentSyncTargets,filterParams,gmvScope,gmvText,
  historyTaskName as taskNames,label,matrixRequestError,matrixTime,mixedAnalysisPeriod,needsVerification,percent,
- productShare,runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,viewPeriod,windowBuckets,
+ productShare,runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,viewPeriod,
 } from './matrix'
 import AgentUpdateHelp from './AgentUpdateHelp.vue'
 import {updateRecovery} from './update-recovery'
@@ -14,8 +14,10 @@ import AgentConnectionBanner from './AgentConnectionBanner.vue'
 import MatrixDevices from './MatrixDevices.vue'
 import MatrixRunViewer from './MatrixRunViewer.vue'
 import FlashSalesPanel from './FlashSalesPanel.vue'
+import MatrixOrderTrend from './MatrixOrderTrend.vue'
 import MatrixOrdersPanel from './MatrixOrdersPanel.vue'
 import MatrixShopProductsPanel from './MatrixShopProductsPanel.vue'
+import MatrixShopSettingsPanel from './MatrixShopSettingsPanel.vue'
 import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
 import MatrixRunHistory from './MatrixRunHistory.vue'
 import {createRunViewer,formatRunLogs} from './run-viewer'
@@ -46,19 +48,19 @@ api.interceptors.response.use(response=>{
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
 const tab=computed(()=>route.query[tabQueryKey.value]==='automation'?'automation':'environments')
-const detailTabs=[{id:'orders',label:'订单'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'}] as const
+const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
 type ShopTab=(typeof detailTabs)[number]['id']
 type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}
 const shopTabs=computed(()=>props.readOnly?detailTabs.filter(entry=>entry.id==='products'):detailTabs)
 const shopDetailKey=computed(()=>tab.value==='environments'&&typeof route.query.shop_detail==='string'?route.query.shop_detail:'')
 const shopTab=computed(()=>shopTabs.value.find(entry=>entry.id===route.query.shop_tab)?.id??shopTabs.value[0].id)
+const orderShopTab=computed(()=>shopTab.value==='orders'||shopTab.value==='order-analysis'?shopTab.value:null)
 const shopEnvironment=ref<ShopEnvironment|null>(null),shopError=ref(''),shopRetry=ref(0)
 const shopOrdersRevision=ref(0)
+const shopClassificationRevision=ref(0)
 const visitedShopTabs=ref<ShopTab[]>([])
 const shopHeading=ref<HTMLElement|null>(null),environmentTable=ref<HTMLElement|null>(null)
 const shopTabList=ref<HTMLElement|null>(null)
-const overviewOpen=ref(route.query[tabQueryKey.value]==='data'&&!shopDetailKey.value)
-const overviewError=ref('')
 
 function listQuery(value?:string):LocationQueryRaw{
  const query:LocationQueryRaw={...route.query}
@@ -81,11 +83,15 @@ function backToEnvironments(){
 }
 watch(()=>route.query[tabQueryKey.value],value=>{
  if(value!=='data')return
- if(!shopDetailKey.value)overviewOpen.value=true
  void router.replace({query:{...route.query,[tabQueryKey.value]:'environments'}})
 },{immediate:true})
 function setShopTab(value:ShopTab){
- void router.replace({query:{...route.query,shop_tab:value===shopTabs.value[0].id?undefined:value}})
+ return router.replace({query:{...route.query,shop_tab:value===shopTabs.value[0].id?undefined:value}})
+}
+async function focusShopTab(value:ShopTab){
+ await setShopTab(value)
+ await nextTick()
+ if(shopTab.value===value)shopTabList.value?.querySelector<HTMLElement>(`#mx-shop-tab-${value}`)?.focus()
 }
 function navigateShopTabs(event:KeyboardEvent){
  const tabs=shopTabs.value
@@ -117,7 +123,7 @@ watch(shopDetailKey,async (key,previous)=>{
   }
  }
 })
-const devices=ref<any[]>([]),operations=ref<any[]>([]),plans=ref<any[]>([]),strategies=ref<any[]>([]),rows=ref<any[]>([]),runs=ref<any[]>([]),stats=ref<any>(null)
+const devices=ref<any[]>([]),operations=ref<any[]>([]),plans=ref<any[]>([]),strategies=ref<any[]>([]),rows=ref<any[]>([]),runs=ref<any[]>([])
 const catalogs=ref<any[]>([])
 const listingProfiles=[
  {key:'MY',shopType:'cross_border',catalogType:'tiktok_cross_border'},
@@ -221,17 +227,6 @@ const feedbackMessage=computed(()=>feedbackSource.value==='error'?error.value:fe
 
 const selectedCount=computed(()=>allFiltered.value?total.value:selected.value.length)
 const current=computed(()=>['run','resolve'].includes(dialog.value)?run.value:activeRun.value)
-const cards=computed(()=>{
- if(!stats.value)return []
- const {windows,active,zero_views:zeroViews}=stats.value
- const trafficPeriod=analysisPeriodLabel(windows.filter((window:any)=>window.impressions!=null&&window.clicks!=null))
- return [
-  ['已采集商品的店铺',display(stats.value.collected),`当前筛选 ${display(stats.value.total)} 个环境`],
-  ['在售商品',display(active)],
-  [`零浏览占比（${viewPeriod}）`,percent(productShare(zeroViews,active),1),zeroViews==null?undefined:`${display(zeroViews)} 件`,'zero-views'],
-  [`点击率（${trafficPeriod}）`,windowBuckets(windows,'ctr'),`总曝光 ${windowBuckets(windows,'impressions')} · 总点击 ${windowBuckets(windows,'clicks')}`],
- ]
-})
 const environmentSort=ref<{key:string;direction:'asc'|'desc'|null}>({key:'',direction:null})
 const visibleRows=computed(()=>{
  const list=rows.value.map(row=>{
@@ -294,7 +289,7 @@ function accountNameText(name:string){
  const suffix=characters.length>2?characters.slice(-visibleCount).join(''):''
  return `${characters.slice(0,visibleCount).join('')}****${suffix}`
 }
-let generation=0,metricsGeneration=0,poll:ReturnType<typeof setInterval>|undefined,disposed=false,polling=false,localScopeNeedsRefresh=true
+let generation=0,poll:ReturnType<typeof setInterval>|undefined,disposed=false,polling=false,localScopeNeedsRefresh=true
 async function perform(fn:()=>Promise<void>, feedback=error){
  if(busy.value)return
  const activeDialog=dialog.value
@@ -304,7 +299,7 @@ async function perform(fn:()=>Promise<void>, feedback=error){
 }
 function handle(e:any, feedback=error){if(axios.isCancel(e))return;if(e.response?.status===401)emit('unauthorized');feedback.value=matrixRequestError(e)}
 function clearDeviceScope(){
- ++generation;++metricsGeneration;++historyRequest;localScopeNeedsRefresh=true;loading.value=false;configLoaded.value=false;viewer.close();rows.value=[];total.value=0;groupOptions.value=[];devices.value=[];operations.value=[];strategies.value=[];catalogs.value=[];plans.value=[];planShops.value=[];runs.value=[];runTotal.value=0;runSummary.value={};activeRun.value=null;stats.value=null;overviewError.value='';listScroll=null;historyRuns.value=[];historyScope.value=null;selected.value=[];selectedEnvs.clear();allFiltered.value=false;previewData.value=null;executeKey.value='';syncPending.value=[];syncMessage.value='';flashItemId.value=null;page.value=1;runPage.value=1
+ ++generation;++historyRequest;localScopeNeedsRefresh=true;loading.value=false;configLoaded.value=false;viewer.close();rows.value=[];total.value=0;groupOptions.value=[];devices.value=[];operations.value=[];strategies.value=[];catalogs.value=[];plans.value=[];planShops.value=[];runs.value=[];runTotal.value=0;runSummary.value={};activeRun.value=null;listScroll=null;historyRuns.value=[];historyScope.value=null;selected.value=[];selectedEnvs.clear();allFiltered.value=false;previewData.value=null;executeKey.value='';syncPending.value=[];syncMessage.value='';flashItemId.value=null;page.value=1;runPage.value=1
  if(dialog.value!=='devices')dialog.value=''
 }
 async function resolveCurrentDevice(){
@@ -323,19 +318,6 @@ async function resolveCurrentDevice(){
  }
 }
 async function loadRows(){const id=++generation;loading.value=true;try{const {data}=await api.get('/hub-v5/environments',{...auth(),params:{...filterParams(appliedFilters.value),page:page.value,page_size:size.value}});if(disposed||id!==generation)return;rows.value=data.items;total.value=data.total;groupOptions.value=data.groups||[];if(page.value>pages.value){page.value=pages.value;await loadRows()}}catch(e){handle(e)}finally{if(id===generation)loading.value=false}}
-async function loadMetrics(){
- if(!overviewOpen.value||tab.value!=='environments'||shopDetailKey.value||!canReadEnvironment.value)return
- const id=++metricsGeneration,filters=appliedFilters.value
- try{
-  const {data}=await api.get('/hub-v5/shops/metrics',{...auth(),params:filterParams(filters)})
-  if(!disposed&&id===metricsGeneration&&filters===appliedFilters.value){stats.value=data;overviewError.value=''}
- }catch(cause){
-  if(disposed||id!==metricsGeneration||filters!==appliedFilters.value||axios.isCancel(cause))return
-  if(axios.isAxiosError(cause)&&cause.response?.status===401)emit('unauthorized')
-  overviewError.value=matrixRequestError(cause)
- }
-}
-watch(overviewOpen,open=>{if(open)void loadMetrics()})
 async function loadRuns(){const {data}=await api.get('/hub-v5/runs',{...auth(),params:{page:runPage.value,page_size:runSize.value}});runs.value=data.items;runTotal.value=data.total;activeRun.value=data.active;runSummary.value=data.summary||{}}
 async function loadDevices(){
  const {data}=await api.get('/hub-v5/agents',auth());devices.value=data
@@ -359,7 +341,7 @@ async function refresh(){await perform(async()=>{
   loadAutomation(),
   api.get('/supply/strategies',auth()).then(({data})=>{strategies.value=data}),
   api.get('/supply/catalogs',auth()).then(({data})=>{catalogs.value=data}),
-  loadMetrics(),loadRows(),loadRuns(),
+  loadRows(),loadRuns(),
  ])
  localScopeNeedsRefresh=false
 })}
@@ -374,7 +356,7 @@ async function saveConnection(device:any,identity:string){await perform(async()=
  notice.value='连接配置已保存，连接器会自动同步当前团队的环境';await loadRows()
 })}
 
-function applyFilters(){appliedFilters.value={...filters.value,group:filters.value.ungrouped?'':filters.value.group};stats.value=null;overviewError.value='';selectedEnvs.clear();selected.value=[];allFiltered.value=false;page.value=1;notice.value='筛选已更新，已清空选择';void refresh()}
+function applyFilters(){appliedFilters.value={...filters.value,group:filters.value.ungrouped?'':filters.value.group};selectedEnvs.clear();selected.value=[];allFiltered.value=false;page.value=1;notice.value='筛选已更新，已清空选择';void refresh()}
 async function toggle(id:number){
  if(allFiltered.value){await perform(async()=>{await materializeSelection();selected.value=selected.value.filter(value=>value!==id)});return}
  const env=rows.value.find(r=>r.id===id);if(env)selectedEnvs.set(id,env)
@@ -579,13 +561,13 @@ async function checkAccess(){
  const previous=access.value
  const {data}=await api.get('/hub-v5/access',auth());access.value=data;accessLoaded.value=true;emit('access-change',!!data.enabled)
  if(!data.enabled||previous.view_scope!==data.view_scope){selected.value=[];allFiltered.value=false;selectedEnvs.clear();viewer.close();run.value=null;events.value=[];historyRuns.value=[];historyScope.value=null;syncPending.value=[];syncMessage.value='';syncHelp.value=false;dialog.value='';close()}
- if(!data.enabled){++metricsGeneration;stats.value=null;overviewError.value='';flashItemId.value=null;devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
+ if(!data.enabled){flashItemId.value=null;devices.value=[];rows.value=[];plans.value=[];operations.value=[];runs.value=[];total.value=0}
  return !previous.enabled&&data.enabled
 }
 const canManageRun=(value:any)=>!props.readOnly&&value&&(access.value.is_admin||value.owner_id===props.user.id)
 watch(()=>props.user.id,()=>{clearDeviceScope();localIdentity.value='';localDevice.value=null;void initialize()})
 async function initialize(){try{await checkAccess();if(access.value.enabled)await refresh()}catch(e){handle(e);accessLoaded.value=true}}
-onMounted(()=>{void initialize();poll=setInterval(async()=>{if(polling||busy.value||disposed)return;polling=true;try{const activated=await checkAccess();if(!access.value.enabled)return;if(!await resolveCurrentDevice())return;if(activated||localScopeNeedsRefresh){await refresh();return}await logs();await Promise.all([loadRuns(),loadDevices(),...(dialog.value==='history'&&!historyLoading.value?[loadHistory()]:[])]);if(tab.value==='automation')await loadAutomation();await Promise.all([loadMetrics(),loadRows()])}catch(e){handle(e)}finally{polling=false}},5000)})
+onMounted(()=>{void initialize();poll=setInterval(async()=>{if(polling||busy.value||disposed)return;polling=true;try{const activated=await checkAccess();if(!access.value.enabled)return;if(!await resolveCurrentDevice())return;if(activated||localScopeNeedsRefresh){await refresh();return}await logs();await Promise.all([loadRuns(),loadDevices(),...(dialog.value==='history'&&!historyLoading.value?[loadHistory()]:[])]);if(tab.value==='automation')await loadAutomation();await loadRows()}catch(e){handle(e)}finally{polling=false}},5000)})
 defineExpose({refresh})
 onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if(poll)clearInterval(poll)})
 </script>
@@ -640,16 +622,29 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
           :read-only="readOnly" :sync-enabled="config.enabled && access.collect_enabled"
           @open-run="id=>openRun({id})" @unauthorized="emit('unauthorized')"/>
       </div>
-      <div v-if="!readOnly" v-show="shopTab==='orders'" id="mx-shop-panel-orders" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-orders">
-        <template v-if="visitedShopTabs.includes('orders')">
-          <MatrixOrdersPanel v-if="!shopEnvironment.site||shopEnvironment.site==='MY'" :key="shopEnvironment.id" :install-uuid="readOnly?undefined:localIdentity"
-            :token="token" :read-only="readOnly" :environment="shopEnvironment" @changed="shopOrdersRevision++;loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
-          <p v-else class="mx-shop-empty">当前仅支持马来西亚站点的订单</p>
-        </template>
+      <div v-if="!readOnly && (visitedShopTabs.includes('orders') || visitedShopTabs.includes('order-analysis'))" v-show="orderShopTab" class="mx-shop-content">
+        <MatrixOrdersPanel v-if="!shopEnvironment.site||shopEnvironment.site==='MY'" :key="shopEnvironment.id" :install-uuid="localIdentity"
+          :token="token" :environment="shopEnvironment" :classification-revision="shopClassificationRevision"
+          :active-view="orderShopTab" :history-visited="visitedShopTabs.includes('orders')"
+          @changed="shopOrdersRevision++;loadRuns();logs()" @open-settings="focusShopTab('settings')" @unauthorized="emit('unauthorized')">
+          <template #analysis>
+            <MatrixOrderTrend v-if="visitedShopTabs.includes('order-analysis')" :key="shopEnvironment.id" :api="api" :token="token"
+              :environment-id="shopEnvironment.id" :active="shopTab==='order-analysis'" :orders-revision="shopOrdersRevision"
+              @unauthorized="emit('unauthorized')"/>
+          </template>
+        </MatrixOrdersPanel>
+        <div v-else-if="orderShopTab" :id="`mx-shop-panel-${orderShopTab}`" role="tabpanel" tabindex="0" :aria-labelledby="`mx-shop-tab-${orderShopTab}`">
+          <p class="mx-shop-empty">当前仅支持马来西亚站点的{{orderShopTab==='orders'?'订单':'订单趋势'}}</p>
+        </div>
       </div>
       <div v-if="!readOnly" v-show="shopTab==='flash-sales'" id="mx-shop-panel-flash-sales" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-flash-sales">
         <FlashSalesPanel v-if="visitedShopTabs.includes('flash-sales')" :key="shopEnvironment.id" :install-uuid="readOnly?undefined:localIdentity"
           :token="token" :read-only="readOnly" :item-id="null" :environment="shopEnvironment" :active="shopTab==='flash-sales'" :can-manage="false" @open-run="value=>openRun(value,value.item_id??null)" @open-history="openHistory(shopEnvironment,'promotion.flash_sale.renew')" @changed="loadRuns();logs()" @unauthorized="emit('unauthorized')"/>
+      </div>
+      <div v-if="!readOnly" v-show="shopTab==='settings'" id="mx-shop-panel-settings" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-settings">
+        <MatrixShopSettingsPanel v-if="visitedShopTabs.includes('settings')" :key="shopEnvironment.id" :api="api" :token="token"
+          :environment-id="shopEnvironment.id" :active="shopTab==='settings'" @changed="shopClassificationRevision++"
+          @open-orders="focusShopTab('orders')" @unauthorized="emit('unauthorized')"/>
       </div>
     </template>
   </section>
@@ -658,19 +653,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
     <div v-if="verificationRuns.length" class="mx-verification" role="alert"><b>⚠ 需要人工完成验证码或安全验证</b><p>请在对应执行设备的 HubStudio 环境完成 TikTok 邮箱/短信验证码或安全验证，完成后任务自动继续，最多等待 10 分钟。</p><button v-for="r in verificationRuns" :key="r.id" :disabled="busy" @click="openRun(r)">查看 #{{r.id}} · {{verificationItems(r).map((i:any)=>i.environment_name||`环境 #${i.environment_id}`).join('、')}}</button></div>
     <div class="mx-summary">
       <b>环境列表</b><span>共 {{total}} 个环境 · {{runSummary.running||0}} 项运行中 · {{runSummary.awaiting_attention||0}} 项待人工</span>
-      <button type="button" :aria-expanded="overviewOpen" aria-controls="mx-business-overview" :disabled="!canReadEnvironment" @click="overviewOpen=!overviewOpen">经营概览</button>
       <button type="button" :disabled="busy||!canReadEnvironment" @click="download">导出 CSV</button>
       <button type="button" :disabled="busy" @click="refresh">刷新数据</button>
-    </div>
-    <div v-show="overviewOpen" id="mx-business-overview" class="mx-business-overview">
-      <p v-if="overviewError" role="alert">{{overviewError}} <button type="button" @click="loadMetrics">重试</button></p>
-      <p v-else-if="!canReadEnvironment" role="status">连接本机设备后即可查看经营概览</p>
-      <p v-else-if="!stats" role="status">正在读取经营概览…</p>
-      <div v-if="stats" class="mx-cards">
-        <article v-for="[name,value,detail,tone] in cards" :key="name" :class="tone">
-          <span>{{name}}</span><strong>{{value}}</strong><small v-if="detail">{{detail}}</small>
-        </article>
-      </div>
     </div>
     <form class="mx-filters" @submit.prevent="applyFilters">
       <input v-model="filters.q" class="mx-filter-search" aria-label="搜索环境或店铺" placeholder="搜索环境、编号、店铺或账号"/>
@@ -891,12 +875,15 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .matrix .mx-shop-back:hover{background:var(--erp-primary-soft);color:var(--erp-primary)}
 .mx-shop-back span{font-size:16px}
 .mx-shop-tabs{padding:0 20px;border-bottom:1px solid var(--mx-line)}
+.matrix .mx-shop-tabs button{flex-shrink:0;white-space:nowrap}
 .mx-shop-content{min-width:0;padding:16px 20px 20px}
 .mx-shop-link{display:inline-flex;align-items:center;min-height:26px;padding:2px 5px;color:var(--erp-primary);text-decoration:none}
 .mx-shop-link:hover{text-decoration:underline}
 .mx-shop-link:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
 @media(max-width:700px){
  .mx-shop-heading,.mx-shop-tabs,.mx-shop-content{padding-inline:12px}
+ .matrix .mx-shop-tabs{gap:10px;overflow-x:auto}
+ .matrix .mx-shop-tabs button{margin-bottom:0}
 }
 .mx-summary{min-height:54px;padding:10px 16px;border-bottom:1px solid var(--mx-line)}
 .mx-summary>b,.mx-summary h2{margin:0;font-size:14px;font-weight:600}
@@ -957,14 +944,6 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-plans button{min-height:24px;padding:1px 3px;border:0;background:transparent;color:var(--erp-primary)}
 .mx-plans small{display:block;margin-top:8px;color:#8a92a2;font-size:11px;line-height:1.8}
 .mx-execute{margin-top:auto;justify-content:space-between;padding-top:12px;border-top:1px solid #edf0f5;font-size:12px;color:#8a92a2}
-.mx-business-overview{padding:12px 16px;border-bottom:1px solid var(--mx-line);background:var(--erp-surface-subtle)}
-.mx-business-overview>p{margin:0;color:var(--erp-muted);font-size:12px}
-.mx-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-.mx-cards article{padding:14px 12px;border:1px solid var(--mx-line);border-radius:8px;background:#fff}
-.mx-cards article.zero-views{position:relative;overflow:hidden;box-shadow:0 1px 3px #14213d0a}
-.mx-cards small{display:block;margin-top:6px;color:#94a0b7;font-size:12px}
-.mx-cards span{display:block;color:#8a92a2;font-size:11px}
-.mx-cards strong{display:block;margin-top:7px;font-size:19px;font-weight:600;overflow-wrap:anywhere}
 .mx-banner,.mx-notice{margin:0 0 12px;padding:9px 12px;border-radius:6px;font-size:12px;line-height:1.7}
 .mx-banner{background:#fff8e8;color:#a08343}.mx-notice{background:#edf7f3;color:#397a65}.mx-notice p{margin:0}
 .mx-pairing{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -1017,7 +996,6 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
  .mx-filter-actions{width:100%}.mx-filter-actions button{flex:1}
  .mx-toolbar{gap:6px;padding:8px 12px 12px}.mx-toolbar button{font-size:11px;padding:4px 8px}
  .mx-pagination{gap:6px;padding:10px 12px}.mx-pagination>span:first-child{width:100%;margin:0}
- .mx-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
  .mx-dialog{padding:16px}.mx-device-connection{grid-template-columns:minmax(0,1fr) auto}.mx-device-connection label,.mx-device-connection small{grid-column:1/-1}
  .mx-device-heading>small{width:100%;margin:0}.mx-device-footer>.mx-actions{width:100%}
  .matrix .mx-sync{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:600}

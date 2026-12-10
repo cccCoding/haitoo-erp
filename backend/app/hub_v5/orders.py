@@ -2,13 +2,15 @@
 import csv
 import hashlib
 import io
+import re
 from collections import Counter, defaultdict
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from heapq import nlargest
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, or_, select
 from ..models import User
 
-from . import service as s, settlements
+from . import service as s, settlements, shop_templates
 from .models import MatrixEvent, MatrixItem, MatrixRun, MatrixSettlementOrder
 from .schemas import ORDERS_TASK, REPORTS_TASK, OrdersPreviewInput, ReportsPreviewInput
 
@@ -18,6 +20,11 @@ MAX_ORDER_BYTES = 64 * 1024 * 1024
 RUN_PREFIX = "orders-sync-"
 REPORTS_PREFIX = "orders-and-settlements-sync-"
 TREND_DAYS = 30
+MAX_TREND_RANGE_DAYS = 365
+INEFFECTIVE_ORDER_STATUSES = {
+    "取消", "已取消", "订单已取消", "canceled", "cancelled", "order canceled", "order cancelled",
+    "未付款", "待付款", "未支付", "待支付", "unpaid", "awaiting payment", "pending payment", "payment pending", "to pay",
+}
 
 
 def parse_orders(data):
@@ -246,17 +253,131 @@ def latest_order_totals(db, actor, environment_ids):
             for row in db.execute(select(ranked).where(ranked.c.position == 1))}
 
 
-def order_trend(db, actor, identity):
+def is_effective_order(status):
+    normalized = re.sub(r"[\s_-]+", " ", (status or "").strip().casefold())
+    return bool(normalized) and normalized not in INEFFECTIVE_ORDER_STATUSES
+
+
+def trend_summary(db, actor, env, templates, selection, overview, scope, selection_window, *, include_summary, has_full_report):
+    fixed = shop_templates.fixed_templates(db, actor, env) if templates else {}
+    auto = shop_templates.TemplateMatcher(template for template in templates.values() if template.auto_match)
+    valid_orders = Counter()
+    total_sales = defaultdict(Counter)
+    valid_sales = defaultdict(Counter)
+    missing_sales = set()
+    history_orders = history_valid_orders = 0
+    history_sales, history_valid_sales = Counter(), Counter()
+    first = last = None
+    summary_days = {day["date"] for day in selection}
+    if include_summary:
+        summary_days.update(day["date"] for day in overview)
+    order = MatrixSettlementOrder
+    window = order.order_created_at.is_not(None) if include_summary else selection_window
+    rows = select(order.order_created_at, order.order_status, order.order_items).where(*scope, window)
+    for created, status, items in db.execute(rows.execution_options(yield_per=500)):
+        day = created.date().isoformat()
+        tracked = day in summary_days
+        effective = is_effective_order(status)
+        if include_summary:
+            first, last = min(first or day, day), max(last or day, day)
+            history_orders += 1
+            history_valid_orders += effective
+        if tracked:
+            valid_orders[day] += effective
+        if not items:
+            missing_sales.add(day)
+            continue
+        for item in items:
+            sku = item["seller_sku"]
+            template_id = shop_templates.effective_template_id(sku, fixed, auto) if sku else None
+            quantity = item["quantity"]
+            if include_summary:
+                history_sales[template_id] += quantity
+            if tracked:
+                total_sales[day][template_id] += quantity
+            if effective:
+                if include_summary:
+                    history_valid_sales[template_id] += quantity
+                if tracked:
+                    valid_sales[day][template_id] += quantity
+
+    def sales_summary(units, effective_units, missing_days, known):
+        breakdown = [
+            {"id": template_id, "name": templates[template_id].name if template_id is not None else "未归类",
+             "effective": effective_units[template_id], "total": count}
+            for template_id, count in units.items()
+        ]
+        breakdown.sort(key=lambda row: (-row["total"], row["name"].casefold(), row["id"] or 0))
+        return {"missing_days": missing_days, "effective": sum(effective_units.values()) if known else None,
+                "total": sum(units.values()) if known else None, "templates": breakdown}
+
+    def summarize_days(key, days):
+        known = [day for day in days if day["count"] is not None]
+        units, effective_units = Counter(), Counter()
+        for day in known:
+            units.update(total_sales.get(day["date"], {}))
+            effective_units.update(valid_sales.get(day["date"], {}))
+        order_gaps = len(days) - len(known)
+        sales_gaps = order_gaps + sum(day["date"] in missing_sales for day in known)
+        sales_known = bool(units) or any(day["count"] == 0 for day in known)
+        return {
+            "key": key, "start": days[0]["date"], "end": days[-1]["date"],
+            "orders": {"missing_days": order_gaps,
+                       "effective": sum(valid_orders[day["date"]] for day in known) if known else None,
+                       "total": sum(day["count"] for day in known) if known else None},
+            "sales": sales_summary(units, effective_units, sales_gaps, sales_known),
+        }
+
+    result = {"selected_summary": summarize_days("selected", selection)}
+    if not include_summary:
+        return result
+
+    summaries = [summarize_days(key, days) for key, days in (
+        ("today", overview[-1:]), ("yesterday", overview[-2:-1]), ("week", overview[-7:]), ("month", overview),
+    )]
+    history_known = bool(history_orders) or has_full_report
+    summaries.append({
+        "key": "history", "start": first, "end": last,
+        "orders": {"missing_days": 0, "effective": history_valid_orders if history_known else None,
+                   "total": history_orders if history_known else None},
+        "sales": sales_summary(history_sales, history_valid_sales, len(missing_sales),
+                               bool(history_sales) or (has_full_report and not history_orders)),
+    })
+    result["summary"] = summaries
+    return result
+
+
+def order_trend(db, actor, identity, *, start=None, end=None, include_summary=True):
     env = settlements.environment(db, actor, identity, require_profile=False)
     today = s.instant(s.utcnow()).astimezone(settlements.REPORT_ZONE).date()
-    first = today - timedelta(days=TREND_DAYS - 1)
+    overview_start = today - timedelta(days=TREND_DAYS - 1)
+    custom_range = start is not None or end is not None
+    if custom_range:
+        if start is None or end is None:
+            s.fail("请选择开始和结束日期", 422)
+        if start > end:
+            s.fail("开始日期不能晚于结束日期", 422)
+        if (end - start).days >= MAX_TREND_RANGE_DAYS:
+            s.fail(f"查询范围最多 {MAX_TREND_RANGE_DAYS} 天，含开始和结束当天", 422)
+    else:
+        start, end = overview_start, today
+
+    templates = shop_templates.order_templates(db, actor, env) if custom_range else {}
     created = MatrixSettlementOrder.order_created_at
     order_day = func.date(created)
+
+    def within_days(first, last):
+        return created.between(datetime.combine(first, time.min), datetime.combine(last, time.max))
+
+    scope = settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env)
+    selection_window = within_days(start, end)
+    query_window = within_days(overview_start, today)
+    if start < overview_start or end > today:
+        query_window = or_(query_window, selection_window)
     counts = {str(day): count for day, count in db.execute(
         select(order_day, func.count()).where(
-            *settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env),
-            created >= datetime.combine(first, time.min),
-            created < datetime.combine(today + timedelta(days=1), time.min),
+            *scope,
+            query_window,
         ).group_by(order_day)
     )}
     receipt = latest_order_report(db, actor, env)
@@ -265,11 +386,20 @@ def order_trend(db, actor, identity):
     if receipt:
         snapshot_at = receipt.get("snapshot_at") or receipt["synced_at"]
         covered_through = datetime.fromisoformat(snapshot_at).astimezone(settlements.REPORT_ZONE).date().isoformat()
-    days = [(first + timedelta(days=offset)).isoformat() for offset in range(TREND_DAYS)]
-    return {"daily": [
-        {"date": day, "count": counts.get(day, 0 if covered_through and day <= covered_through else None)}
-        for day in days
-    ]}
+
+    def daily_range(first, last):
+        days = ((first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1))
+        return [{"date": day, "count": counts.get(day, 0 if covered_through and day <= covered_through else None)}
+                for day in days]
+
+    selection = daily_range(start, end)
+    result = {"daily": selection}
+    if custom_range:
+        overview = daily_range(overview_start, today)
+        result["overview"] = overview
+        result.update(trend_summary(db, actor, env, templates, selection, overview, scope, selection_window,
+                                    include_summary=include_summary, has_full_report=covered_through is not None))
+    return result
 
 
 def matches_seller_sku_prefix(db, prefix):
@@ -283,11 +413,41 @@ def matches_seller_sku_prefix(db, prefix):
     return func.json_search(items, "one", pattern, literal_column("'/'"), "$[*].seller_sku").is_not(None)
 
 
+def template_order_page(db, actor, env, templates, query, settle_day, product_template, prefix, page, size):
+    target = None if product_template == "unclassified" else product_template
+    if target is not None and target not in templates:
+        return [], 0
+    fixed = shop_templates.fixed_templates(db, actor, env) if templates else {}
+    auto = shop_templates.TemplateMatcher(template for template in templates.values() if template.auto_match)
+    total = 0
+
+    def matched_orders():
+        nonlocal total
+        # 流式读取候选订单，避免在 MySQL 的排序缓冲中放入订单 SKU JSON。
+        candidates = query.with_only_columns(MatrixSettlementOrder.id, MatrixSettlementOrder.order_items,
+                                             MatrixSettlementOrder.order_created_at, settle_day).where(
+            MatrixSettlementOrder.order_items.is_not(None))
+        for identity, items, created_at, settled_on in db.execute(candidates.execution_options(yield_per=500)):
+            if any(sku.startswith(prefix) and shop_templates.effective_template_id(sku, fixed, auto) == target
+                   for sku in shop_templates.sku_values(items)):
+                total += 1
+                yield created_at or datetime.min, settled_on or date.min, identity
+
+    # 按订单列表的排序取当前页，保留命中订单的全部商品及结算信息。
+    ranked = nlargest(page * size, matched_orders())
+    ids = [row[2] for row in ranked[(page - 1) * size:]]
+    if not ids:
+        return [], total
+    orders = {row.id: row for row in db.scalars(select(MatrixSettlementOrder).where(MatrixSettlementOrder.id.in_(ids)))}
+    return [orders[identity] for identity in ids if identity in orders], total
+
+
 def list_orders(db, actor, identity, start, end, page, size, *, order_number=None, seller_sku_prefix=None,
-                order_statuses=None, settlement_status=None):
+                order_statuses=None, settlement_status=None, product_template=None):
     env = settlements.environment(db, actor, identity, require_profile=False)
     if start and end and start > end:
         s.fail("开始日期不能晚于结束日期", 422)
+    templates = shop_templates.order_templates(db, actor, env)
     query = select(MatrixSettlementOrder).where(*settlements.scope(MatrixSettlementOrder, actor.company_id, actor.id, env))
     number = (order_number or "").strip()
     if number:
@@ -305,16 +465,23 @@ def list_orders(db, actor, identity, start, end, page, size, *, order_number=Non
     if settlement_status is not None:
         has_settlement = select(model.id).where(model.order_id == MatrixSettlementOrder.id).exists()
         query = query.where(has_settlement if settlement_status == "settled" else ~has_settlement)
-    total = db.scalar(select(func.count()).select_from(query.subquery()))
-    settle_day = select(func.max(model.settled_on)).where(model.order_id == MatrixSettlementOrder.id)
-    orders = db.scalars(query.order_by(MatrixSettlementOrder.order_created_at.desc(), settle_day.scalar_subquery().desc(),
-                                      MatrixSettlementOrder.id.desc()).offset((page - 1) * size).limit(size)).all()
+    settle_day = select(func.max(model.settled_on)).where(model.order_id == MatrixSettlementOrder.id).scalar_subquery()
+    if product_template is not None:
+        orders, total = template_order_page(db, actor, env, templates, query, settle_day, product_template, prefix, page, size)
+    else:
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        orders = db.scalars(query.order_by(MatrixSettlementOrder.order_created_at.desc(), settle_day.desc(),
+                                          MatrixSettlementOrder.id.desc()).offset((page - 1) * size).limit(size)).all()
     lines = settlements.lines_by_order(db, orders, env)
+    classifications = shop_templates.order_classifications(db, actor, env, orders, templates)
     rows = []
     for order in orders:
+        items = order.order_items
         rows.append({**settlements.order_view(order, lines[order.id]),
                      "created_at": order.order_created_at.replace(tzinfo=settlements.REPORT_ZONE) if order.order_created_at else None,
-                     "order_status": order.order_status, "items": order.order_items})
+                     "order_status": order.order_status,
+                     "items": [{**item, "template": template} if (template := classifications.get(item["seller_sku"]))
+                               else item for item in items] if items is not None else None})
     runs = settlements.run_items(actor, env, RUN_PREFIX).order_by(MatrixItem.id.desc())
     item = db.scalar(runs.where(MatrixItem.status.in_(["queued", "running"])).limit(1)) or db.scalar(runs.limit(1))
     latest_saved = latest_order_report(db, actor, env)

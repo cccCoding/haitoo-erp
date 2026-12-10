@@ -12,8 +12,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from app.models import Company,User,Role,HubAgent
 from app.hub_v5.models import *
-from app.hub_v5 import service as s
-from app.hub_v5.orders import matches_seller_sku_prefix
+from app.hub_v5 import service as s, shop_templates
+from app.hub_v5.orders import list_orders, matches_seller_sku_prefix
 from app.database import SessionLocal, engine
 from app.db_migrate import upgrade_database
 
@@ -79,6 +79,39 @@ class MatrixMySQLTests(unittest.TestCase):
 
     def test_matrix_schema_has_no_combination_reservations(self):
         self.assertFalse(inspect(self.engine).has_table("matrix_allocations"))
+
+    def test_shop_templates_match_and_store_case_sensitive_skus(self):
+        with self.sessions() as db:
+            actor = db.get(User, self.uid)
+            upper = shop_templates.create_template(db, actor, self.env, shop_templates.ProductTemplateInput(name="M05L"))
+            lower = shop_templates.create_template(db, actor, self.env, shop_templates.ProductTemplateInput(name="m05l"))
+            order = MatrixSettlementOrder(company_id=self.cid, owner_id=self.uid, environment_id=self.env,
+                order_number="1", shop_type="cross_border", order_created_at=datetime(2026, 12, 10),
+                order_items=[{"seller_sku":"M05L-RED", "quantity":1}, {"seller_sku":"m05l-red", "quantity":1}])
+            db.add(order)
+            db.commit()
+            order_id = order.id
+            items = list_orders(db, actor, self.env, None, None, 1, 50)["orders"][0]["items"]
+            self.assertEqual([item["template"]["id"] for item in items], [upper["id"], lower["id"]])
+            for sku, template in (("M05L-RED", lower), ("m05l-red", upper)):
+                payload = shop_templates.SetSkuTemplatesInput(template_id=template["id"], skus=[
+                    shop_templates.SkuSelection(order_id=order_id, seller_sku=sku)])
+                self.assertEqual(shop_templates.set_sku_templates(db, actor, self.env, payload), {"changed":1})
+            items = list_orders(db, actor, self.env, None, None, 1, 50)["orders"][0]["items"]
+            self.assertEqual([item["template"]["id"] for item in items], [lower["id"], upper["id"]])
+            self.assertEqual([item["template"]["source"] for item in items], ["fixed", "fixed"])
+            matched = list_orders(db, actor, self.env, None, None, 1, 50, seller_sku_prefix="m05l", product_template=upper["id"])
+            self.assertEqual(matched["total"], 1)
+            self.assertEqual(matched["orders"][0]["items"], items)
+            mismatched = list_orders(db, actor, self.env, None, None, 1, 50, seller_sku_prefix="M05L", product_template=upper["id"])
+            self.assertEqual(mismatched["total"], 0)
+            unclassified = shop_templates.SetSkuTemplatesInput(template_id="unclassified", skus=[
+                shop_templates.SkuSelection(order_id=order_id, seller_sku="M05L-RED")])
+            self.assertEqual(shop_templates.set_sku_templates(db, actor, self.env, unclassified), {"changed":1})
+            filtered = list_orders(db, actor, self.env, None, None, 1, 50, product_template="unclassified")
+            self.assertEqual(filtered["total"], 1)
+            self.assertNotIn("template", filtered["orders"][0]["items"][0])
+            self.assertEqual(filtered["orders"][0]["items"][1]["template"]["id"], upper["id"])
 
     def test_ready_filter_json_capability(self):
         with self.sessions() as db:

@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from unittest.mock import patch
 from sqlalchemy import select
 from tests.test_supply_catalog import SupplyFixture
-from app.models import HubAgent,HubRuntimeLock,HubUploadTask,MaterialAsset,MaterialStyle,SupplyJob,SupplyJobMaterial,SupplyStrategy,Role,User,TiktokCategoryCatalog
+from app.models import HubAgent,HubRuntimeLock,HubUploadTask,MaterialAsset,MaterialStyle,ProductTemplate,SupplyJob,SupplyJobMaterial,SupplyStrategy,Role,User,TiktokCategoryCatalog
 from app.tiktok_export import TEMPLATE_PATH,parse_listing_options
 from app.hub_v5.models import *
 from app.hub_v5.api import router
@@ -436,6 +436,13 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         daily = daily_counts()
         self.assertEqual(daily['2026-11-30'], 0)
         self.assertEqual([daily[f'2026-12-{day:02d}'] for day in range(1, 7)], [1, 0, 0, 1, 0, None])
+        with patch.object(s, 'utcnow', return_value=datetime(2026, 12, 5, 18)):
+            custom = self.request('GET', path + '/trend', params={'start':'2026-12-04', 'end':'2026-12-06'}).json()
+        self.assertEqual(custom['daily'], [{'date':'2026-12-04', 'count':1}, {'date':'2026-12-05', 'count':0},
+                                          {'date':'2026-12-06', 'count':None}])
+        self.assertEqual(len(custom['overview']), 30)
+        self.assertEqual(custom['overview'][-1], {'date':'2026-12-06', 'count':None})
+        self.assertEqual(custom['selected_summary']['orders']['missing_days'], 1)
         with self.sessions() as db:
             stored = db.get(MatrixItem, item)
             receipt = dict(stored.result['order_sync'])
@@ -448,6 +455,76 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(legacy['2026-12-06'], 0)
         self.assertIsNone(legacy['2026-12-07'])
         self.assertEqual(self.request('GET', path + '/trend', uid=2).status_code, 404)
+
+    def test_order_trend_custom_range_includes_dates_outside_recent_overview(self):
+        path = f'/hub-v5/environments/{self.env}/orders'
+        data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+                '301,01/10/2026 00:00:00,A,7,已完成\n'
+                '302,01/10/2026 23:59:59,B,3,已完成\n'
+                '303,02/10/2026 00:00:00,B,1,已完成\n'
+                '304,10/12/2026 00:00:00,A,1,已完成\n').encode()
+        self.assertEqual(self.request('POST', path + '/import', files={'file':('orders.csv', data)}).status_code, 200)
+        with patch.object(s, 'utcnow', return_value=datetime(2026, 12, 9, 18)):
+            scoped = self.request('GET', path + '/trend', params={'start':'2026-10-01', 'end':'2026-10-01'})
+            default = self.request('GET', path + '/trend').json()
+            year = self.request('GET', path + '/trend', params={'start':'2025-12-11', 'end':'2026-12-10'})
+            for params in ({'start':'2026-10-01'}, {'end':'2026-10-01'},
+                           {'start':'2026-10-02', 'end':'2026-10-01'}, {'start':'2025-12-10', 'end':'2026-12-10'}):
+                self.assertEqual(self.request('GET', path + '/trend', params=params).status_code, 422, params)
+        self.assertEqual(scoped.status_code, 200, scoped.text)
+        self.assertEqual(scoped.json()['daily'], [{'date':'2026-10-01', 'count':2}])
+        self.assertEqual(scoped.json()['overview'], default['daily'])
+        self.assertEqual(default['daily'][-1], {'date':'2026-12-10', 'count':1})
+        self.assertEqual(year.status_code, 200, year.text)
+        self.assertEqual(len(year.json()['daily']), 365)
+
+    def test_order_trend_summarizes_effective_orders_and_sales_by_current_template(self):
+        path = f'/hub-v5/environments/{self.env}/orders'
+        template = self.add_shop_product_template(path.removesuffix('/orders'), name='M05L')
+        data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+                '801,10/12/2026 02:00:00,M05L-A,3,待发货\n'
+                '801,10/12/2026 02:00:00,OTHER,2,待发货\n'
+                '802,10/12/2026 03:00:00,M05L-B,4,已取消\n'
+                '803,10/12/2026 04:00:00,M05L-C,5,AWAITING_PAYMENT\n'
+                '804,01/12/2026 08:00:00,,6,Completed\n'
+                '805,14/08/2026 08:00:00,M05L-A,8,Completed\n').encode()
+        self.assertEqual(self.request('POST', path + '/import', files={'file':('orders.csv', data)}).status_code, 200)
+        order = self.request('GET', path, params={'order_number':'801'}).json()['orders'][0]
+        changed = self.request('PATCH', path + '/sku-templates', json={'template_id':'unclassified', 'skus':[
+            {'order_id':order['id'], 'seller_sku':'M05L-A'}]})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        with patch.object(s, 'utcnow', return_value=datetime(2026, 12, 9, 18)):
+            response = self.request('GET', path + '/trend', params={'start':'2026-10-01', 'end':'2026-10-01'})
+            range_only = self.request('GET', path + '/trend', params={
+                'start':'2026-12-01', 'end':'2026-12-10', 'include_summary':False,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(range_only.status_code, 200, range_only.text)
+        range_result = range_only.json()
+        self.assertNotIn('summary', range_result)
+        self.assertEqual(range_result['selected_summary'], {
+            'key':'selected', 'start':'2026-12-01', 'end':'2026-12-10',
+            'orders':{'effective':2, 'total':4, 'missing_days':8},
+            'sales':{'effective':11, 'total':20, 'missing_days':8, 'templates':[
+                {'id':None, 'name':'未归类', 'effective':11, 'total':11},
+                {'id':template, 'name':'M05L', 'effective':0, 'total':9},
+            ]},
+        })
+        result = response.json()
+        self.assertEqual(result['daily'], [{'date':'2026-10-01', 'count':None}])
+        self.assertEqual(result['selected_summary']['sales'], {'effective':None, 'total':None, 'missing_days':1, 'templates':[]})
+        today, yesterday, week, month, history = result['summary']
+        self.assertEqual(today['orders'], {'effective':1, 'total':3, 'missing_days':0})
+        self.assertEqual(today['sales'], {'effective':5, 'total':14, 'missing_days':0, 'templates':[
+            {'id':template, 'name':'M05L', 'effective':0, 'total':9}, {'id':None, 'name':'未归类', 'effective':5, 'total':5}]})
+        self.assertEqual(yesterday['sales'], {'effective':None, 'total':None, 'missing_days':1, 'templates':[]})
+        self.assertEqual(week['orders'], {'effective':1, 'total':3, 'missing_days':6})
+        self.assertEqual(month['orders'], {'effective':2, 'total':4, 'missing_days':28})
+        self.assertEqual(month['sales']['templates'][0], {'id':None, 'name':'未归类', 'effective':11, 'total':11})
+        self.assertEqual((history['key'], history['start'], history['end']), ('history', '2026-08-14', '2026-12-10'))
+        self.assertEqual(history['orders'], {'effective':3, 'total':5, 'missing_days':0})
+        self.assertEqual(history['sales'], {'effective':19, 'total':28, 'missing_days':0, 'templates':[
+            {'id':None, 'name':'未归类', 'effective':19, 'total':19}, {'id':template, 'name':'M05L', 'effective':0, 'total':9}]})
 
     def test_order_trend_fills_zero_for_an_empty_full_report(self):
         path = f'/hub-v5/environments/{self.env}/orders'
@@ -526,6 +603,241 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         }).json()['total'], 0)
         self.assertEqual(self.request('GET', orders_url, params={'order_statuses':'完成'}).json()['total'], 0)
         self.assertEqual(self.request('GET', scope + '/settlements').json()['total'], 1)
+
+    def import_template_orders(self, path, *items):
+        rows = ["Order ID,Created Time,Seller SKU,Quantity,Order Status,SKU ID"]
+        rows.extend(f"{number},01/10/2026 09:30:00,{sku},1,Completed,{index}"
+                    for index, (number, sku) in enumerate(items, 1))
+        response = self.request('POST', path + '/orders/import', files={'file':('orders.csv', '\n'.join(rows).encode())})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def add_shop_product_template(self, path, **payload):
+        response = self.request('POST', path + '/shop-settings/templates', json=payload)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertTrue(response.json()['auto_match'])
+        return response.json()['id']
+
+    def shop_template_automation(self, path, template_id, enabled):
+        url = f'{path}/shop-settings/templates/{template_id}/automation'
+        preview = self.request('POST', url + '/preview', json={'enabled':enabled})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        confirm = self.request('POST', url + '/confirm', json={'enabled':enabled, 'version':preview.json()['version']})
+        self.assertEqual(confirm.status_code, 200, confirm.text)
+        return preview.json()
+
+    def test_shop_product_templates_snapshot_and_order_scope(self):
+        path = f'/hub-v5/environments/{self.env}'
+        settings = path + '/shop-settings'
+        with self.sessions.begin() as db:
+            db.get(ProductTemplate, 1).name = 'M05L'
+            db.add(ProductTemplate(id=10, company_id=1, name='M05L-PRIVATE', supply_public=False))
+            db.add(ProductTemplate(id=11, company_id=2, name='M05L-FOREIGN', supply_public=True))
+        initial = self.request('GET', settings).json()
+        self.assertEqual(initial['status'], 'ready')
+        supplied = initial['templates'][0]['id']
+        self.assertEqual(initial['templates'], [{'id':supplied, 'name':'M05L', 'auto_match':True}])
+        self.assertEqual(self.request('GET', settings + '/supply-templates', params={'q':'m05l'}).json(),
+                         {'templates':[{'id':1, 'name':'M05L'}]})
+        for unavailable in (10, 11):
+            self.assertEqual(self.request('POST', settings + '/templates', json={'supply_template_id':unavailable}).status_code, 404)
+        self.import_template_orders(path, ('101', 'M05L-RED'), ('101', 'Y1-BLUE'), ('102', 'Y1-BLUE'), ('103', 'm05l-LOWER'))
+        manual = self.add_shop_product_template(path, name=' Y1 ')
+        duplicate = self.request('POST', settings + '/templates', json={'name':'Y1'})
+        self.assertEqual(duplicate.status_code, 409)
+
+        for update in ('rename', 'unpublish', 'delete'):
+            with self.sessions.begin() as db:
+                source = db.get(ProductTemplate, 1)
+                if update == 'rename':
+                    source.name = '货盘新名称'
+                elif update == 'unpublish':
+                    source.supply_public = False
+                else:
+                    db.delete(source)
+            orders = {row['order_number']: row for row in self.request('GET', path + '/orders').json()['orders']}
+            self.assertEqual(orders['101']['items'][0]['template'], {'id':supplied, 'name':'M05L', 'source':'automatic'})
+            self.assertEqual([row['name'] for row in self.request('GET', settings).json()['templates']], ['M05L', 'Y1'])
+        self.assertIsNone(orders['103']['items'][0].get('template'))
+
+        url = path + '/orders/sku-templates'
+        selection = [{'order_id':orders['101']['id'], 'seller_sku':'Y1-BLUE'},
+                     {'order_id':orders['102']['id'], 'seller_sku':'Y1-BLUE'}]
+        invalid = self.request('PATCH', url, json={'template_id':supplied, 'skus':[
+            *selection, {'order_id':orders['101']['id'], 'seller_sku':'not-in-order'}]})
+        self.assertEqual(invalid.status_code, 409)
+        self.assertEqual(self.request('PATCH', url, json={'template_id':supplied, 'skus':selection}).json(), {'changed':1})
+        self.import_template_orders(path, ('104', 'Y1-BLUE'))
+        orders = self.request('GET', path + '/orders').json()['orders']
+        self.assertEqual([item['template']['id'] for order in orders for item in order['items']
+                          if item['seller_sku'] == 'Y1-BLUE'], [supplied]*3)
+        self.assertEqual(self.request('PATCH', url, json={'template_id':None, 'skus':selection}).json(), {'changed':1})
+        orders = self.request('GET', path + '/orders').json()['orders']
+        self.assertEqual([item['template'] for order in orders for item in order['items'] if item['seller_sku'] == 'Y1-BLUE'],
+                         [{'id':manual, 'name':'Y1', 'source':'automatic'}]*3)
+
+        self.assertEqual(self.request('GET', settings, uid=2).status_code, 404)
+        with self.sessions.begin() as db:
+            db.add(MatrixCompany(company_id=2, enabled=True))
+            db.add(HubAgent(id=9, company_id=1, user_id=2, name='其他成员设备', platform='macos', token_hash='9'*64, is_active=True))
+            db.add(MatrixAccess(agent_id=9, environment_id=self.env, available=True))
+        self.assertEqual(self.request('GET', settings, uid=5).status_code, 404)
+        self.assertEqual(self.request('GET', settings, uid=2).json()['templates'], [])
+        self.assertEqual(self.request('PATCH', url, uid=2, json={'template_id':supplied, 'skus':selection}).status_code, 404)
+        with self.sessions.begin() as db:
+            db.get(MatrixEnvironment, self.env).shop_type = 'local'
+        self.assertEqual(self.request('GET', settings).json()['templates'], [])
+        self.assertEqual(self.request('PATCH', url, json={'template_id':None, 'skus':selection}).status_code, 409)
+
+    def test_public_shop_templates_import_on_orders_and_preserve_existing_switches(self):
+        path = f'/hub-v5/environments/{self.env}'
+        existing = self.add_shop_product_template(path, name='M05L')
+        self.shop_template_automation(path, existing, False)
+        self.import_template_orders(path, ('101', 'M05L-RED'), ('102', 'Y1-BLUE'), ('103', 'NEW-S'))
+        with self.sessions.begin() as db:
+            db.get(ProductTemplate, 1).name = 'M05L'
+            db.add(ProductTemplate(id=10, company_id=1, name='Y1', supply_public=True))
+        orders = self.request('GET', path + '/orders').json()['orders']
+        assignments = {row['order_number']: row['items'][0].get('template') for row in orders}
+        self.assertIsNone(assignments['101'])
+        self.assertEqual(assignments['102']['name'], 'Y1')
+        self.assertIsNone(assignments['103'])
+
+        with self.sessions.begin() as db:
+            db.get(ProductTemplate, 1).name = 'M05L-RED'
+            db.add(ProductTemplate(id=11, company_id=1, name='NEW', supply_public=True))
+        report = self.request('GET', path + '/orders/trend', params={'start':'2026-10-01', 'end':'2026-10-01'})
+        self.assertEqual(report.status_code, 200, report.text)
+        self.assertEqual({row['name']: row['total'] for row in report.json()['selected_summary']['sales']['templates']},
+                         {'未归类':1, 'Y1':1, 'NEW':1})
+        templates = self.request('GET', path + '/shop-settings').json()['templates']
+        self.assertEqual(templates[0], {'id':existing, 'name':'M05L', 'auto_match':False})
+        self.assertEqual([(row['name'], row['auto_match']) for row in templates],
+                         [('M05L', False), ('Y1', True), ('NEW', True)])
+        self.assertEqual(self.request('GET', path + '/shop-settings').json()['templates'], templates)
+
+    def test_shop_product_template_automation_previews_longest_name_and_keeps_fixed(self):
+        path = f'/hub-v5/environments/{self.env}'
+        shorter = self.add_shop_product_template(path, name='M05L')
+        longer = self.add_shop_product_template(path, name='M05L-PRO')
+        self.shop_template_automation(path, longer, False)
+        self.import_template_orders(path, ('201', 'M05L-S'), ('201', 'M05L-PRO-M'), ('202', 'M05L-PRO-S'), ('203', 'M05L-PRO-FIX'))
+        orders = {row['order_number']:row for row in self.request('GET', path + '/orders').json()['orders']}
+        select_fixed = [{'order_id':orders['203']['id'], 'seller_sku':'M05L-PRO-FIX'}]
+        response = self.request('PATCH', path + '/orders/sku-templates', json={'template_id':shorter, 'skus':select_fixed})
+        self.assertEqual(response.status_code, 200, response.text)
+
+        preview = self.shop_template_automation(path, longer, True)
+        self.assertEqual(preview['counts'], {'changed':2, 'retained':1})
+        self.assertEqual({row['seller_sku']:row['reason'] for row in preview['rows']},
+                         {'M05L-PRO-FIX':'fixed', 'M05L-PRO-M':None, 'M05L-PRO-S':None})
+        preview = self.shop_template_automation(path, shorter, False)
+        self.assertEqual(preview['counts'], {'removed':1, 'retained':3})
+        self.assertEqual({row['seller_sku']:row['reason'] for row in preview['rows']},
+                         {'M05L-PRO-FIX':'fixed', 'M05L-PRO-M':'longer_name', 'M05L-PRO-S':'longer_name', 'M05L-S':None})
+        preview = self.shop_template_automation(path, shorter, True)
+        self.assertEqual(preview['counts'], {'added':1, 'retained':3})
+
+    def test_smart_match_confirms_only_currently_unclassified_skus(self):
+        path = f'/hub-v5/environments/{self.env}'
+        shorter = self.add_shop_product_template(path, name='M0')
+        longer = self.add_shop_product_template(path, name='M05L')
+        self.add_shop_product_template(path, name='M05L-AUTO')
+        self.shop_template_automation(path, shorter, False)
+        self.shop_template_automation(path, longer, False)
+        self.import_template_orders(path, ('301', 'M05L-RED'), ('302', 'M05L-RED'), ('302', 'M05L-AUTO-XL'),
+                                    ('302', ''), ('303', 'M05L-FIXED'), ('304', 'm05l-M'))
+        orders = {row['order_number']:row for row in self.request('GET', path + '/orders').json()['orders']}
+        response = self.request('PATCH', path + '/orders/sku-templates', json={'template_id':shorter, 'skus':[
+            {'order_id':orders['303']['id'], 'seller_sku':'M05L-FIXED'}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        smart = path + '/shop-settings/smart-match'
+        preview = self.request('POST', smart + '/preview').json()
+        self.assertEqual(preview['counts'], {'added':1, 'unmatched':1})
+        self.assertEqual(preview['rows'][0]['after']['id'], longer)
+        self.assertNotIn('template', orders['301']['items'][0])
+        self.import_template_orders(path, ('305', 'M05L-YELLOW'))
+        self.assertEqual(self.request('POST', smart + '/confirm', json={'version':preview['version']}).status_code, 409)
+        updated = self.request('POST', smart + '/preview').json()
+        saved = self.request('POST', smart + '/confirm', json={'version':updated['version']})
+        self.assertEqual(saved.json(), {'saved':2})
+        self.assertEqual(self.request('POST', smart + '/preview').json()['counts'], {'added':0, 'unmatched':1})
+        self.shop_template_automation(path, shorter, True)
+        orders = {row['order_number']:row for row in self.request('GET', path + '/orders').json()['orders']}
+        self.assertEqual(orders['305']['items'][0]['template'], {'id':longer, 'name':'M05L', 'source':'fixed'})
+
+    def test_manually_unclassified_skus_stay_unclassified_until_reassigned(self):
+        path = f'/hub-v5/environments/{self.env}'
+        orders_url = path + '/orders'
+        self.import_template_orders(path, ('371', 'M05L-RED'), ('372', 'M05L-BLUE'), ('373', 'M05L-GREEN'))
+        rows = {row['order_number']:row for row in self.request('GET', orders_url).json()['orders']}
+        red = {'order_id':rows['371']['id'], 'seller_sku':'M05L-RED'}
+        blue = {'order_id':rows['372']['id'], 'seller_sku':'M05L-BLUE'}
+
+        def assign(template, *skus):
+            response = self.request('PATCH', orders_url + '/sku-templates', json={'template_id':template, 'skus':skus})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['changed']
+
+        self.assertEqual(assign('unclassified', red), 1)
+        matching = self.add_shop_product_template(path, name='M05L')
+        other = self.add_shop_product_template(path, name='Y1')
+        self.assertEqual(assign(other, blue), 1)
+        self.assertEqual(assign('unclassified', red, blue), 1)
+        self.assertEqual(assign('unclassified', red, blue), 0)
+        self.import_template_orders(path, ('374', 'M05L-RED'))
+
+        def unclassified_orders():
+            filtered = self.request('GET', orders_url, params={'product_template':'unclassified'}).json()
+            self.assertTrue(all(not item.get('template') for row in filtered['orders'] for item in row['items']))
+            return {row['order_number'] for row in filtered['orders']}
+
+        self.assertEqual(unclassified_orders(), {'371','372','374'})
+        preview = self.shop_template_automation(path, matching, False)
+        self.assertEqual({row['seller_sku']:row['reason'] for row in preview['rows']},
+                         {'M05L-BLUE':'unclassified', 'M05L-GREEN':None, 'M05L-RED':'unclassified'})
+        smart = self.request('POST', path + '/shop-settings/smart-match/preview').json()
+        self.assertEqual(smart['counts'], {'added':1, 'unmatched':0})
+        self.assertEqual([row['seller_sku'] for row in smart['rows']], ['M05L-GREEN'])
+        self.shop_template_automation(path, matching, True)
+        self.assertEqual(assign(other, red), 1)
+        self.assertEqual(unclassified_orders(), {'372'})
+
+    def test_order_product_template_filter_matches_effective_skus_before_pagination(self):
+        path = f'/hub-v5/environments/{self.env}'
+        shorter = self.add_shop_product_template(path, name='M05L')
+        longer = self.add_shop_product_template(path, name='M05L-PRO')
+        other = self.add_shop_product_template(path, name='Y1')
+        self.import_template_orders(path, ('401', 'M05L-S'), ('402', 'M05L-PRO-X'), ('402', 'Y1-M'),
+                                    ('403', 'M05L-PRO-Y'), ('404', ''), ('405', 'OTHER'), ('406', 'm05l-lower'),
+                                    ('407', 'M05L-XL'))
+        with self.sessions.begin() as db:
+            order = db.scalar(select(MatrixSettlementOrder).where(MatrixSettlementOrder.order_number == '401'))
+            db.add(MatrixSettlementLine(order_id=order.id, statement_number='stat1', sku_number='11', settled_on=date(2026, 10, 3),
+                                        currency='MYR', revenue=4, settlement=4, source_details=[]))
+        order = self.request('GET', path + '/orders', params={'order_number':'403'}).json()['orders'][0]
+        assigned = self.request('PATCH', path + '/orders/sku-templates', json={'template_id':shorter, 'skus':[
+            {'order_id':order['id'], 'seller_sku':'M05L-PRO-Y'}]})
+        self.assertEqual(assigned.status_code, 200, assigned.text)
+
+        def search(template, **filters):
+            response = self.request('GET', path + '/orders', params={'product_template':template, **filters})
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()
+            return data['total'], [row['order_number'] for row in data['orders']]
+
+        self.assertEqual(search(shorter, page_size=2), (3, ['401', '407']))
+        self.assertEqual(search(shorter, page_size=2, page=2), (3, ['403']))
+        self.assertEqual(search(longer), (1, ['402']))
+        self.assertEqual(search(longer, seller_sku_prefix='Y1'), (0, []))
+        self.assertEqual(search(other, seller_sku_prefix='M05L-PRO'), (0, []))
+        self.assertEqual(search(other, seller_sku_prefix='Y1'), (1, ['402']))
+        self.assertEqual(search(shorter, settlement_status='settled'), (1, ['401']))
+        self.assertEqual(search(shorter, start='2026-10-02'), (0, []))
+        self.assertEqual(search('unclassified'), (2, ['406', '405']))
+        self.assertEqual(search(99_999), (0, []))
+        self.shop_template_automation(path, shorter, False)
+        self.assertEqual(search(shorter), (1, ['403']))
+        self.assertEqual(search('unclassified'), (4, ['401', '407', '406', '405']))
 
     def test_order_settlement_status_and_seller_sku_prefix_filters(self):
         path = f'/hub-v5/environments/{self.env}'

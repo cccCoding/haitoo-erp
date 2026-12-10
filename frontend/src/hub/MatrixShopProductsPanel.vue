@@ -8,11 +8,12 @@ type Sku = {external_id?:string; seller_sku?:string; stock?:number; price?:strin
 type Product = {
   external_id:string; name:string; historical_order_count?:number|null; views?:number; views_reason?:string;
   impressions?:number; clicks?:number; traffic_reason?:string; gmv?:number;
-  sales_count?:number; sku_count?:number; skus?:Sku[];
+  sales_count?:number; skus?:Sku[];
 }
 type ProductSnapshot = {
   id:number; observed_at?:string|null; committed_at?:string|null; stale?:boolean;
   currency:string; collection_kind:string; active:number; zero_views?:number|null;
+  impressions?:number|null; clicks?:number|null;
   ctr?:number|null; sell_through_rate?:number|null; gmv?:number|string|null; gmv_scope?:string|null;
   window_start?:string|null; window_end?:string|null;
 }
@@ -50,8 +51,15 @@ const metrics = computed(() => {
   if (!snapshot) return []
   const period = analysisPeriodLabel([snapshot])
   return [
-    {label:'零浏览占比', value:percent(productShare(snapshot.zero_views,snapshot.active),1), detail:viewPeriod},
-    {label:'点击率', value:percent(snapshot.ctr), detail:period},
+    {
+      label:'零浏览占比', value:percent(productShare(snapshot.zero_views,snapshot.active),1), detail:viewPeriod,
+      counts:snapshot.zero_views == null ? '' : `${display(snapshot.zero_views)} 件`,
+    },
+    {
+      label:'点击率', value:percent(snapshot.ctr), detail:period,
+      counts:snapshot.impressions == null && snapshot.clicks == null
+        ? '' : `曝光 ${display(snapshot.impressions)} · 点击 ${display(snapshot.clicks)}`,
+    },
     {label:'动销率', value:percent(snapshot.sell_through_rate), detail:period},
     {label:'GMV', value:gmvText(snapshot), detail:period, title:gmvScope(snapshot)},
   ]
@@ -179,7 +187,10 @@ onUnmounted(() => {
     <dl v-if="metrics.length" class="mx-shop-metrics" aria-label="商品经营指标">
       <div v-for="metric in metrics" :key="metric.label" :title="metric.title">
         <dt>{{metric.label}} <small v-if="metric.detail">{{metric.detail}}</small></dt>
-        <dd>{{metric.value}}</dd>
+        <dd>
+          <span>{{metric.value}}</span>
+          <small v-if="metric.counts" class="mx-metric-counts">{{metric.counts}}</small>
+        </dd>
       </div>
     </dl>
     <form v-if="data?.snapshot" class="mx-product-search" @submit.prevent="search">
@@ -201,9 +212,9 @@ onUnmounted(() => {
     <template v-else-if="data?.snapshot">
       <div class="mx-shop-table mx-product-table">
         <table>
-          <thead><tr><th>商品ID</th><th>名称</th><th title="按当前商品快照的 SKU ID 匹配本环境已同步或导入的订单，按订单 ID 去重。缺少 SKU ID 的明细无法匹配。">历史订单数</th><th>浏览次数</th><th>曝光</th><th>点击</th><th>点击率</th><th>GMV</th><th>成交件数</th><th>SKU 数量</th><th>SKU 明细</th></tr></thead>
+          <thead><tr><th>商品ID</th><th>名称</th><th title="按当前商品快照的 SKU ID 匹配本环境已同步或导入的订单，按订单 ID 去重。缺少 SKU ID 的明细无法匹配。">历史订单数</th><th>浏览次数</th><th>曝光</th><th>点击</th><th>点击率</th><th>GMV</th><th>成交件数</th><th>SKU 明细</th></tr></thead>
           <tbody>
-            <tr v-if="!data.products.length"><td colspan="11" class="mx-shop-empty">{{loading?'正在读取商品…':'暂无符合条件的商品'}}</td></tr>
+            <tr v-if="!data.products.length"><td colspan="10" class="mx-shop-empty">{{loading?'正在读取商品…':'暂无符合条件的商品'}}</td></tr>
             <tr v-for="p in data.products" :key="p.external_id">
               <td>{{p.external_id}}</td>
               <td class="mx-product-name"><span :title="p.name">{{p.name}}</span></td>
@@ -213,7 +224,7 @@ onUnmounted(() => {
               <td :title="p.traffic_reason">{{display(p.clicks)}}</td>
               <td>{{percent(p.impressions && p.impressions > 0 && p.clicks != null ? p.clicks / p.impressions : null)}}</td>
               <td :title="p.traffic_reason">{{display(p.gmv)}} {{p.gmv!=null?data.snapshot.currency:''}}</td>
-              <td>{{display(p.sales_count)}}</td><td>{{display(p.sku_count)}}</td>
+              <td>{{display(p.sales_count)}}</td>
               <td>
                 <details v-if="p.skus?.length" :open="expandedSkus[p.external_id] || false" @toggle="expandedSkus[p.external_id]=($event.target as HTMLDetailsElement).open">
                   <summary>查看 {{p.skus.length}} 条 SKU</summary>
@@ -244,7 +255,8 @@ onUnmounted(() => {
 .mx-shop-metrics>div{min-width:0;padding:8px 12px;border:1px solid var(--erp-border);border-radius:6px;background:var(--erp-surface-subtle)}
 .mx-shop-metrics dt{color:var(--erp-muted);font-size:12px}
 .mx-shop-metrics small{font-size:10px}
-.mx-shop-metrics dd{margin:4px 0 0;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.mx-shop-metrics dd{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;margin:4px 0 0;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.mx-shop-metrics .mx-metric-counts{color:var(--erp-muted);font-size:11px;font-weight:400}
 @media(max-width:700px){
   .mx-shop-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 }

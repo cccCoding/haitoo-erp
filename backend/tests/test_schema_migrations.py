@@ -15,6 +15,28 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_matrix_template_source_migration_preserves_snapshots_and_switches(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261210_100")
+            connection.execute(text(
+                "INSERT INTO matrix_shop_product_templates (id, company_id, owner_id, environment_id, shop_type, name, auto_match) "
+                "VALUES (10, 1, 2, 3, 'cross_border', 'M05L', FALSE), (11, 1, 2, 3, 'cross_border', 'Y1', TRUE)"
+            ))
+            connection.execute(text(
+                "INSERT INTO matrix_audits (company_id, actor_id, action, subject_id, payload, created_at) VALUES "
+                "(1, 2, 'shop_templates.create', 3, :supplied, CURRENT_TIMESTAMP), "
+                "(1, 2, 'shop_templates.create', 3, :manual, CURRENT_TIMESTAMP)"
+            ), {"supplied":json.dumps({"id":10,"supply_template_id":42}),
+                "manual":json.dumps({"id":11,"supply_template_id":None})})
+            command.upgrade(config, "head")
+            self.assertEqual(connection.execute(text(
+                "SELECT name, auto_match, supply_template_id FROM matrix_shop_product_templates ORDER BY id"
+            )).all(), [("M05L", False, 42), ("Y1", True, None)])
+            command.downgrade(config, "20261210_100")
+            self.assertNotIn("supply_template_id", {column["name"] for column in
+                                                   inspect(connection).get_columns("matrix_shop_product_templates")})
+
     def test_prompt_stage_migration_preserves_existing_records_and_scopes_unique_names(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)
