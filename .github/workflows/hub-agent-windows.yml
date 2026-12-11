@@ -96,7 +96,7 @@ jobs:
           name: HaitooHubAgent-Windows-x64-${{ github.run_number }}
           path: hub_agent/dist/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
       - name: 清理本次导入的签名凭据
         if: always() && (inputs.release || inputs.internal_release)

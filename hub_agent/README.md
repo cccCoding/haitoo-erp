@@ -83,7 +83,7 @@ cd hub_agent
 .\build_windows.ps1 -RunTests -InternalRelease
 ```
 
-在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」，默认模式为 `internal_release`。`arch` 默认选 `all` 构建双架构，也可选 `arm64`（Apple 芯片）或 `x64`（Intel）单独构建。Windows 工作流只勾选 `internal_release`。两端产物可在运行详情的 Artifacts 下载，保留 3 天。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
+在 GitHub Actions 中，打开「构建 macOS 本地执行器」并点击「Run workflow」，默认模式为 `internal_release`。`arch` 默认选 `all` 构建双架构，也可选 `arm64`（Apple 芯片）或 `x64`（Intel）单独构建。Windows 工作流只勾选 `internal_release`。两端产物可在运行详情的 Artifacts 下载，保留 1 天。两个工作流共用 `HAITOO_RELEASE_PRIVATE_KEY_BASE64` Secret 和 `HAITOO_RELEASE_KEY_ID` Variable，并使用仓库中对应的公钥。
 
 内部发布生成首次安装 ZIP、`-update.zip` 与 `-manifest.json`。安装程序与更新包共享公司签名清单，仍检查 Ed25519、包和文件摘要、协议、系统与架构。渠道写入构建元数据及签名清单，不能用服务器参数或环境开关让正式安装跳过系统签名检查。内部模式仅不强制商业代码签名与 Apple 公证；系统仍可拒绝运行，不能承诺静默更新。
 

@@ -140,4 +140,4 @@ jobs:
             hub_agent/dist/HaitooHubAgent-macos-${{ matrix.arch }}-*-manifest.json
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 1
