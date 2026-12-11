@@ -80,7 +80,7 @@ async def download_report(page, window, destination, check_stop, progress):
     names = page.get_by_text(FILE_NAME)
     if not await history_title.is_visible():
         await history.click(timeout=20000)
-    await history_title.wait_for(timeout=10000)
+    await history_title.wait_for(timeout=20000)
     await names.first.or_(page.get_by_text("暂无已导出报告", exact=True)).first.wait_for(timeout=15000)
     existing = set(await names.all_text_contents())
     await history.click(timeout=10000)
