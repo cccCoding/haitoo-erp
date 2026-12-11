@@ -238,7 +238,7 @@ def parse_sku(sku):
 
 
 ANALYSIS_PATH='/compass/product-analysis'
-ANALYSIS_COLUMNS={'gmv':'GMV','impressions':'商品曝光次数','clicks':'商品点击量','sales_count':'商品成交件数'}
+ANALYSIS_COLUMNS={'gmv':'GMV','impressions':'商品曝光次数','clicks':'商品点击量','sales_count':'归因成交件数'}
 
 
 async def analysis_columns(page):
@@ -650,7 +650,7 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
             if shop_gmv is not None:
                 metrics['gmv']=shop_gmv
             header['sections']['traffic']='completed'
-            reason='GMV、曝光、点击及成交件数来自商品数据分析－按商品－全部，最近30天（含今天）；浏览次数独立取商品管理页近28天字段'
+            reason='GMV、曝光、点击及归因成交件数来自商品数据分析－按商品－全部，最近30天（含今天）；浏览次数独立取商品管理页近28天字段'
             metric_reasons.append('GMV在分析列表完整去重核对后汇总全部商品金额，完整性不足时展示在售商品已知小计及覆盖数')
         header['reasons']['traffic']=reason
         if metric_reasons:

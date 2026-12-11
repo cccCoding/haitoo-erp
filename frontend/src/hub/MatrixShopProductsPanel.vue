@@ -37,7 +37,7 @@ const syncMessage = computed(() => {
   return `商品同步${label(run.status)}${run.error ? `：${run.error}` : ''}`
 })
 const sortOptions = [
-  ['sales_count', '成交件数'], ['historical_order_count', '历史订单数'], ['gmv', 'GMV'], ['views', '浏览次数'],
+  ['sales_count', '归因成交件数'], ['historical_order_count', '历史订单数'], ['gmv', 'GMV'], ['views', '浏览次数'],
   ['impressions', '曝光'], ['clicks', '点击'], ['ctr', '点击率'],
 ] as const
 type ProductFilters = {q:string; sort_by:(typeof sortOptions)[number][0]; sort_order:'desc'|'asc'}
@@ -212,7 +212,7 @@ onUnmounted(() => {
     <template v-else-if="data?.snapshot">
       <div class="mx-shop-table mx-product-table">
         <table>
-          <thead><tr><th>商品ID</th><th>名称</th><th title="按当前商品快照的 SKU ID 匹配本环境已同步或导入的订单，按订单 ID 去重。缺少 SKU ID 的明细无法匹配。">历史订单数</th><th>浏览次数</th><th>曝光</th><th>点击</th><th>点击率</th><th>GMV</th><th>成交件数</th><th>SKU 明细</th></tr></thead>
+          <thead><tr><th>商品ID</th><th>名称</th><th title="按当前商品快照的 SKU ID 匹配本环境已同步或导入的订单，按订单 ID 去重。缺少 SKU ID 的明细无法匹配。">历史订单数</th><th>浏览次数</th><th>曝光</th><th>点击</th><th>点击率</th><th>GMV</th><th>归因成交件数</th><th>SKU 明细</th></tr></thead>
           <tbody>
             <tr v-if="!data.products.length"><td colspan="10" class="mx-shop-empty">{{loading?'正在读取商品…':'暂无符合条件的商品'}}</td></tr>
             <tr v-for="p in data.products" :key="p.external_id">

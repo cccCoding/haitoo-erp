@@ -88,11 +88,11 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
             html='''<!doctype html><meta charset="utf-8"><div>DATES</div><div>按商品</div><div>全部</div>
                 <button aria-label="自定义指标" onclick="document.querySelector('[role=dialog]').hidden=false">编辑</button>
                 <div role="dialog" hidden><h2>自定义指标</h2>
-                <label><input type="checkbox" checked>GMV</label><label><input type="checkbox" checked>商品成交件数</label><label><input type="checkbox">商品曝光次数</label><label><input type="checkbox">商品点击量</label>
-                <button onclick="selected=true;render();document.querySelector('[role=dialog]').hidden=true">确定</button></div>
+                <label><input type="checkbox" checked>GMV</label><label><input type="checkbox">归因成交件数</label><label><input type="checkbox">商品曝光次数</label><label><input type="checkbox">商品点击量</label>
+                <button onclick="selected=Array.from(document.querySelectorAll('[role=dialog] input')).every(input=>input.checked);render();document.querySelector('[role=dialog]').hidden=true">确定</button></div>
                 <div id="analysis-loading" class="arco-spin-icon" hidden>加载中</div><table><thead></thead><tbody></tbody></table><span>共 TOTAL 条</span><button aria-label="Next page" onclick="pageNo++;render()">下一页</button><script>
                 window.expandCalls=Number(localStorage.getItem('expandCalls')||0);let pageNo=0,selected=false,timer;const data=VALUES;
-                function render(){document.querySelector('thead').innerHTML='<tr><th>商品</th><th>GMV</th><th>商品成交件数</th>'+(selected?'<th>商品曝光次数</th><th>商品点击量</th>':'')+'</tr>';
+                function render(){document.querySelector('thead').innerHTML='<tr><th>商品</th><th>GMV</th>'+(selected?'<th>归因成交件数</th><th>商品曝光次数</th><th>商品点击量</th>':'')+'</tr>';
                 document.querySelector('[aria-label="Next page"]').disabled=(pageNo+1)*2>=data.length;
                 clearTimeout(timer);const delay=pageNo===0?INITIAL_DELAY:PAGE_DELAY;
                 const fill=()=>{document.querySelector('tbody').innerHTML=data.slice(pageNo*2,pageNo*2+2).map(p=>`<tr data-product-id="${p.id}"><td>Dress ${p.id}</td><td>${p.sales}</td>${selected?`<td>25%<br>${p.impressions}<br>10%</td><td>${p.clicks}</td>`:''}</tr>`).join('');document.querySelector('#analysis-loading').hidden=true;};
