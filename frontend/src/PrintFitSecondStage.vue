@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import axios, { type AxiosInstance } from 'axios'
+import CreativeResourceOptions from './CreativeResourceOptions.vue'
 import CreativeFolderPicker from './CreativeFolderPicker.vue'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
@@ -17,7 +18,7 @@ const props = defineProps<{
   templateId: number | null
   templateName: string
   presets: CreativePromptPreset[]
-  presetLabel: (preset: CreativePromptPreset) => string
+  userId: number
   presetsLoading: boolean
   presetsLoadError: boolean
   imageUrl: (path: string) => string
@@ -270,7 +271,7 @@ watch([library, () => props.token, folderId, page, pageSize, imagesRetry], async
               <select aria-label="选择二段提示词预设" :aria-describedby="!presets.length ? 'print-fit-preset-note' : undefined"
                 :disabled="disabled || presetsLoading || !presets.length" @change="selectPreset">
                 <option value="">选择预设</option>
-                <option v-for="preset in presets" :key="preset.id" :value="preset.id">{{ presetLabel(preset) }}</option>
+                <CreativeResourceOptions :items="presets" :user-id="userId" label="二段提示词" />
               </select>
               <button type="button" class="secondary" :disabled="!canSavePreset" @click="openPresetSave">保存为预设</button>
             </div>

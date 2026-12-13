@@ -84,7 +84,7 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(len(self.styles()),1)
         self.assertEqual(self.styles()[0]['name'],'正面')
 
-    def test_company_resource_scope_requires_admin_and_isolates_companies(self):
+    def test_company_resource_scope_shares_with_operators_and_isolates_companies(self):
         admin_white=self.create_white(name='管理员白底图',uid=1)
         other_white=self.create_white(name='成员白底图',uid=3)
         for uid in (1,2,3):
@@ -105,7 +105,7 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
             {self.white['id'],admin_white['id'],other_white['id']})
         self.assertEqual({item['user_id'] for item in data['prompts']},{1,2,3})
         self.assertTrue(all(item['company_id']==1 for item in data['white_images']+data['prompts']))
-        # AI 创作继续默认读取本人；指定成员仍使用现有的管理员代管理权限。
+        # 未指定 scope 默认读取本人；指定成员仍使用现有的管理员代管理权限。
         for uid in (1,2,3):
             own=self.request('GET','/user-template-resources',uid=uid).json()
             self.assertEqual({item['user_id'] for item in own['white_images']+own['prompts']},{uid})
@@ -113,7 +113,7 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
         self.assertEqual({item['user_id'] for item in selected['white_images']+selected['prompts']},{3})
         for uid in (2,3):
             self.assertEqual(self.request('GET','/user-template-resources',uid=uid,
-                params={'scope':'company'}).status_code,403)
+                params={'scope':'company'}).json(),data)
         foreign=self.request('GET','/user-template-resources',uid=5,params={'scope':'company'}).json()
         self.assertEqual({item['company_id'] for item in foreign['white_images']+foreign['prompts']},{2})
         self.assertEqual(self.request('GET','/user-template-resources',uid=1,
@@ -186,6 +186,8 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
         for uid in (3,5):
             self.assertEqual(self.request('GET','/user-template-resources',uid=uid,
                 params={'white_image_status':'deleted'}).json()['white_images'],[])
+        self.assertEqual(self.request('GET','/user-template-resources',uid=3,
+            params={'scope':'company','white_image_status':'deleted'}).json()['white_images'],[])
         admin=self.request('GET','/user-template-resources',uid=1,
             params={'scope':'company','white_image_status':'deleted'}).json()
         self.assertEqual([item['id'] for item in admin['white_images']],[self.white['id']])
@@ -194,7 +196,7 @@ class MaterialStyleTests(SupplyFixture, unittest.TestCase):
         self.assertEqual(self.request('GET','/user-template-resources',uid=2,
             params={'white_image_status':'all'}).status_code,422)
         with self.sessions() as db:
-            with self.assertRaisesRegex(Exception,'自己的产品白底图'):
+            with self.assertRaisesRegex(Exception,'本公司的有效产品白底图'):
                 main.create_task(PodTaskCreate(template_id=1,white_image_id=self.white['id'],
                     creative_requirement='test',print_urls=self.urls[1:2]),user=db.get(User,2),db=db)
 

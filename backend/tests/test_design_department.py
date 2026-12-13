@@ -226,7 +226,7 @@ class DesignDepartmentTests(unittest.TestCase):
         with self.sessions() as db:
             self.assertIsNone(db.get(DesignTemplateVisibility,(1,2)))
 
-    def test_design_roles_share_company_resources_without_peer_management(self):
+    def test_creative_roles_share_company_resources_without_peer_management(self):
         with self.sessions() as db:
             for uid in (1,3,4,5,9):
                 db.add(UserTemplateWhiteImage(id=100+uid,company_id=1,user_id=uid,template_id=1,
@@ -241,7 +241,7 @@ class DesignDepartmentTests(unittest.TestCase):
                     name='已删除白底',image_url='https://images.example/deleted-white.png',deleted_at=datetime.utcnow()),
             ])
             db.commit()
-        for uid in (2,3):
+        for uid in (2,3,9):
             data=self.ok(self.request('GET','/user-template-resources',uid,
                 params={'scope':'company','template_id':1}))
             self.assertEqual(data['scope'],'company')
@@ -252,7 +252,7 @@ class DesignDepartmentTests(unittest.TestCase):
                 self.assertTrue(all(item['user_name']==f"成员{item['user_id']}" for item in data[key]))
             self.assertEqual(self.request('GET','/user-template-resources',uid,
                 params={'scope':'company','user_id':5}).status_code,400)
-            # 创作资源管理默认仍只列本人；共享读取不赋予代建、编辑、删除权限。
+            # 不传 scope 时仍只列本人；共享读取不赋予代建、编辑、删除权限。
             own=self.ok(self.request('GET','/user-template-resources',uid))
             self.assertTrue(all(item['user_id']==uid for item in own['white_images']+own['prompts']))
             for path,payload in [('/user-template-white-images/105',{'name':'修改他人白底'}),
@@ -265,9 +265,8 @@ class DesignDepartmentTests(unittest.TestCase):
         self.assertTrue(all(item['template_id']==1 for item in visible['white_images']+visible['prompts']))
         self.assertEqual(self.request('GET','/user-template-resources',2,
             params={'scope':'company','template_id':2}).status_code,404)
-        for uid in (5,9):
-            self.assertEqual(self.request('GET','/user-template-resources',uid,
-                params={'scope':'company'}).status_code,403)
+        self.assertEqual(self.request('GET','/user-template-resources',11,
+            params={'scope':'company'}).status_code,403)
 
     def test_second_stage_prompt_presets_are_template_scoped_and_follow_creative_permissions(self):
         prompts = '/user-template-prompts'
@@ -287,7 +286,7 @@ class DesignDepartmentTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in own['second_stage_prompts']], [later['id'], second['id']])
         self.assertEqual(self.ok(self.request('GET', resources, 9))['second_stage_prompts'], [])
         path = f"{prompts}/{second['id']}"
-        for uid in (2, 3):
+        for uid in (2, 3, 9):
             shared = self.ok(self.request('GET', resources, uid,
                 params={'scope': 'company', 'template_id': 1}))['second_stage_prompts']
             self.assertEqual([(item['id'], item['user_name']) for item in shared],
@@ -322,7 +321,7 @@ class DesignDepartmentTests(unittest.TestCase):
         from app.credentials import encrypt_secret
         with self.sessions() as db:
             index_urls(db,1,['https://images.example/white.png','https://images.example/print.png'])
-            for uid in (2,3):
+            for uid in (1,2,3,5,9):
                 db.add(UserAIProviderCredential(company_id=1,user_id=uid,provider='grsai',
                     secret_encrypted=encrypt_secret(f'test-key-{uid}')))
             for image_id,company_id,template_id,deleted_at in [(100,1,1,None),(101,2,1,None),
@@ -332,7 +331,7 @@ class DesignDepartmentTests(unittest.TestCase):
                     deleted_at=deleted_at))
             db.add(UserTemplatePrompt(id=100,company_id=1,user_id=5,template_id=1,name='共享提示词',content='保留共享印花'))
             db.commit()
-        for uid in (2,3):
+        for uid in (1,2,3,5,9):
             resources=self.ok(self.request('GET','/user-template-resources',uid,
                 params={'scope':'company','template_id':1}))
             prompt=next(item for item in resources['prompts'] if item['id']==100)
@@ -350,8 +349,9 @@ class DesignDepartmentTests(unittest.TestCase):
             for invalid_id in (101,102,103,999):
                 self.assertEqual(self.request('POST','/tasks',uid,json=payload|{'white_image_id':invalid_id}).status_code,400)
         self.assertEqual(self.request('POST','/tasks',2,json=payload|{'template_id':2,'white_image_id':102}).status_code,404)
-        for uid in (5,9):
-            self.assertEqual(self.request('POST','/tasks',uid,json=payload|{'white_image_id':1}).status_code,400)
+        for uid in (1,5,9):
+            task=self.ok(self.request('POST','/tasks',uid,json=payload|{'white_image_id':1}))['items'][0]
+            self.assertEqual(task['created_by'],uid)
 
     def test_design_members_group_creation_handover_and_role_transition(self):
         created=self.ok(self.request('POST','/members',json={'name':'新美工','email':'new@example.com',

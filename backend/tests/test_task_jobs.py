@@ -407,7 +407,7 @@ class TaskJobTests(unittest.TestCase):
         self.assertEqual(task.parameters["white_image_name"], "Front")
         self.assertEqual(request.template_url, "https://img.example/template-white/1.png")
 
-    def test_member_cannot_use_or_read_another_members_resources(self) -> None:
+    def test_member_can_use_shared_image_without_impersonating_owner(self) -> None:
         with self.session_factory() as db:
             other_image = UserTemplateWhiteImage(
                 company_id=1, user_id=3, template_id=1, name="Other Front",
@@ -418,8 +418,10 @@ class TaskJobTests(unittest.TestCase):
                 template_id=1, white_image_id=other_image.id, provider="grsai", creative_requirement="test",
                 print_urls=["https://img.example/creative/1.png"],
             )
-            with patch.object(main, "registered_image_url", return_value=True), self.assertRaisesRegex(Exception, "自己的产品白底图"):
-                main.create_task(payload, user=db.get(User, 1), db=db)
+            with patch.object(main, "registered_image_url", return_value=True):
+                task = main.create_task(payload, user=db.get(User, 1), db=db)["items"][0]
+                self.assertEqual(task["created_by"], 1)
+                self.assertEqual(task["parameters"]["white_image_id"], other_image.id)
             with self.assertRaisesRegex(Exception, "只能管理自己"):
                 main.list_user_template_resources(template_id=1, user_id=3, user=db.get(User, 1), db=db)
 

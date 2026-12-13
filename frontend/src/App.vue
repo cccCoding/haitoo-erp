@@ -13,6 +13,7 @@ import MaterialTransferDialog from './MaterialTransferDialog.vue'
 import CreativeUploadNotice from './CreativeUploadNotice.vue'
 import CreativeMaterials from './CreativeMaterials.vue'
 import CreativeTasks from './CreativeTasks.vue'
+import CreativeResourceOptions from './CreativeResourceOptions.vue'
 import PrintFitSecondStage from './PrintFitSecondStage.vue'
 import { printFitReferenceLibraries, printFitSecondStage, type CreativeMaterialImage, type CreativePromptPreset, type CreativePromptStage, type PrintFitSecondStageInput, type PrintFitSelection } from './creative-materials'
 import { creativeSourceFolder, creativeTaskLabel, type CreativeTaskOption } from './creative-tasks'
@@ -574,7 +575,7 @@ watch(token, () => {
     taskTabStates.value.sku_image.applied.creative_task_id = null
   }
 }, { flush: 'sync' })
-const personalWhiteImages = ref<any[]>([]), personalPrompts = ref<any[]>([]), selectedWhiteImageId = ref<number | null>(null), personalResourcesLoading = ref(false)
+const templateWhiteImages = ref<any[]>([]), memberPrompts = ref<any[]>([]), selectedWhiteImageId = ref<number | null>(null), personalResourcesLoading = ref(false)
 const secondStagePrompts = ref<CreativePromptPreset[]>([]), personalResourcesLoadError = ref(false)
 let personalResourcesRequestId = 0
 const resourceTabs = [
@@ -633,12 +634,22 @@ const appliedResourceFilters = ref({
 })
 const resourceSearchBusy = computed(() => managedResourcesLoading.value || materialStylesLoading.value || personalResourceSaving.value)
 const resourceOwners = computed(() => members.value.filter(member => ['company_admin','member','team_leader','designer','design_leader'].includes(member.role)))
+const resourceFilterOwners = computed(() => {
+  if (user.value?.role === 'company_admin') return resourceOwners.value
+  const owners = new Map<number, string>([[user.value.id, user.value.name]])
+  for (const item of [...managedWhiteImages.value, ...managedPrompts.value, ...managedSecondStagePrompts.value]) {
+    owners.set(item.user_id, item.user_name || '历史成员')
+  }
+  return Array.from(owners, ([id, name]) => ({id, name}))
+})
+const matchesResourceOwner = (item: {user_id: number}) =>
+  appliedResourceFilters.value.ownerId === null || item.user_id === appliedResourceFilters.value.ownerId
 const resourceMatches = (item:any) => (!appliedResourceFilters.value.templateId || item.template_id===appliedResourceFilters.value.templateId) && `${item.name} ${item.content || ''}`.toLowerCase().includes(appliedResourceFilters.value.query)
-const visibleManagedWhiteImages = computed(() => managedWhiteImages.value.filter(item => resourceMatches(item) && (item.deleted_at!=null)===(appliedResourceFilters.value.whiteImageStatus==='deleted')))
+const visibleManagedWhiteImages = computed(() => managedWhiteImages.value.filter(item => matchesResourceOwner(item) && resourceMatches(item) && (item.deleted_at!=null)===(appliedResourceFilters.value.whiteImageStatus==='deleted')))
 const visibleManagedPrompts = computed(() => promptResourceStage.value === 'second'
-  ? managedSecondStagePrompts.value.filter(item => (!appliedResourceFilters.value.templateId || item.template_id === appliedResourceFilters.value.templateId)
+  ? managedSecondStagePrompts.value.filter(item => matchesResourceOwner(item) && (!appliedResourceFilters.value.templateId || item.template_id === appliedResourceFilters.value.templateId)
     && item.name.toLowerCase().includes(appliedResourceFilters.value.query))
-  : managedPrompts.value.filter(resourceMatches))
+  : managedPrompts.value.filter(item => matchesResourceOwner(item) && resourceMatches(item)))
 const visibleResourceStyles = computed(() => {
   const { ownerId, styleKind } = appliedResourceFilters.value
   return materialStyles.value.filter(item => resourceMatches(item)
@@ -896,9 +907,9 @@ const creativeCredentialError = computed(() => selectedCreativeProvider.value?.c
   : '')
 const selectedTemplate = computed(() => templates.value.find(t => t.id === selectedTemplateId.value))
 const templateCreativePrompts = computed(() => (selectedTemplate.value?.ai_prompts || []).filter((item:any) => item?.name && item?.content))
-const hasCreativePromptPresets = computed(() => templateCreativePrompts.value.length > 0 || personalPrompts.value.length > 0)
+const hasCreativePromptPresets = computed(() => templateCreativePrompts.value.length > 0 || memberPrompts.value.length > 0)
 watch(hasCreativePromptPresets, available => { if (!available) creativePromptIndex.value = '' })
-const selectedWhiteImage = computed(() => personalWhiteImages.value.find(item => item.id === selectedWhiteImageId.value))
+const selectedWhiteImage = computed(() => templateWhiteImages.value.find(item => item.id === selectedWhiteImageId.value))
 const selectedMaterialAssets = computed(() => materialAssets.value.filter(asset => selectedMaterialAssetIds.value.includes(asset.id)))
 const filteredMaterialAssets = computed(() => materialAssets.value)
 const allCurrentMaterialAssetsSelected = computed(() => { const selectable=filteredMaterialAssets.value.filter(asset=>asset.sku); return Boolean(selectable.length) && selectable.every(asset => selectedMaterialAssetIds.value.includes(asset.id)) })
@@ -1700,7 +1711,7 @@ async function refresh() {
     members.value=user.value.role==='design_leader' ? (await api.get('/design-team-members',h)).data : []
     if(!templates.value.some(item=>item.id===selectedTemplateId.value)) selectedTemplateId.value=templates.value[0]?.id ?? null
     if(!availableAiProviders.value.some(item=>item.provider===creativeProvider.value)) creativeProvider.value=availableAiProviders.value.find(item=>item.is_default)?.provider || availableAiProviders.value[0]?.provider || ''
-    if(selectedTemplateId.value) await loadMyTemplateResources(false)
+    if(selectedTemplateId.value) await loadTemplateResources(false)
     await loadMaterialStyles()
     if(page.value==='creative-resources') await enterCreativeResources()
     return
@@ -1733,7 +1744,7 @@ async function refresh() {
     managedShops.value = companyShops.data
   } else { members.value = []; operatorGroups.value = []; managedShops.value = [] }
   if (!templates.value.some(item => item.id === selectedTemplateId.value)) selectedTemplateId.value=templates.value[0]?.id ?? null
-  if (selectedTemplateId.value) await loadMyTemplateResources(false)
+  if (selectedTemplateId.value) await loadTemplateResources(false)
   if (page.value === 'product-library' && canViewProductStatistics.value) {
     if (user.value.role !== 'company_admin' && activeProductLibraryTab.value === 'shops') activeProductLibraryTab.value = 'products'
     if (user.value.role === 'company_admin') void loadProductLibraryStatisticsStatus()
@@ -1834,7 +1845,7 @@ function openCreativeConfirmation() {
   creativeSubmitError.value = ''
   if (!creativeAssets.value.length) { creativeAssetError.value = '请先上传至少一张印花图，再开始印花贴合。'; return }
   const whiteImage = selectedWhiteImage.value
-  if (!whiteImage) { showToast(personalWhiteImages.value.length ? '请选择产品白底图' : '请先设置该模板的产品白底图'); return }
+  if (!whiteImage) { showToast(templateWhiteImages.value.length ? '请选择产品白底图' : '请先设置该模板的产品白底图'); return }
   const requirement = creativeRequirement.value.trim()
   if (!requirement) { showToast('请填写创作要求'); return }
   const secondStage = printFitSecondStage(creativeReferences.value, creativeSecondPrompt.value)
@@ -1936,18 +1947,26 @@ function removeTemplateAiPrompt(index: number) { newTemplateAiPrompts.value.spli
 function applyTemplateAiPrompt() {
   if (!creativePromptIndex.value) return
   const [source, identifier] = creativePromptIndex.value.split(':')
-  const prompt = source === 'template' ? templateCreativePrompts.value[Number(identifier)] : personalPrompts.value.find(item => item.id === Number(identifier))
+  const prompt = source === 'template' ? templateCreativePrompts.value[Number(identifier)] : memberPrompts.value.find(item => item.id === Number(identifier))
   if (prompt) creativeRequirement.value=prompt.content
 }
-function creativeResourceLabel(item:any) {
-  return isDesignRole.value ? `${item.name} · ${item.user_name || '历史成员'} · #${item.id}` : item.name
+function canManageResource(item: { user_id: number }) {
+  return user.value?.role === 'company_admin' || item.user_id === user.value?.id
+}
+async function copyResourcePrompt(content: string) {
+  try {
+    await navigator.clipboard.writeText(content)
+    showToast('提示词已复制')
+  } catch {
+    showToast('复制失败，请选中提示词手动复制')
+  }
 }
 watch([selectedTemplateId, token], () => {
   personalResourcesRequestId++
   personalResourcesLoading.value = false
   personalResourcesLoadError.value = false
-  personalWhiteImages.value = []
-  personalPrompts.value = []
+  templateWhiteImages.value = []
+  memberPrompts.value = []
   secondStagePrompts.value = []
   selectedWhiteImageId.value = null
   creativePromptIndex.value = ''
@@ -1955,19 +1974,19 @@ watch([selectedTemplateId, token], () => {
   creativeSecondPrompt.value = ''
 }, { flush: 'sync' })
 
-async function loadMyTemplateResources(preserveSelection = true) {
+async function loadTemplateResources(preserveSelection = true) {
   const templateId = selectedTemplateId.value, session = token.value
   if (!templateId || !session || !user.value) return
   const requestId = ++personalResourcesRequestId
   personalResourcesLoading.value = true
   personalResourcesLoadError.value = false
   try {
-    const {data}=await api.get('/user-template-resources',{headers:headers.value,params:{template_id:templateId,...(isDesignRole.value ? {scope:'company'} : {})}})
+    const {data}=await api.get('/user-template-resources',{headers:headers.value,params:{template_id:templateId,scope:'company'}})
     if (requestId !== personalResourcesRequestId) return
-    personalWhiteImages.value = data.white_images || []
-    personalPrompts.value = data.prompts || []
+    templateWhiteImages.value = data.white_images || []
+    memberPrompts.value = data.prompts || []
     secondStagePrompts.value = data.second_stage_prompts || []
-    if (!preserveSelection || !personalWhiteImages.value.some(item=>item.id===selectedWhiteImageId.value)) selectedWhiteImageId.value=null
+    if (!preserveSelection || !templateWhiteImages.value.some(item=>item.id===selectedWhiteImageId.value)) selectedWhiteImageId.value=null
   } catch(e:any) {
     if (requestId !== personalResourcesRequestId) return
     personalResourcesLoadError.value = true
@@ -1981,13 +2000,13 @@ function onSecondStagePresetSaved(item: CreativePromptPreset) {
   if (item.template_id !== selectedTemplateId.value || item.user_id !== user.value?.id) return
   secondStagePrompts.value = [{ ...item, user_name: user.value.name }, ...secondStagePrompts.value.filter(preset => preset.id !== item.id)]
   showToast('已保存二段提示词预设')
-  if (personalResourcesLoading.value) void loadMyTemplateResources()
+  if (personalResourcesLoading.value) void loadTemplateResources()
 }
 let managedResourcesRequestId = 0
 async function loadManagedTemplateResources() {
   if(!user.value || !token.value) return
   const requestId=++managedResourcesRequestId, ownerId=appliedResourceFilters.value.ownerId, session=token.value
-  const params={...(ownerId===null ? {scope:'company'} : {user_id:ownerId}),white_image_status:appliedResourceFilters.value.whiteImageStatus}
+  const params={...(ownerId===null || user.value.role!=='company_admin' ? {scope:'company'} : {user_id:ownerId}),white_image_status:appliedResourceFilters.value.whiteImageStatus}
   managedResourcesLoading.value=true
   try {
     const {data}=await api.get('/user-template-resources',{headers:headers.value,params})
@@ -2013,7 +2032,7 @@ async function enterCreativeResources() {
   promptResourceStage.value='first'
   const templateId=Number(route.query.template)
   resourceTemplateFilterId.value=templates.value.some(item=>item.id===templateId) ? templateId : null
-  managedResourceUserId.value=user.value.role==='company_admin' ? null : user.value.id
+  managedResourceUserId.value=null
   resourceWhiteImageStatus.value='active'
   resourceStyleKind.value=''
   applyResourceFilters()
@@ -2062,7 +2081,7 @@ function resetWhiteImageForm() { editingWhiteImage.value=null; whiteImageForm.va
 function openResourceEditor(type:'white-images'|'prompts', item:any=null) {
   if(personalResourceSaving.value || (type==='white-images' && item?.deleted_at!=null)) return
   resetWhiteImageForm(); resetPersonalPromptForm(); resourceEditorError.value=''
-  resourceEditorUserId.value=item?.user_id || managedResourceUserId.value || user.value?.id || null
+  resourceEditorUserId.value=item?.user_id || (user.value.role==='company_admin' ? managedResourceUserId.value : null) || user.value.id
   if(item && type==='white-images') { editingWhiteImage.value=item; whiteImageForm.value={template_id:item.template_id,name:item.name,file:null} }
   if(item && type==='prompts') {
     editingPersonalPrompt.value=item
@@ -2104,7 +2123,7 @@ async function saveWhiteImage() {
     if (editingWhiteImage.value) await api.put(`/user-template-white-images/${editingWhiteImage.value.id}`,{name:whiteImageForm.value.name.trim()},{headers:headers.value})
     else await api.post('/user-template-white-images',{template_id:whiteImageForm.value.template_id,user_id:resourceEditorUserId.value,name:whiteImageForm.value.name.trim(),image_url},{headers:headers.value})
     if(!editingWhiteImage.value) resourceCurrentPage.value=1
-    resourceEditorType.value=null; resetWhiteImageForm(); await Promise.all([loadManagedTemplateResources(),loadMaterialStyles()]); if(resourceEditorUserId.value===user.value.id) await loadMyTemplateResources()
+    resourceEditorType.value=null; resetWhiteImageForm(); await Promise.all([loadManagedTemplateResources(),loadMaterialStyles()]); await loadTemplateResources()
   } catch(e:any) { resourceEditorError.value=e.response?.data?.detail || '保存白底图失败' }
   finally { personalResourceSaving.value=false }
 }
@@ -2115,7 +2134,7 @@ async function deleteWhiteImage(item:any) {
     await api.delete(`/user-template-white-images/${item.id}`,{headers:headers.value})
     if(editingWhiteImage.value?.id===item.id) resetWhiteImageForm()
     await Promise.all([loadManagedTemplateResources(),loadMaterialStyles()])
-    if(item.user_id===user.value.id) await loadMyTemplateResources()
+    await loadTemplateResources()
   } catch(e:any) { showToast(e.response?.data?.detail || '删除白底图失败') }
   finally { personalResourceSaving.value=false }
 }
@@ -2124,7 +2143,7 @@ function resetPersonalPromptForm() {
   personalPromptForm.value={template_id:resourceTemplateFilterId.value,stage:promptResourceStage.value,name:'',content:''}
 }
 function resourceOwnerName(item:any) {
-  return item.created_by_name || (item.user_id===user.value?.id ? user.value.name : members.value.find(member=>member.id===item.user_id)?.name) || '历史记录缺失'
+  return item.created_by_name || item.user_name || (item.user_id===user.value?.id ? user.value.name : members.value.find(member=>member.id===item.user_id)?.name) || '历史记录缺失'
 }
 function resourceCreatedAt(item:any) { return item.created_at!=null ? new Date(item.created_at).toLocaleString() : '—' }
 function resourceTemplateName(item:any) { return templates.value.find(template=>template.id===item.template_id)?.name || '模板已删除' }
@@ -2143,7 +2162,7 @@ async function savePersonalPrompt() {
     if (session !== token.value) return
     if(!editing) resourceCurrentPage.value=1
     resourceEditorType.value=null; resetPersonalPromptForm(); await loadManagedTemplateResources()
-    if (session === token.value && template_id === selectedTemplateId.value && (ownerId === user.value?.id || isDesignRole.value)) await loadMyTemplateResources()
+    if (session === token.value && template_id === selectedTemplateId.value) await loadTemplateResources()
   } catch(e:any) {
     if (session === token.value) resourceEditorError.value=e.response?.data?.detail || `保存${promptEditorLabel.value}失败`
   }
@@ -2157,7 +2176,7 @@ async function deletePersonalPrompt(item: CreativePromptPreset) {
     await api.delete(`/user-template-prompts/${item.id}`,{headers:headers.value})
     if (session !== token.value) return
     await loadManagedTemplateResources()
-    if (session === token.value && item.template_id === selectedTemplateId.value && (item.user_id === user.value?.id || isDesignRole.value)) await loadMyTemplateResources()
+    if (session === token.value && item.template_id === selectedTemplateId.value) await loadTemplateResources()
   } catch(e:any) {
     if (session === token.value) showToast(e.response?.data?.detail || `删除${label}失败`)
   }
@@ -2233,7 +2252,7 @@ function hasTemplateCover(template?: any) { return Boolean(template?.cover_url |
 function useTemplate(template:any) {
   if (selectedTemplateId.value !== template.id) {
     selectedTemplateId.value=template.id
-    void loadMyTemplateResources(false)
+    void loadTemplateResources(false)
   }
   page.value='pod'
 }
@@ -3485,21 +3504,21 @@ onUnmounted(() => {
 
               <div class="white-image-picker">
                 <h3>产品模板</h3>
-                <TemplateSelect v-model="selectedTemplateId" :templates="templates" @change="loadMyTemplateResources(false)"/>
+                <TemplateSelect v-model="selectedTemplateId" :templates="templates" @change="loadTemplateResources(false)"/>
                 <section v-if="isDesignRole && selectedTemplate?.design_note" class="template-design-note" aria-label="美工备注">
                   <strong>美工备注</strong><p>{{selectedTemplate.design_note}}</p>
                 </section>
                 <label class="white-image-label" for="print-fit-white-image">产品白底图 <b class="error" aria-hidden="true">*</b></label>
-                <select id="print-fit-white-image" v-model="selectedWhiteImageId" required :disabled="personalResourcesLoading || !personalWhiteImages.length">
-                  <option :value="null">{{personalWhiteImages.length ? '请选择白底图' : '尚未设置白底图'}}</option>
-                  <option v-for="item in personalWhiteImages" :key="item.id" :value="item.id">{{creativeResourceLabel(item)}}</option>
+                <select id="print-fit-white-image" v-model="selectedWhiteImageId" required :disabled="personalResourcesLoading || !templateWhiteImages.length">
+                  <option :value="null">{{templateWhiteImages.length ? '请选择白底图' : '尚未设置白底图'}}</option>
+                  <CreativeResourceOptions :items="templateWhiteImages" :user-id="user.id" label="白底图" />
                 </select>
                 <div v-if="selectedWhiteImage" class="product-preview template-preview">
                   <img :src="imageUrl(selectedWhiteImage.image_url)" :alt="selectedWhiteImage.name"/>
                 </div>
                 <div v-else class="white-image-empty">
-                  <span>{{personalWhiteImages.length ? '请从上方选择一张白底图' : '尚未设置该模板的白底图'}}</span>
-                  <button v-if="!personalWhiteImages.length" type="button" @click="openPersonalResourcesDialog('white-images')">立即设置</button>
+                  <span>{{templateWhiteImages.length ? '请从上方选择一张白底图' : '尚未设置该模板的白底图'}}</span>
+                  <button v-if="!templateWhiteImages.length" type="button" @click="openPersonalResourcesDialog('white-images')">立即设置</button>
                 </div>
               </div>
 
@@ -3515,9 +3534,7 @@ onUnmounted(() => {
                       <optgroup v-if="templateCreativePrompts.length" label="产品模板创作要求">
                         <option v-for="(prompt, index) in templateCreativePrompts" :key="`template-${index}`" :value="`template:${index}`">{{prompt.name}}</option>
                       </optgroup>
-                      <optgroup v-if="personalPrompts.length" :label="isDesignRole ? '本公司创作要求' : '我的创作要求'">
-                        <option v-for="prompt in personalPrompts" :key="`personal-${prompt.id}`" :value="`personal:${prompt.id}`">{{creativeResourceLabel(prompt)}}</option>
-                      </optgroup>
+                      <CreativeResourceOptions :items="memberPrompts" :user-id="user.id" label="创作要求" prefix="personal:" />
                     </select>
                     <small v-if="!hasCreativePromptPresets" id="creative-prompt-preset-note">{{personalResourcesLoading ? '正在加载预设…' : '暂无预设'}}</small>
                   </div>
@@ -3529,9 +3546,9 @@ onUnmounted(() => {
           <PrintFitSecondStage ref="creativeSecondStagePanel" v-model:selection="creativeReferences" v-model:prompt="creativeSecondPrompt"
             :api="api" :token="token" :disabled="creativeUploading" :prompt-error="creativeSecondPromptError"
             :template-id="selectedTemplateId" :template-name="selectedTemplate?.name || ''"
-            :presets="secondStagePrompts" :preset-label="creativeResourceLabel"
+            :presets="secondStagePrompts" :user-id="user.id"
             :presets-loading="personalResourcesLoading" :presets-load-error="personalResourcesLoadError"
-            :image-url="imageUrl" @unauthorized="logout" @preset-saved="onSecondStagePresetSaved" @retry-presets="loadMyTemplateResources()" />
+            :image-url="imageUrl" @unauthorized="logout" @preset-saved="onSecondStagePresetSaved" @retry-presets="loadTemplateResources()" />
 
           <footer class="print-fit-footer" :class="{ 'has-task-selector': showCreativeTaskSelector }">
             <p v-if="!availableAiProviders.length" class="print-fit-parameter-note">请联系超级管理员在后台启用至少一个模型。</p>
@@ -3610,7 +3627,7 @@ onUnmounted(() => {
           :disabled="personalResourceSaving" @click="promptResourceStage=stage.id">{{stage.label}}</button>
       </div>
       <div class="creative-resource-filters" :class="{ 'style-resource-filters': personalResourceTab === 'styles' }">
-        <label v-if="user?.role==='company_admin'">创建人<select v-model="managedResourceUserId" :disabled="personalResourceSaving"><option :value="null">全部成员</option><option v-for="owner in resourceOwners" :key="owner.id" :value="owner.id">{{owner.name}}</option></select></label>
+        <label v-if="personalResourceTab!=='styles' || user?.role==='company_admin'">创建人<select v-model="managedResourceUserId" :disabled="personalResourceSaving"><option :value="null">全部成员</option><option v-for="owner in resourceFilterOwners" :key="owner.id" :value="owner.id">{{owner.name}}</option></select></label>
         <label>产品模板<TemplateSelect v-model="resourceTemplateFilterId" :disabled="personalResourceSaving" :templates="templates" all-label="全部模板"/></label>
         <label v-if="personalResourceTab==='white-images'">状态<select v-model="resourceWhiteImageStatus" :disabled="personalResourceSaving"><option value="active">有效</option><option value="deleted">已删除</option></select></label>
         <label v-if="personalResourceTab==='styles'">分类类型<select v-model="resourceStyleKind">
@@ -3630,7 +3647,7 @@ onUnmounted(() => {
         <div class="creative-resource-table-wrap" :aria-busy="managedResourcesLoading">
           <table class="creative-resource-table white-image-resource-table">
             <thead><tr><th scope="col">ID</th><th scope="col">图片</th><th scope="col">模板</th><th scope="col">名称</th><th scope="col">创建时间</th><th scope="col">创建人</th><th scope="col">操作</th></tr></thead>
-            <tbody><tr v-for="item in pagedManagedWhiteImages" :key="item.id"><td>{{item.id}}</td><td><button type="button" class="resource-table-thumbnail" :aria-label="`查看白底图 ${item.name}`" @click="openImagePreview(item.image_url,item.name)"><img :src="imageUrl(item.image_url)" :alt="item.name"/></button></td><td>{{resourceTemplateName(item)}}</td><td class="resource-name-cell">{{item.name}}</td><td class="resource-time-cell">{{resourceCreatedAt(item)}}</td><td>{{resourceOwnerName(item)}}</td><td><div v-if="item.deleted_at==null" class="creative-resource-row-actions"><button type="button" :disabled="personalResourceSaving" @click="openResourceEditor('white-images',item)">编辑</button><button type="button" class="danger" :disabled="personalResourceSaving" @click="deleteWhiteImage(item)">删除</button></div><span v-else class="resource-image-unavailable">已删除</span></td></tr>
+            <tbody><tr v-for="item in pagedManagedWhiteImages" :key="item.id"><td>{{item.id}}</td><td><button type="button" class="resource-table-thumbnail" :aria-label="`查看白底图 ${item.name}`" @click="openImagePreview(item.image_url,item.name)"><img :src="imageUrl(item.image_url)" :alt="item.name"/></button></td><td>{{resourceTemplateName(item)}}</td><td class="resource-name-cell">{{item.name}}</td><td class="resource-time-cell">{{resourceCreatedAt(item)}}</td><td>{{resourceOwnerName(item)}}</td><td><div v-if="item.deleted_at==null && canManageResource(item)" class="creative-resource-row-actions"><button type="button" :disabled="personalResourceSaving" @click="openResourceEditor('white-images',item)">编辑</button><button type="button" class="danger" :disabled="personalResourceSaving" @click="deleteWhiteImage(item)">删除</button></div><span v-else class="resource-image-unavailable">{{item.deleted_at ? "已删除" : "只读"}}</span></td></tr>
               <tr v-if="!visibleManagedWhiteImages.length && !managedResourcesLoading"><td colspan="7" class="empty">暂无符合条件的白底图。</td></tr>
             </tbody>
           </table>
@@ -3641,7 +3658,9 @@ onUnmounted(() => {
         <div class="creative-resource-table-wrap" :aria-busy="managedResourcesLoading">
           <table class="creative-resource-table prompt-resource-table">
             <thead><tr><th scope="col">ID</th><th scope="col">名称</th><th scope="col">模板</th><th scope="col">提示词</th><th scope="col">创建时间</th><th scope="col">创建人</th><th scope="col">操作</th></tr></thead>
-            <tbody><tr v-for="item in pagedManagedPrompts" :key="item.id"><td>{{item.id}}</td><td class="resource-name-cell">{{item.name}}</td><td>{{resourceTemplateName(item)}}</td><td><div class="resource-prompt-content">{{item.content}}</div></td><td class="resource-time-cell">{{resourceCreatedAt(item)}}</td><td>{{resourceOwnerName(item)}}</td><td><div class="creative-resource-row-actions"><button type="button" :disabled="personalResourceSaving" @click="openResourceEditor('prompts',item)">编辑</button><button type="button" class="danger" :disabled="personalResourceSaving" @click="deletePersonalPrompt(item)">删除</button></div></td></tr>
+            <tbody><tr v-for="item in pagedManagedPrompts" :key="item.id"><td>{{item.id}}</td><td class="resource-name-cell">{{item.name}}</td><td>{{resourceTemplateName(item)}}</td><td><div class="resource-prompt-content">{{item.content}}</div></td><td class="resource-time-cell">{{resourceCreatedAt(item)}}</td><td>{{resourceOwnerName(item)}}</td><td><div class="creative-resource-row-actions">
+              <button v-if="!canManageResource(item)" type="button" @click="copyResourcePrompt(item.content)">复制</button>
+              <template v-else><button type="button" :disabled="personalResourceSaving" @click="openResourceEditor('prompts',item)">编辑</button><button type="button" class="danger" :disabled="personalResourceSaving" @click="deletePersonalPrompt(item)">删除</button></template></div></td></tr>
               <tr v-if="!visibleManagedPrompts.length && !managedResourcesLoading"><td colspan="7" class="empty">暂无符合条件的{{promptResourceLabel}}。</td></tr>
             </tbody>
           </table>
