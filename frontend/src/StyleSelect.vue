@@ -15,7 +15,7 @@ const options = computed(() => [{value:null, label:'未分组'}, ...styleOptions
 
 <template>
   <SearchableSelect :model-value="modelValue" :options="options" :disabled="disabled || !templateId"
-    :placeholder="templateId ? '选择风格' : '请先选择产品模板'" search-placeholder="搜索风格或创建人"
-    empty-label="暂无可选风格" no-match-label="没有匹配的风格"
+    :placeholder="templateId ? '选择效果图分类' : '请先选择产品模板'" search-placeholder="搜索效果图分类或创建人"
+    empty-label="暂无可选效果图分类" no-match-label="没有匹配的效果图分类"
     @update:model-value="emit('update:modelValue', $event as number | null)"/>
 </template>

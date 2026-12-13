@@ -2,8 +2,12 @@
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue'
 import { supplyExpiryInput } from './supply-catalog'
 
-const props = defineProps<{ name: string; expiresAt?: number | null }>()
-const emit = defineEmits<{ logout: [] }>()
+const props = defineProps<{
+  name: string
+  expiresAt?: number | null
+  member?: { role: string; group?: string | null; code?: string | null; canEdit: boolean }
+}>()
+const emit = defineEmits<{ edit: []; logout: [] }>()
 
 const root = ref<HTMLElement | null>(null)
 const trigger = ref<HTMLButtonElement | null>(null)
@@ -48,6 +52,12 @@ const remainingHint = computed(() => {
 
 function updateClock() { now.value = Date.now() }
 
+function openSettings() {
+  open.value = false
+  trigger.value?.focus()
+  emit('edit')
+}
+
 function toggle() {
   open.value = !open.value
   if (open.value) trigger.value?.focus()
@@ -77,6 +87,7 @@ watch(open, (visible, _, onCleanup) => {
 
 let clockTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
+  if (props.member) return
   clockTimer = setInterval(updateClock, 60_000)
   window.addEventListener('focus', updateClock)
 })
@@ -87,7 +98,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="root" class="supply-account-menu" @focusout="closeOnFocusLeave" @keydown.esc="closeOnEscape">
+  <div ref="root" class="account-menu" @focusout="closeOnFocusLeave" @keydown.esc="closeOnEscape">
     <button
       ref="trigger"
       type="button"
@@ -99,9 +110,13 @@ onUnmounted(() => {
       <span class="account-avatar" aria-hidden="true">{{ initial }}</span>
       <span class="account-copy">
         <strong class="account-name" :title="accountName">{{ accountName }}</strong>
-        <span class="account-meta">
+        <span v-if="member" class="account-meta">
+          <i class="account-dot member-dot" aria-hidden="true"></i>
+          <span class="account-summary">{{ member.role.replace(/^普通/, '') }}</span>
+        </span>
+        <span v-else class="account-meta">
           <i class="account-dot" :class="`is-${tone}`" aria-hidden="true"></i>
-          <span class="account-expiry" :class="`is-${tone}`">{{ expirySummary }}</span>
+          <span class="account-summary" :class="`is-${tone}`">{{ expirySummary }}</span>
         </span>
       </span>
       <span class="account-chevron" aria-hidden="true">
@@ -113,7 +128,11 @@ onUnmounted(() => {
 
     <Transition name="account-pop">
       <div v-show="open" :id="panelId" class="account-panel">
-        <div class="account-card">
+        <dl v-if="member && (member.group || member.code)" class="account-card member-details">
+          <template v-if="member.group"><dt>所属组别</dt><dd>{{ member.group }}</dd></template>
+          <template v-if="member.code"><dt>用户代码</dt><dd>{{ member.code }}</dd></template>
+        </dl>
+        <div v-else-if="!member" class="account-card">
           <span class="account-card-label">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
               <rect x="2.15" y="3.35" width="11.7" height="10.5" rx="2.2" stroke="currentColor" stroke-width="1.25" />
@@ -130,7 +149,14 @@ onUnmounted(() => {
             <span class="account-remaining">{{ remainingHint }}</span>
           </span>
         </div>
-        <button type="button" class="logout-button" @click="emit('logout')">
+        <button v-if="member?.canEdit" type="button" class="account-action edit-button" @click="openSettings">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <circle cx="10" cy="6" r="3.25" />
+            <path d="M3.5 17a6.5 6.5 0 0 1 13 0" stroke-linecap="round" />
+          </svg>
+          <span>账号设置</span>
+        </button>
+        <button type="button" class="account-action logout-button" @click="emit('logout')">
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
             <path d="M12.4 6.6V5.1c0-1-.8-1.85-1.8-1.85H6c-1 0-1.8.84-1.8 1.85v9.8c0 1 .8 1.85 1.8 1.85h4.6c1 0 1.8-.84 1.8-1.85v-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
             <path d="M9.1 10h7.6m0 0-2.5-2.5M16.7 10l-2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
@@ -143,7 +169,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.supply-account-menu { position:relative; flex:0 1 auto; min-width:0; max-width:100%; }
+.account-menu { position:relative; flex:0 1 auto; min-width:0; max-width:100%; }
 .account-trigger {
   display:flex; align-items:center; gap:10px; width:260px; max-width:100%; min-height:56px; padding:7px 10px 7px 8px;
   border:1px solid var(--erp-border); border-radius:14px; background:var(--erp-surface); text-align:start;
@@ -158,7 +184,7 @@ onUnmounted(() => {
   border-color:var(--erp-primary-border);
   box-shadow:0 0 0 3px color-mix(in srgb, var(--erp-primary) 8%, transparent), 0 6px 18px -8px rgb(var(--erp-shadow-rgb) / 22%);
 }
-.account-trigger:focus-visible,.logout-button:focus-visible { outline:2px solid var(--erp-primary); outline-offset:2px; }
+.account-trigger:focus-visible,.account-action:focus-visible { outline:2px solid var(--erp-primary); outline-offset:2px; }
 .account-avatar {
   display:grid; place-items:center; width:36px; height:36px; flex:none; border-radius:50%;
   background:linear-gradient(135deg, #dbe8ff, #eef4ff); color:var(--erp-primary-hover);
@@ -175,12 +201,12 @@ onUnmounted(() => {
 .account-dot.is-warning { background:#d97706; }
 .account-dot.is-danger { background:#d24662; }
 .account-dot.is-muted { background:#94a3b8; }
-.account-expiry {
+.account-summary {
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   color:var(--erp-muted); font-size:12px; line-height:1.4; font-variant-numeric:tabular-nums;
 }
-.account-expiry.is-warning { color:#805009; }
-.account-expiry.is-danger { color:#b7475d; }
+.account-summary.is-warning { color:#805009; }
+.account-summary.is-danger { color:#b7475d; }
 .account-chevron {
   display:grid; place-items:center; width:24px; height:24px; flex:none; border-radius:50%;
   color:#8a97ab; transition:transform .18s ease, color .16s ease, background-color .16s ease;
@@ -220,22 +246,29 @@ onUnmounted(() => {
 .account-pill.is-danger { background:#fff0f2; color:#b7475d; }
 .account-pill.is-muted { background:var(--erp-fill); color:var(--erp-muted); }
 .account-remaining { color:var(--erp-muted); font-size:11px; line-height:1.4; }
-.logout-button {
+.member-dot { background:var(--erp-primary); }
+.edit-button:hover { background:#eaf1ff; color:var(--erp-primary-hover); }
+.member-details {
+  grid-template-columns:auto minmax(0,1fr); gap:10px 12px; margin:0; line-height:1.5;
+  font-size:12px; color:var(--erp-muted);
+}
+.member-details dd { margin:0; text-align:end; font-weight:600; color:var(--erp-text); overflow-wrap:anywhere; }
+.account-action {
   display:flex; align-items:center; gap:8px; width:100%; min-height:40px; margin-top:4px; padding:8px 10px;
   border-radius:8px; color:var(--erp-text-secondary); font-size:13px; font-weight:500; text-align:start;
   transition:background-color .14s ease, color .14s ease;
 }
-.logout-button svg { flex:none; color:var(--erp-muted); transition:color .14s ease; }
+.account-action svg { flex:none; color:var(--erp-muted); transition:color .14s ease; }
 .logout-button:hover { background:#fff0f2; color:#b7475d; }
 .logout-button:hover svg { color:#b7475d; }
 @media (max-width:560px) {
   .account-trigger { width:auto; min-height:50px; gap:8px; padding:6px 8px 6px 6px; border-radius:12px; }
   .account-avatar { width:32px; height:32px; font-size:13px; }
   .account-name { font-size:13px; }
-  .account-expiry { font-size:11px; }
+  .account-summary { font-size:11px; }
   .account-panel { inset-inline:auto 0; width:min(280px, calc(100vw - 24px)); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .account-trigger,.account-chevron,.account-pop-enter-active,.account-pop-leave-active,.logout-button,.logout-button svg { transition:none; }
+  .account-trigger,.account-chevron,.account-pop-enter-active,.account-pop-leave-active,.account-action,.account-action svg { transition:none; }
 }
 </style>

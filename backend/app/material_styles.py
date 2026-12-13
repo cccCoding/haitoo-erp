@@ -68,7 +68,7 @@ def validate_style(db, style_id, company_id, template_id):
         return None
     style = db.get(MaterialStyle, style_id)
     if not style or style.company_id != company_id or style.template_id != template_id:
-        raise HTTPException(400, "风格不存在或不属于当前公司和产品模板")
+        raise HTTPException(400, "效果图分类不存在或不属于当前公司和产品模板")
     return style
 
 
@@ -136,7 +136,7 @@ def list_material_styles(template_id: int | None = Query(default=None, ge=1), se
 def set_material_styles(payload: MaterialStyleBatchInput,
                         user: User = Depends(current_internal_user), db: Session = Depends(get_db)):
     if user.role not in {Role.SUPER_ADMIN, Role.COMPANY_ADMIN, Role.MEMBER, Role.TEAM_LEADER}:
-        raise HTTPException(403, "当前账号不能修改素材风格")
+        raise HTTPException(403, "当前账号不能修改素材的效果图分类")
     if user.role != Role.SUPER_ADMIN:
         lock_company(db, user.company_id)
     ids = list(dict.fromkeys(payload.material_asset_ids))
@@ -152,7 +152,7 @@ def set_material_styles(payload: MaterialStyleBatchInput,
         template_ids = {asset.template_id for asset in assets}
         company_ids = {asset.company_id for asset in assets}
         if len(template_ids) != 1 or None in template_ids or len(company_ids) != 1:
-            raise HTTPException(400, "设置风格请选择同一产品模板的素材，整批操作未执行")
+            raise HTTPException(400, "设置效果图分类时，请选择同一产品模板的素材。本次批量操作未执行")
         validate_style(db, payload.style_id, next(iter(company_ids)), next(iter(template_ids)))
     for asset in assets:
         asset.style_id = payload.style_id

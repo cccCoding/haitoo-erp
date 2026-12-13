@@ -22,7 +22,7 @@ import TaskResultGallery from './TaskResultGallery.vue'
 import AIImagePreparationPanel from './AIImagePreparationPanel.vue'
 import MemberAISettings from './MemberAISettings.vue'
 import MemberGroupCard from './MemberGroupCard.vue'
-import SupplyAccountMenu from './SupplyAccountMenu.vue'
+import AccountMenu from './AccountMenu.vue'
 import { uploadCreativeImages, type CreativeSubmissionNotice, type CreativeUploadAsset } from './creative-upload'
 import InfringementToggle from './InfringementToggle.vue'
 import InfringementBadge from './InfringementBadge.vue'
@@ -623,7 +623,7 @@ const materialStyleLabels = computed(() => new Map(styleOptions(materialStyles.v
 const materialStyleTargetId = ref<number | null>(null), uploadStyleTargetId = ref<number | null>(null), importStyleTargetId = ref<number | null>(null)
 const materialSettingKind = ref<'infringement' | 'style' | null>(null), materialSettingSaving = ref(false), materialSettingError = ref('')
 const materialSettingAssetIds = ref<number[]>([]), materialSettingTemplateId = ref<number | null>(null), materialInfringementTarget = ref<boolean | null>(null)
-const materialSettingTitle = computed(() => materialSettingKind.value === 'infringement' ? '设置侵权状态' : '设置风格')
+const materialSettingTitle = computed(() => materialSettingKind.value === 'infringement' ? '设置侵权状态' : '设置效果图分类')
 const materialSettingStyleOptions = computed(() => [{value:null, label:'未分组'}, ...(materialSettingTemplateId.value ? styleOptions(materialStyles.value, materialSettingTemplateId.value) : [])])
 const resourceTemplateFilterId = ref<number | null>(null), resourceQuery = ref(''), managedResourcesLoading = ref(false)
 const resourceWhiteImageStatus = ref<'active' | 'deleted'>('active')
@@ -676,7 +676,7 @@ function changeResourcePage(target:number) {
   resourceCurrentPage.value=Math.min(Math.max(1,target),resourcePageCount.value)
 }
 const materialStyleFilterOptions = computed(() => [
-  {value:null, label:'全部风格'}, {value:0, label:'未分组'},
+  {value:null, label:'全部效果图分类'}, {value:0, label:'未分组'},
   ...styleOptions(materialStyles.value, materialTemplateFilterId.value).map(option => ({...option,
     label: materialTemplateFilterId.value ? option.label : `${templates.value.find(item=>item.id===materialStyles.value.find(style=>style.id===option.value)?.template_id)?.name || '历史模板'} · ${option.label}`})),
 ])
@@ -688,12 +688,12 @@ async function loadMaterialStyles() {
   try {
     const {data}=await api.get('/material-styles',{headers:headers.value})
     if(requestId===materialStylesRequestId) materialStyles.value=data.items || []
-  } catch(e:any) { if(requestId===materialStylesRequestId) showToast(e.response?.data?.detail || '加载风格失败，请重试') }
+  } catch(e:any) { if(requestId===materialStylesRequestId) showToast(e.response?.data?.detail || '加载效果图分类失败，请重试') }
   finally { if(requestId===materialStylesRequestId) materialStylesLoading.value=false }
 }
 watch(materialUploadTemplateId, () => { pendingMaterialUploadFiles.value.forEach(item=>item.style_id=null); uploadStyleTargetId.value=null })
 watch(materialImportTemplateId, () => { materialImportItems.value.forEach(item=>item.style_id=null); importStyleTargetId.value=null })
-watch(materialTemplateFilterId, () => { materialStyleFilterId.value=null })
+watch(materialTemplateFilterId, () => { materialStyleFilterId.value=null }, {flush:'sync'})
 function openMaterialSetting(kind: 'infringement' | 'style') {
   if (materialSettingSaving.value || !selectedMaterialAssetIds.value.length) return
   const limit = kind === 'infringement' ? 1000 : 2000
@@ -713,7 +713,7 @@ async function confirmMaterialSetting() {
   if (!kind || !ids.length || materialSettingSaving.value) return
   const isInfringing = materialInfringementTarget.value, styleId = materialStyleTargetId.value
   if (kind === 'infringement' && isInfringing === null) { materialSettingError.value = '请选择侵权状态'; return }
-  if (kind === 'style' && styleId !== null && !materialSettingTemplateId.value) { materialSettingError.value = '设置风格请选择同一模板的素材'; return }
+  if (kind === 'style' && styleId !== null && !materialSettingTemplateId.value) { materialSettingError.value = '设置效果图分类时，请选择同一模板的素材'; return }
   materialSettingSaving.value = true
   materialSettingError.value = ''
   try {
@@ -725,7 +725,7 @@ async function confirmMaterialSetting() {
     } else {
       const {data} = await api.patch('/material-assets/style', {material_asset_ids:ids, style_id:styleId}, {headers:headers.value})
       await Promise.all([refreshMaterialList(), loadMaterialStyles()])
-      showToast(`已将 ${data.count} 张素材设为${styleId === null ? '未分组' : '选中风格'}`)
+      showToast(`已将 ${data.count} 张素材设为${styleId === null ? '未分组' : '选中的效果图分类'}`)
     }
     materialSettingKind.value = null
   } catch(e:any) { materialSettingError.value = e.response?.data?.detail || '保存失败，请重试' }
@@ -1299,22 +1299,35 @@ const visibleMaterialPage = computed(() => Math.min(currentMaterialPage.value, m
 function applyMaterialPage(data: any) { materialAssets.value = data.items || []; materialTotal.value = data.total || 0; currentMaterialPage.value = data.page || 1 }
 async function changeMaterialPageSize() { if (materialListRefreshing.value) return; currentMaterialPage.value = 1; await refreshMaterialList() }
 async function changeMaterialPage(targetPage: number) { if (materialListRefreshing.value) return; currentMaterialPage.value = Math.min(Math.max(1, targetPage), materialPageCount.value); await refreshMaterialList() }
+function openStyleMaterials(style: MaterialStyle) {
+  materialTemplateFilterId.value = style.template_id
+  materialStyleFilterId.value = style.id
+  materialCreatorFilterId.value = null
+  materialSourceTypeFilter.value = ''
+  materialCreatedFrom.value = materialCreatedTo.value = materialSkuQuery.value = ''
+  activeMaterialUsageTab.value = 'unused'
+  materialAssets.value = []
+  materialTotal.value = 0
+  page.value = 'materials'
+  void searchMaterials()
+}
 async function searchMaterials() {
-  if (materialListRefreshing.value) return
   if (materialCreatedFrom.value && materialCreatedTo.value && new Date(materialCreatedFrom.value) > new Date(materialCreatedTo.value)) { showToast('创建开始时间不能晚于结束时间'); return }
   appliedMaterialFilters.value = {template_id:materialTemplateFilterId.value, creator_id:materialCreatorFilterId.value, style_id:materialStyleFilterId.value, source_type:materialSourceTypeFilter.value, created_from:toUtcIso(materialCreatedFrom.value), created_to:toUtcIso(materialCreatedTo.value), sku_query:materialSkuQuery.value}
   currentMaterialPage.value = 1
   await refreshMaterialList()
 }
 async function changeMaterialUsageTab(tab: MaterialUsageTab) { if (activeMaterialUsageTab.value === tab || materialListRefreshing.value) return; activeMaterialUsageTab.value = tab; currentMaterialPage.value = 1; selectedMaterialAssetIds.value = []; await refreshMaterialList() }
+let materialListRequestId = 0
 async function refreshMaterialList() {
+  const requestId = ++materialListRequestId
   try {
     materialListRefreshing.value = true
     selectedMaterialAssetIds.value = []
     const { data } = await api.get('/material-assets', { headers: headers.value, params: materialQueryParams() })
-    applyMaterialPage(data)
-  } catch (e:any) { showToast(e.response?.data?.detail || '刷新素材列表失败') }
-  finally { materialListRefreshing.value = false }
+    if (requestId === materialListRequestId) applyMaterialPage(data)
+  } catch (e:any) { if (requestId === materialListRequestId) showToast(e.response?.data?.detail || '刷新素材列表失败') }
+  finally { if (requestId === materialListRequestId) materialListRefreshing.value = false }
 }
 const productLibraryPageCount = computed(() => Math.max(1, Math.ceil(productLibraryTotal.value / productLibraryPageSize.value)))
 const productLibraryRankingPageCount = computed(() => Math.max(1, Math.ceil(productLibraryRankingTotal.value / productLibraryRankingPageSize.value)))
@@ -1729,8 +1742,9 @@ async function refresh() {
     draftCreatorFilterId.value = user.value.id
     creatorFiltersInitialized.value = true
   }
+  const initialMaterialRequestId = materialListRequestId
   const [s, t, g, , material, d, providers, catalogs] = await Promise.all([api.get('/shops',h), api.get('/templates',h), api.get('/template-groups',h), refreshTaskList(), api.get('/material-assets',{...h,params:materialQueryParams()}), api.get('/drafts',{...h,params:{creator_id:draftCreatorFilterId.value,template_id:draftTemplateFilterId.value,tab:activeDraftTab.value,work_status:activeDraftWorkStatus.value,page:currentDraftPage.value,page_size:draftPageSize.value}}), api.get('/ai-providers',h), api.get('/category-catalogs',h)])
-  shops.value=s.data; templates.value=t.data; templateGroups.value=g.data; applyMaterialPage(material.data); drafts.value=d.data.items; draftTotal.value=d.data.total; draftTabCounts.value=d.data.tab_counts; draftWorkStatusCounts.value=d.data.work_status_counts; aiProviders.value=providers.data; tiktokCatalogs.value=catalogs.data
+  shops.value=s.data; templates.value=t.data; templateGroups.value=g.data; if (initialMaterialRequestId === materialListRequestId) applyMaterialPage(material.data); drafts.value=d.data.items; draftTotal.value=d.data.total; draftTabCounts.value=d.data.tab_counts; draftWorkStatusCounts.value=d.data.work_status_counts; aiProviders.value=providers.data; tiktokCatalogs.value=catalogs.data
   // 后台停用当前所选模型后，刷新时立即切换到仍启用的默认模型，避免提交已停用的值。
   if (!availableAiProviders.value.some(item => item.provider === creativeProvider.value)) {
     creativeProvider.value = availableAiProviders.value.find(item => item.is_default)?.provider || availableAiProviders.value[0]?.provider || ''
@@ -2128,7 +2142,7 @@ async function saveWhiteImage() {
   finally { personalResourceSaving.value=false }
 }
 async function deleteWhiteImage(item:any) {
-  if(personalResourceSaving.value || item.deleted_at!=null || !confirm(`确定将白底图「${item.name}」标记为已删除吗？白底图记录、图片、对应风格和已归类素材均会保留。`)) return
+  if(personalResourceSaving.value || item.deleted_at!=null || !confirm(`确定将白底图「${item.name}」标记为已删除吗？白底图记录、图片、对应的效果图分类和已归类素材均会保留。`)) return
   personalResourceSaving.value=true
   try {
     await api.delete(`/user-template-white-images/${item.id}`,{headers:headers.value})
@@ -3453,14 +3467,19 @@ onUnmounted(() => {
       </nav>
     </aside>
     <section class="content">
-      <header :class="{ 'supply-user-header': user?.role === 'supply_user' }">
+      <header class="account-header">
         <div><h1>{{ pageTitle }}</h1></div>
-        <SupplyAccountMenu v-if="user?.role === 'supply_user'" :key="user.id" :name="user.name" :expires-at="user.supply_expires_at" @logout="logout" />
-        <div v-else class="context">
-          <button v-if="canEditMyAccount" class="member account-button" @click="openMyAccountDialog">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</button>
-          <span v-else class="member">{{user?.name}} · {{memberRoleLabel(user)}}{{user?.group_name ? ` · ${user.group_name}` : ''}}{{user?.user_code ? ` · ${user.user_code}` : ''}}</span>
-          <button class="ghost" @click="logout">退出</button>
-        </div>
+        <AccountMenu
+          v-if="user"
+          :key="user.id"
+          :name="user.name"
+          :expires-at="user.supply_expires_at"
+          :member="user.role === 'supply_user' ? undefined : {
+            role: memberRoleLabel(user), group: user.group_name, code: user.user_code, canEdit: canEditMyAccount
+          }"
+          @edit="openMyAccountDialog"
+          @logout="logout"
+        />
       </header>
       <TitleLibrary v-if="page==='title-library'" :token="token" :user="user" />
       <template v-if="page === 'supply'">
@@ -3668,7 +3687,7 @@ onUnmounted(() => {
       </section>
       <div v-else class="resource-styles-pane">
         <div class="creative-resource-toolbar"><span>共 {{visibleResourceStyles.length}} 个分类</span></div>
-        <p>新增白底图或首次提交新的二段组合时，系统自动创建分类。同一模板的分类在公司内共享。</p>
+        <p>新增白底图或首次提交新的二段组合时，系统自动创建效果图分类。同一模板的分类在公司内共享。</p>
         <p v-if="materialStylesLoading" role="status">正在加载分类…</p>
         <div class="creative-resource-table-wrap" :aria-busy="materialStylesLoading">
           <table class="creative-resource-table style-resource-table" aria-label="效果图分类列表">
@@ -3696,7 +3715,12 @@ onUnmounted(() => {
                 </td>
                 <td>{{ resourceTemplateName(item) }}</td>
                 <td>{{ item.created_by_name || '历史记录缺失' }}</td>
-                <td>{{ item.material_count }} 张素材</td>
+                <td>
+                  <button v-if="visibleNav.some(entry => entry.key === 'materials')" type="button" class="style-material-count"
+                    :aria-label="`${item.name}共 ${item.material_count} 张素材，查看未使用素材`"
+                    @click="openStyleMaterials(item)">{{ item.material_count }} 张素材</button>
+                  <span v-else>{{ item.material_count }} 张素材</span>
+                </td>
                 <td><span class="chip" :class="item.source_exists ? 'chip-accent' : 'blue'">{{ item.source_exists ? '来源白底图存在' : '来源白底图已删除' }}</span></td>
               </tr>
               <tr v-if="!visibleResourceStyles.length && !materialStylesLoading"><td colspan="8" class="empty">暂无符合条件的分类。</td></tr>
@@ -3711,11 +3735,12 @@ onUnmounted(() => {
       <CrossCompanyCollection v-else-if="page==='collection' || page==='collection-history'" :key="page" :token="token" :templates="templates" :user="user" :history-only="page==='collection-history'" @back="page='materials';refresh()" @revoked="crossCompanyCollectionEnabled=false" @unauthorized="logout" @account="openMyAccountDialog" />
       <section v-else-if="page==='materials'" class="page">
         <div class="section-heading material-heading"><div><span>素材入库后将永久绑定产品模板和 SKU；请选择同一模板的素材创建商品草稿。</span><div class="material-usage-tabs"><button v-for="tab in materialUsageTabs" :key="tab.key" :class="{active:activeMaterialUsageTab===tab.key}" @click="changeMaterialUsageTab(tab.key)">{{tab.label}}</button></div></div><div class="material-import-actions"><button v-if="crossCompanyCollectionEnabled && user?.role==='company_admin'" class="secondary" @click="page='collection'">采集</button><button class="secondary" :disabled="materialTemplateDownloading" @click="downloadMaterialImportTemplate">{{materialTemplateDownloading ? '下载中…' : '下载模版'}}</button><button class="secondary" :disabled="materialImportPreviewing || materialImportSaving" @click="materialImportFileInput?.click()">{{materialImportPreviewing ? '解析中…' : '导入模版'}}</button><input ref="materialImportFileInput" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden @change="previewMaterialImport"/><label class="secondary material-upload-button" :class="{disabled: materialUploading}"><input type="file" multiple accept="image/png,image/jpeg,image/webp" :disabled="materialUploading" @change="chooseMaterialUploadFiles"/>{{materialUploading ? '上传中…' : '上传本地素材'}}</label></div></div>
-        <div class="material-filter-row material-search-filters"><label class="material-sku-search">SKU 批量查询<textarea v-model="materialSkuQuery" rows="3" maxlength="10000" placeholder="每行输入一个SKU"></textarea></label><label class="material-template-filter">产品模板<TemplateSelect v-model="materialTemplateFilterId" :templates="templates" all-label="全部模板"/></label><label class="material-template-filter material-style-filter">风格<SearchableSelect v-model="materialStyleFilterId" :options="materialStyleFilterOptions" :disabled="materialStylesLoading" search-placeholder="搜索风格或创建人"/></label><label v-if="user?.role==='company_admin'" class="material-template-filter">创作人<select v-model="materialCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label><label class="material-template-filter">类型<select v-model="materialSourceTypeFilter"><option value="">全部类型</option><option value="ai_created">AI创作</option><option value="local_upload">本地上传</option><option value="imported">导入</option><option v-if="crossCompanyCollectionEnabled" value="cross_company">采集</option></select></label><label class="material-template-filter material-time-filter">创建开始时间<DateTimePicker v-model="materialCreatedFrom" label="创建开始时间"/></label><label class="material-template-filter material-time-filter">创建结束时间<DateTimePicker v-model="materialCreatedTo" label="创建结束时间"/></label><button class="primary material-search-button" :disabled="materialListRefreshing" @click="searchMaterials">{{materialListRefreshing ? '搜索中…' : '搜索'}}</button></div>
+        <div class="material-filter-row material-search-filters"><label class="material-sku-search">SKU 批量查询<textarea v-model="materialSkuQuery" rows="3" maxlength="10000" placeholder="每行输入一个SKU"></textarea></label><label class="material-template-filter">产品模板<TemplateSelect v-model="materialTemplateFilterId" :templates="templates" all-label="全部模板"/></label><label class="material-template-filter material-style-filter">效果图分类<SearchableSelect v-model="materialStyleFilterId" :options="materialStyleFilterOptions" :disabled="materialStylesLoading" search-placeholder="搜索效果图分类或创建人"/></label><label v-if="user?.role==='company_admin'" class="material-template-filter">创作人<select v-model="materialCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label><label class="material-template-filter">类型<select v-model="materialSourceTypeFilter"><option value="">全部类型</option><option value="ai_created">AI创作</option><option value="local_upload">本地上传</option><option value="imported">导入</option><option v-if="crossCompanyCollectionEnabled" value="cross_company">采集</option></select></label><label class="material-template-filter material-time-filter">创建开始时间<DateTimePicker v-model="materialCreatedFrom" label="创建开始时间"/></label><label class="material-template-filter material-time-filter">创建结束时间<DateTimePicker v-model="materialCreatedTo" label="创建结束时间"/></label><button class="primary material-search-button" :disabled="materialListRefreshing" @click="searchMaterials">{{materialListRefreshing ? '搜索中…' : '搜索'}}</button></div>
+        <p v-if="!materialListRefreshing && appliedMaterialFilters.style_id" role="status">共 {{ materialTotal }} 张素材</p>
         <p v-if="materialUploadError" class="error material-upload-error">{{materialUploadError}}</p>
-        <section v-if="selectedMaterialAssetIds.length" class="material-draft-bar"><strong>已选 {{selectedMaterialAssetIds.length}} 张素材</strong><button class="primary" @click="openMaterialDraftDialog">创建商品草稿</button><button class="primary" @click="openMaterialBatchDraftDialog">组合创建草稿</button><button class="secondary" :disabled="materialSettingSaving" @click="openMaterialSetting('infringement')">设置侵权状态</button><button class="secondary" :disabled="materialSettingSaving || materialStylesLoading" @click="openMaterialSetting('style')">设置风格</button><button class="negative" :disabled="materialSettingSaving" @click="deleteSelectedMaterialAssets">删除选中素材</button><button class="ghost" @click="selectedMaterialAssetIds=[]">取消选择</button></section>
+        <section v-if="selectedMaterialAssetIds.length" class="material-draft-bar"><strong>已选 {{selectedMaterialAssetIds.length}} 张素材</strong><button class="primary" @click="openMaterialDraftDialog">创建商品草稿</button><button class="primary" @click="openMaterialBatchDraftDialog">组合创建草稿</button><button class="secondary" :disabled="materialSettingSaving" @click="openMaterialSetting('infringement')">设置侵权状态</button><button class="secondary" :disabled="materialSettingSaving || materialStylesLoading" @click="openMaterialSetting('style')">设置效果图分类</button><button class="negative" :disabled="materialSettingSaving" @click="deleteSelectedMaterialAssets">删除选中素材</button><button class="ghost" @click="selectedMaterialAssetIds=[]">取消选择</button></section>
         <section class="draft-table material-list refreshable-list" :aria-busy="materialListRefreshing">
-          <div class="thead material-thead"><label class="material-checkbox material-select-all"><input type="checkbox" :checked="allCurrentMaterialAssetsSelected" :indeterminate="someCurrentMaterialAssetsSelected" :disabled="!filteredMaterialAssets.some(asset=>asset.sku)" aria-label="全选本页可用素材" @change="toggleAllCurrentMaterialAssets"/><span>全选</span></label><span>缩略图</span><span>SKU</span><span>模板 / 风格</span><span>类型</span><span>是否侵权</span><span>创建时间</span><span>创建人</span></div>
+          <div class="thead material-thead"><label class="material-checkbox material-select-all"><input type="checkbox" :checked="allCurrentMaterialAssetsSelected" :indeterminate="someCurrentMaterialAssetsSelected" :disabled="!filteredMaterialAssets.some(asset=>asset.sku)" aria-label="全选本页可用素材" @change="toggleAllCurrentMaterialAssets"/><span>全选</span></label><span>缩略图</span><span>SKU</span><span>模板 / 效果图分类</span><span>类型</span><span>是否侵权</span><span>创建时间</span><span>创建人</span></div>
           <div v-for="asset in filteredMaterialAssets" :key="asset.id" class="trow material-trow" :class="{selected: selectedMaterialAssetIds.includes(asset.id)}"><label class="material-checkbox" :aria-label="`选择素材 ${asset.name}`"><input type="checkbox" :checked="selectedMaterialAssetIds.includes(asset.id)" :disabled="!asset.sku" @change="toggleMaterialAsset(asset.id)"/></label><button type="button" class="material-list-thumbnail" :title="asset.name" :aria-label="`预览素材 ${asset.name}`" @click="openImagePreview(asset.url, asset.name)"><img :src="imageUrl(asset.url)" :alt="asset.name"/></button><code :class="{error:!asset.sku}">{{asset.sku || '无 SKU，请重新上传或领取'}}</code><span class="material-template-style"><span>{{asset.template_name || materialTemplateName(asset)}}</span><small class="material-style-badge" :class="{ungrouped:!asset.style_id}" :title="asset.style_name || '未分组'">{{asset.style_name || '未分组'}}</small></span><span class="material-type-cell"><i class="chip" :class="asset.source_type === 'ai_created' ? 'chip-accent' : 'blue'">{{materialSourceLabel(asset.source_type)}}</i><button v-if="asset.collection_source" type="button" class="material-detail-icon" title="素材采集来源" aria-label="素材采集来源" @click.stop="materialCollectionDetail=asset"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.5" r=".8" fill="currentColor" stroke="none"/></svg></button><small v-if="asset.source_task_id" class="material-source-task">任务 #{{asset.source_task_id}}</small></span><span><InfringementBadge :is-infringing="!!asset.is_infringing"/></span><span>{{new Date(asset.created_at).toLocaleString()}}</span><span>{{asset.created_by_name || '历史记录缺失'}}</span></div>
           <div v-if="!filteredMaterialAssets.length && !materialListRefreshing" class="empty">{{materialTotal ? '没有符合筛选条件的素材。' : '暂无素材。可上传本地图片，或在任务中心领取生成图片。'}}</div><footer v-if="materialTotal" class="draft-pagination"><span>共 {{materialTotal}} 条</span><label>每页 <select v-model.number="materialPageSize" :disabled="materialListRefreshing" @change="changeMaterialPageSize"><option v-for="size in materialPageSizeOptions" :key="size" :value="size">{{size}}</option></select> 条</label><button :disabled="materialListRefreshing || visibleMaterialPage===1" @click="changeMaterialPage(visibleMaterialPage-1)">上一页</button><span>第 {{visibleMaterialPage}} / {{materialPageCount}} 页</span><button :disabled="materialListRefreshing || visibleMaterialPage===materialPageCount" @click="changeMaterialPage(visibleMaterialPage+1)">下一页</button></footer>
           <div v-if="materialListRefreshing" class="list-refresh-overlay" role="status"><i></i><span>正在刷新列表…</span></div>
@@ -3918,7 +3943,7 @@ onUnmounted(() => {
       <form @submit.prevent="confirmMaterialSetting">
         <label v-if="materialSettingKind==='infringement'">侵权状态<select v-model="materialInfringementTarget" aria-label="侵权状态" :disabled="materialSettingSaving" @change="materialSettingError=''"><option :value="null" disabled>请选择侵权状态</option><option :value="true">侵权</option><option :value="false">不侵权</option></select></label>
         <template v-else>
-          <label>风格<select v-model="materialStyleTargetId" aria-label="风格" :disabled="materialSettingSaving || materialStylesLoading" @change="materialSettingError=''"><option v-for="option in materialSettingStyleOptions" :key="option.value ?? 'ungrouped'" :value="option.value">{{option.label}}</option></select></label>
+          <label>效果图分类<select v-model="materialStyleTargetId" aria-label="效果图分类" :disabled="materialSettingSaving || materialStylesLoading" @change="materialSettingError=''"><option v-for="option in materialSettingStyleOptions" :key="option.value ?? 'ungrouped'" :value="option.value">{{option.label}}</option></select></label>
           <p v-if="!materialSettingTemplateId" class="material-setting-hint">所选素材跨模板，仅支持设为未分组。</p>
         </template>
         <p v-if="materialSettingError" class="error modal-error" role="alert">{{materialSettingError}}</p>
@@ -3927,7 +3952,7 @@ onUnmounted(() => {
     </section>
   </div>
   <div v-if="materialCollectionDetail" class="modal-backdrop" @click.self="materialCollectionDetail=null"><section v-dialog-focus="{close:()=>{materialCollectionDetail=null}}" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="collection-detail-title"><h2 id="collection-detail-title">素材采集来源</h2><p>来源公司：{{materialCollectionDetail.collection_source.source_company_name}}</p><p>来源库：{{materialCollectionDetail.collection_source.source_library==='material'?'素材库':'产品库'}}</p><p>原 SKU：{{materialCollectionDetail.collection_source.source_sku || '无 SKU'}}</p><p>采集时间：{{new Date(materialCollectionDetail.collection_source.collected_at).toLocaleString()}}</p><p>本公司 SKU：{{materialCollectionDetail.sku}}</p></section></div>
-  <div v-if="showMaterialImportDialog" class="modal-backdrop" @click.self="!materialImportSaving && (showMaterialImportDialog=false)"><section class="modal-card material-draft-dialog claim-materials-dialog material-import-dialog" @scroll.capture="materialHoverPreview=null" role="dialog" aria-modal="true" aria-labelledby="material-import-title"><button class="modal-close" :disabled="materialImportSaving" aria-label="关闭导入弹窗" @click="showMaterialImportDialog=false">×</button><h2 id="material-import-title">导入素材</h2><p>新链接默认选中；勾选已存在的链接表示仍创建新素材和新 SKU，图片共用已保存文件。</p><label>产品模板<TemplateSelect v-model="materialImportTemplateId" :disabled="materialImportSaving" @change="materialImportError=''" :templates="templates"/></label><div class="material-import-toolbar"><button class="secondary" :disabled="materialImportSaving" @click="materialImportItems.forEach(item => item.selected=true)">全选</button><button class="secondary" :disabled="materialImportSaving" @click="materialImportItems.forEach(item => item.selected=false)">取消全选</button><InfringementActions :disabled="!materialImportSelectedCount || materialImportSaving" @set="setImportInfringement"/></div><div class="material-style-actions"><StyleSelect v-model="importStyleTargetId" :styles="materialStyles" :template-id="materialImportTemplateId" :disabled="materialImportSaving || materialStylesLoading"/><button type="button" class="secondary" :disabled="!materialImportSelectedCount || !materialImportTemplateId || materialStylesLoading || materialImportSaving" @click="applySelectedStyle(materialImportItems,importStyleTargetId)">应用到选中图片</button></div><strong class="material-import-count">共 {{materialImportItems.length}} 张 · 已选 {{materialImportSelectedCount}} 张</strong><div class="material-pending-head" aria-hidden="true"><span></span><span>图片</span><span>图片链接</span><span>风格</span><span>侵权状态</span></div><ul class="material-pending-list" aria-label="待导入图片">
+  <div v-if="showMaterialImportDialog" class="modal-backdrop" @click.self="!materialImportSaving && (showMaterialImportDialog=false)"><section class="modal-card material-draft-dialog claim-materials-dialog material-import-dialog" @scroll.capture="materialHoverPreview=null" role="dialog" aria-modal="true" aria-labelledby="material-import-title"><button class="modal-close" :disabled="materialImportSaving" aria-label="关闭导入弹窗" @click="showMaterialImportDialog=false">×</button><h2 id="material-import-title">导入素材</h2><p>新链接默认选中；勾选已存在的链接表示仍创建新素材和新 SKU，图片共用已保存文件。</p><label>产品模板<TemplateSelect v-model="materialImportTemplateId" :disabled="materialImportSaving" @change="materialImportError=''" :templates="templates"/></label><div class="material-import-toolbar"><button class="secondary" :disabled="materialImportSaving" @click="materialImportItems.forEach(item => item.selected=true)">全选</button><button class="secondary" :disabled="materialImportSaving" @click="materialImportItems.forEach(item => item.selected=false)">取消全选</button><InfringementActions :disabled="!materialImportSelectedCount || materialImportSaving" @set="setImportInfringement"/></div><div class="material-style-actions"><StyleSelect v-model="importStyleTargetId" :styles="materialStyles" :template-id="materialImportTemplateId" :disabled="materialImportSaving || materialStylesLoading"/><button type="button" class="secondary" :disabled="!materialImportSelectedCount || !materialImportTemplateId || materialStylesLoading || materialImportSaving" @click="applySelectedStyle(materialImportItems,importStyleTargetId)">应用到选中图片</button></div><strong class="material-import-count">共 {{materialImportItems.length}} 张 · 已选 {{materialImportSelectedCount}} 张</strong><div class="material-pending-head" aria-hidden="true"><span></span><span>图片</span><span>图片链接</span><span>效果图分类</span><span>侵权状态</span></div><ul class="material-pending-list" aria-label="待导入图片">
     <li v-for="item in materialImportItems" :key="item.url" class="material-pending-row" :class="{selected:item.selected}">
       <input v-model="item.selected" type="checkbox" :disabled="materialImportSaving" :aria-label="`选择图片 ${item.url}`"/>
       <img v-if="!item.failed" :src="item.url" alt="待导入图片" loading="lazy" class="material-pending-thumbnail" tabindex="0" @pointerenter="showMaterialHoverPreview($event,item.url,'待导入图片')" @pointerleave="materialHoverPreview=null" @focus="showMaterialHoverPreview($event,item.url,'待导入图片')" @blur="materialHoverPreview=null" @error="item.failed=true;materialHoverPreview=null"/>
@@ -4123,7 +4148,7 @@ onUnmounted(() => {
             <label>产品模板 <b>*</b><TemplateSelect v-model="whiteImageForm.template_id" :disabled="Boolean(editingWhiteImage)" :templates="templates"/></label>
             <label>名称 <b>*</b><input v-model="whiteImageForm.name" maxlength="80" placeholder="例如：正面白底图"/></label>
             <label v-if="!editingWhiteImage">图片 <b>*</b><input type="file" accept="image/png,image/jpeg,image/webp" @change="onWhiteImageFileChange"/><small>JPG、PNG、WebP，最大 3MB</small></label>
-            <div v-else class="resource-readonly-image"><span>图片（仅预览）</span><img class="resource-image-preview" :src="imageUrl(editingWhiteImage.image_url)" :alt="editingWhiteImage.name"/><small>编辑时仅支持修改名称，风格名称同步更新。</small></div>
+            <div v-else class="resource-readonly-image"><span>图片（仅预览）</span><img class="resource-image-preview" :src="imageUrl(editingWhiteImage.image_url)" :alt="editingWhiteImage.name"/><small>编辑时仅支持修改名称，效果图分类名称同步更新。</small></div>
           </template>
           <template v-else>
             <label>产品模板 <b>*</b><TemplateSelect v-model="personalPromptForm.template_id" :disabled="Boolean(editingPersonalPrompt)" :templates="templates"/></label>
@@ -4521,10 +4546,10 @@ onUnmounted(() => {
     <section class="modal-card material-draft-dialog claim-materials-dialog material-upload-dialog" @scroll.capture="materialHoverPreview=null" role="dialog" aria-modal="true" aria-labelledby="material-upload-title">
       <button class="modal-close" @click="showMaterialUploadDialog=false">×</button><h2 id="material-upload-title">上传本地素材</h2>
       <p>共 {{pendingMaterialUploadFiles.length}} 张图片，默认不侵权，可逐张或批量修改。</p>
-      <p>风格按模板共享，勾选图片后可批量应用；没有风格时请先在创作资源中新增白底图。</p><label>产品模板<TemplateSelect v-model="materialUploadTemplateId" :templates="templates"/></label>
+      <p>效果图分类按模板共享，勾选图片后可批量应用；没有效果图分类时请先在创作资源中新增白底图。</p><label>产品模板<TemplateSelect v-model="materialUploadTemplateId" :templates="templates"/></label>
       <div class="material-import-toolbar"><button type="button" class="secondary" @click="pendingMaterialUploadFiles.forEach(item=>item.selected=true)">全选</button><button type="button" class="secondary" @click="pendingMaterialUploadFiles.forEach(item=>item.selected=false)">取消全选</button><InfringementActions :disabled="!pendingMaterialUploadFiles.some(item=>item.selected)" @set="setUploadInfringement"/></div>
       <div class="material-style-actions"><StyleSelect v-model="uploadStyleTargetId" :styles="materialStyles" :template-id="materialUploadTemplateId" :disabled="materialStylesLoading"/><button type="button" class="secondary" :disabled="!pendingMaterialUploadFiles.some(item=>item.selected) || !materialUploadTemplateId || materialStylesLoading" @click="applySelectedStyle(pendingMaterialUploadFiles,uploadStyleTargetId)">应用到选中图片</button></div>
-      <div class="material-pending-head" aria-hidden="true"><span></span><span>图片</span><span>文件名</span><span>风格</span><span>侵权状态</span></div><ul class="material-pending-list" aria-label="待上传图片">
+      <div class="material-pending-head" aria-hidden="true"><span></span><span>图片</span><span>文件名</span><span>效果图分类</span><span>侵权状态</span></div><ul class="material-pending-list" aria-label="待上传图片">
         <li v-for="(item,index) in pendingMaterialUploadFiles" :key="index" class="material-pending-row" :class="{selected:item.selected}">
           <input v-model="item.selected" type="checkbox" :aria-label="`选择图片 ${item.file.name}`"/>
           <img :src="item.preview" :alt="item.file.name" class="material-pending-thumbnail" tabindex="0" @pointerenter="showMaterialHoverPreview($event,item.preview,item.file.name)" @pointerleave="materialHoverPreview=null" @focus="showMaterialHoverPreview($event,item.preview,item.file.name)" @blur="materialHoverPreview=null"/>
@@ -4547,11 +4572,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.supply-user-header { gap:12px; }
-.supply-user-header h1 { white-space:nowrap; }
+.account-header { gap:12px; }
+.account-header h1 { white-space:nowrap; }
 @media (max-width:560px) {
-  .content header.supply-user-header { gap:8px; padding-inline:12px; }
-  .supply-user-header h1 { font-size:18px; }
+  .content header.account-header { gap:8px; padding-inline:12px; }
+  .account-header h1 { font-size:18px; }
 }
 .sku-task-table .task-list-grid {
   grid-template-columns:.42fr .55fr .75fr .8fr .95fr 1.2fr 1.1fr .75fr minmax(0,1.35fr) 1.05fr .75fr minmax(0,1.3fr) 1.65fr;
