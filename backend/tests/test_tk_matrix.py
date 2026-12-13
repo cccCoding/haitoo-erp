@@ -2558,7 +2558,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(self.ar("POST", path, json=credentials).json(), ready.json())
             self.assertEqual(job_columns, [
                 {"id", "state", "progress", "error"},
-                {"template_id", "output_sha256", "output_size", "output_expires_at", "template_name", "link_count"},
+                {"template_id", "output_sha256", "output_size", "output_expires_at", "output_key", "output_deleted_at", "template_name", "link_count"},
             ] * 2)
             self.assertEqual(run_columns, [{"id", "owner_id", "stop_requested"}, {"company_id", "tasks"}] * 4)
         finally:
@@ -2633,12 +2633,154 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('POST',path,json={'action':'retry'}).status_code,410)
         with self.sessions.begin() as db:
             db.get(SupplyJob,job_id).output_expires_at = s.utcnow() + timedelta(days=1)
-        response=self.request('POST',path,json={'action':'retry'})
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()['items'][0]
+        self.assertTrue(detail['can_retry_listing'])
+        request={'action':'retry','revision':detail['listing_retry_revision']}
+        response=self.request('POST',path,json=request)
         self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.request('POST',path,json=request).status_code,409)
         with self.sessions() as db:
             row=db.get(MatrixItem,item)
             self.assertEqual(row.supply_job_id,job_id)
             self.assertEqual(db.get(HubUploadTask,row.upload_task_id).export_sha256,'a'*64)
+        with self.sessions.begin() as db:
+            db.get(SupplyJob,job_id).output_expires_at=s.utcnow()-timedelta(seconds=1)
+        run_path=f"/hub-v5/runs/{run['id']}"
+        _,fresh=self.claim(self.request('GET',run_path).json());self.bind(item,fresh)
+        base=f'/agent/items/{item}'
+        self.assertEqual(self.ar('POST',base+'/listing-preparations',json=fresh).status_code,410)
+        self.assertEqual(self.ar('POST',base+'/submission',json=fresh).status_code,409)
+        self.ar('POST',base+'/report',json={**fresh,'status':'failed'})
+        self.assertFalse(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
+        with self.sessions() as db:
+            self.assertEqual(db.query(SupplyJob).count(),1)
+
+    def test_listing_retry_recovers_completed_file_before_upload_record(self):
+        run,_=self.make_run(self.plan(listing=True));item,first=self.claim(run);self.bind(item,first)
+        base=f'/agent/items/{item}'
+        self.ar('POST',base+'/listing-preparations',json=first)
+        with self.sessions() as db:
+            job_id=self.finish_listing_fixture(db,item).id
+            row=db.get(MatrixItem,item)
+            self.assertIsNone(row.upload_task_id)
+            db.get(MatrixAttempt,row.attempt_id).lease_until=s.utcnow()-timedelta(seconds=1)
+            row.result={**row.result,'collection_retry_steps':['products']}
+            db.commit()
+        self.ar('GET','/agent/queue')
+        run_path=f"/hub-v5/runs/{run['id']}"
+        detail=self.request('GET',run_path).json()['items'][0]
+        self.assertEqual(detail['submission'],'not_started')
+        self.assertTrue(detail['can_retry_listing'])
+        request={'action':'retry','revision':detail['listing_retry_revision']}
+        retry_path=f'/hub-v5/run-items/{item}/resolve'
+        response=self.request('POST',retry_path,json=request)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertNotIn('collection_retry_steps',response.json()['result'])
+        self.assertFalse(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
+        _,second=self.claim(self.request('GET',run_path).json());self.bind(item,second)
+        self.assertEqual(self.ar('POST',base+'/submission',json=first).status_code,409)
+        ready=self.ar('POST',base+'/listing-preparations',json=second)
+        self.assertEqual(ready.status_code,200,ready.text)
+        self.assertEqual(ready.json()['sha256'],'a'*64)
+        with self.sessions() as db:
+            row=db.get(MatrixItem,item)
+            self.assertEqual(row.supply_job_id,job_id)
+            self.assertEqual(db.query(SupplyJob).count(),1)
+            self.assertEqual(db.query(MatrixAttempt).filter_by(item_id=item).count(),2)
+        self.ar('POST',base+'/report',json={**second,'status':'failed','message':'解析超时'})
+        self.assertEqual(self.request('POST',retry_path,json=request).status_code,409)
+
+    def test_listing_retry_reattaches_running_generation_or_requeues_known_pre_excel_failure(self):
+        run,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']));item,creds=self.claim(run)
+        self.bind(item,creds)
+        base=f'/agent/items/{item}'
+        run_path=f"/hub-v5/runs/{run['id']}"
+        retry_path=f'/hub-v5/run-items/{item}/resolve'
+        job_id=self.ar('POST',base+'/listing-preparations',json=creds).json()['job_id']
+        for requeue in (False,True):
+            with self.subTest(requeue=requeue):
+                if requeue:
+                    from asyncio import run as execute_job
+                    from app import supply_worker
+
+                    job,epoch,owner=supply_worker.claim_job(self.sessions)
+                    self.assertEqual(job,job_id)
+                    with patch('app.supply_worker.build_workbook',side_effect=RuntimeError('临时生成故障')):
+                        execute_job(supply_worker.run_job(job,epoch,owner,self.sessions))
+                    with self.sessions() as db:
+                        self.assertTrue(db.get(SupplyJob,job_id).progress['listing_generation_retryable'])
+                self.ar('POST',base+'/report',json={**creds,'status':'failed','message':'货盘中断'})
+                detail=self.request('GET',run_path).json()['items'][0]
+                self.assertTrue(detail['can_retry_listing'])
+                result=self.request('POST',retry_path,json={'action':'retry','revision':detail['listing_retry_revision']})
+                self.assertEqual(result.status_code,200,result.text)
+                _,creds=self.claim(self.request('GET',run_path).json());self.bind(item,creds)
+                prepared=self.ar('POST',base+'/listing-preparations',json=creds)
+                self.assertEqual(prepared.status_code,200,prepared.text)
+                if requeue:
+                    self.assertNotEqual(prepared.json()['job_id'],job_id)
+                else:
+                    self.assertEqual(prepared.json()['job_id'],job_id)
+
+    def test_permanently_unavailable_listing_file_disables_retry(self):
+        from app.supply_files import ExportMissingError
+        run,_=self.make_run(self.plan(listing=True));item,creds=self.claim(run);self.bind(item,creds)
+        base=f'/agent/items/{item}'
+        self.ar('POST',base+'/listing-preparations',json=creds)
+        with self.sessions() as db:
+            self.finish_listing_fixture(db,item)
+        self.ar('POST',base+'/listing-preparations',json=creds)
+        with patch('app.hub_v5.listing.read_supply_export',side_effect=ExportMissingError('missing')):
+            self.assertEqual(self.ar('POST',base+'/file',json=creds).status_code,410)
+        self.ar('POST',base+'/report',json={**creds,'status':'failed'})
+        detail=self.request('GET',f"/hub-v5/runs/{run['id']}").json()['items'][0]
+        self.assertFalse(detail['can_retry_listing'])
+        self.assertIn('原上品表格',detail['error'])
+        self.assertEqual(self.request('POST',f'/hub-v5/run-items/{item}/resolve',json={'action':'retry'}).status_code,410)
+
+    def test_listing_receipt_outcomes_close_retry(self):
+        for accepted in (0,6,10):
+            with self.subTest(accepted=accepted):
+                run,_=self.make_run(self.plan(listing=True,tasks=['listing.catalog']));item,creds=self.claim(run)
+                self.bind(item,creds)
+                base=f'/agent/items/{item}'
+                run_path=f"/hub-v5/runs/{run['id']}"
+                resolve=f'/hub-v5/run-items/{item}/resolve'
+                self.ar('POST',base+'/listing-preparations',json=creds)
+                with self.sessions() as db:
+                    self.finish_listing_fixture(db,item)
+                self.ar('POST',base+'/listing-preparations',json=creds)
+                self.assertEqual(self.ar('POST',base+'/submission',json=creds).status_code,200)
+                self.assertFalse(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
+                receipt=self.ar('POST',base+'/listing-result',json={**creds,'accepted_count':accepted,
+                    'imported_count':10,'receipt':'本批导入结果'})
+                self.assertEqual(receipt.status_code,200,receipt.text)
+                self.assertEqual(receipt.json()['status'],'confirmed' if accepted else 'rejected')
+                # 旧连接器会把全部拒绝的终态当作待处理上报。
+                report=self.ar('POST',base+'/report',json={**creds,'status':'succeeded' if accepted else 'awaiting_attention'})
+                self.assertEqual(report.status_code,200,report.text)
+                self.assertEqual(report.json()['status'],{0:'failed',6:'partial_success',10:'succeeded'}[accepted])
+                self.assertFalse(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
+                self.assertEqual(self.request('POST',resolve,json={'action':'retry'}).status_code,409)
+                info=self.request('GET',resolve.removesuffix('/resolve')+'/attention').json()
+                self.assertNotIn('continue',[action['action'] for action in info['actions']])
+
+    def test_duplicate_file_requires_review_before_retry(self):
+        run,_=self.make_run(self.plan(listing=True));item,creds=self.claim(run);self.bind(item,creds)
+        base=f'/agent/items/{item}'
+        run_path=f"/hub-v5/runs/{run['id']}"
+        self.ar('POST',base+'/listing-preparations',json=creds)
+        with self.sessions() as db:
+            self.finish_listing_fixture(db,item)
+        self.ar('POST',base+'/listing-preparations',json=creds)
+        report=self.ar('POST',base+'/report',json={**creds,'status':'failed','listing_issue':'duplicate_file'})
+        self.assertEqual(report.json()['submission'],'unknown')
+        self.assertFalse(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
+        attention=f'/hub-v5/run-items/{item}/attention'
+        revision=self.request('GET',attention).json()['revision']
+        response=self.request('POST',attention+'/resolve',json={'action':'not-executed','revision':revision})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertTrue(self.request('GET',run_path).json()['items'][0]['can_retry_listing'])
 
     def test_manual_resolution_does_not_require_evidence(self):
         run,_=self.make_run();item,creds=self.claim(run)
@@ -2729,8 +2871,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['status'],'partial_success')
         self.assertEqual(response.json()['result']['listing']['rejected'],[1])
-        self.assertEqual(response.json()['result']['listing']['receipt'],'人工核对确认提交')
-        self.assertEqual(response.json()['result']['listing']['accepted'], [0, *range(2, 10)])
+        self.assertEqual(response.json()['result']['listing']['receipt'],'部分明确受理，其余未知')
+        self.assertEqual(response.json()['result']['listing']['accepted'], [0])
+        self.assertTrue(response.json()['result']['listing']['details_unverified'])
 
     def test_admin_cannot_borrow_another_owner_strategy(self):
         strategy=self.create_strategy(uid=2)

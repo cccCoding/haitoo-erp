@@ -201,6 +201,7 @@ export function listingSummary(listing:any):string {
  if(!listing)return ''
  const accepted=listing.accepted_count ?? listing.accepted?.length ?? 0
  const total=listing.imported_count ?? ((listing.accepted?.length ?? 0)+(listing.rejected?.length ?? 0))
+ if(listing.details_unverified)return total?`已处理 · 已确认成功 ${accepted}、拒绝 ${total-accepted}`:'已处理 · 商品明细待核实'
  return `成功 ${accepted} / 导入 ${total}`
 }
 

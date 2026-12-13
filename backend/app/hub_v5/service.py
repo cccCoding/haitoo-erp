@@ -290,7 +290,7 @@ def operation_views(db, environment_ids, actor):
             for item, upload, collection, supply_state in rows:
                 view = views[item.environment_id].setdefault(name, {})
                 receipt = item.result.get("listing", {})
-                partial = bool(receipt.get("rejected")) or (
+                partial = bool(receipt.get("rejected") or receipt.get("details_unverified")) or (
                     receipt.get("accepted_count") is not None and receipt.get("imported_count") is not None
                     and receipt["accepted_count"] < receipt["imported_count"])
                 if historical:
@@ -661,7 +661,9 @@ def run_access(db, actor, identity, manage=False):
     return run
 
 
-def run_view(db, run, item_ids=None, *, frozen=None):
+def run_view(db, run, item_ids=None, *, frozen=None, actor=None):
+    from . import listing
+
     require_local_agent(db, run.agent_id)
     if frozen is None:
         frozen = run.frozen
@@ -681,6 +683,15 @@ def run_view(db, run, item_ids=None, *, frozen=None):
     views = []
     for item in items:
         view = item_view(item)
+        env = frozen_envs.get(item.environment_id, {})
+        tasks = frozen["config"]["tasks"]
+        if actor and listing.TASK in tasks:
+            denial, _ = listing.retry_status(db, item, run, actor, tasks, env)
+            view["can_retry_listing"] = denial is None
+            if denial is None:
+                view["listing_retry_revision"] = listing.retry_revision(item)
+            elif denial[0] == 410:
+                view["error"] = denial[1]
         attempt = current_attempts.get(item.attempt_id)
         progress = execution_events.get((item.attempt_id, "progress")) or execution_events.get((item.attempt_id, "claimed"))
         result = execution_events.get((item.attempt_id, "item.result"))
@@ -694,7 +705,6 @@ def run_view(db, run, item_ids=None, *, frozen=None):
             "ended_at": instant(result.created_at) if result and stopped and not not_started else None,
             "stop_stage": stop_stage if stopped else None,
         }
-        env = frozen_envs.get(item.environment_id, {})
         shop = shops.get(item.shop_id)
         view.update(environment_name=env.get("name"), container_code=env.get("container_code"), site=env.get('site'),
             shop_type=env.get('shop_type', 'cross_border'),
@@ -770,6 +780,8 @@ def has_saved_result(item):
 
 
 def collection_result(db, item, run, message):
+    from . import listing
+
     config = run.frozen["config"]
     pending = [step for step in config["collection_steps"] if not collection_step_done(item, step)]
     states = dict(item.result.get("collection_progress", {}))
@@ -777,10 +789,7 @@ def collection_result(db, item, run, message):
         if states.get(step, {}).get("status") == "running":
             states[step] = {"status": "failed", "error": message}
     item.result = {**item.result, "collection_progress": states}
-    listing_result = item.result.get("listing", {})
-    listing_done = "listing.catalog" not in config["tasks"] or (
-        item.submission == "confirmed" and not listing_result.get("rejected")
-        and (listing_result.get("accepted_count") is None or listing_result["accepted_count"] == listing_result.get("imported_count")))
+    listing_done = listing.TASK not in config["tasks"] or listing.succeeded(item)
     from . import flash_sales
     flash_done = not set(config["tasks"]) & {flash_sales.TASK, flash_sales.COLLECT_TASK} or (
         item.result.get("flash_sale", {}).get("complete") and not flash_sales.has_failures(db, item.id))
@@ -809,6 +818,8 @@ def export_result(item, tasks, status):
 
 
 def sweep(db, company_id=None):
+    from . import attention, flash_sales, listing
+
     query = select(MatrixItem.company_id, MatrixItem.id).join(MatrixAttempt, MatrixAttempt.id == MatrixItem.attempt_id).where(
         MatrixItem.status == "running", MatrixAttempt.lease_until <= utcnow())
     if company_id is not None: query = query.where(MatrixItem.company_id == company_id)
@@ -820,6 +831,26 @@ def sweep(db, company_id=None):
         if item.status != "running" or attempt.lease_until > utcnow(): continue
         run = db.get(MatrixRun, item.run_id)
         tasks = run.frozen["config"]["tasks"]
+        if (listing.TASK in tasks and item.submission not in {"request_sent", "unknown"}
+                and not flash_sales.has_unresolved(db, item.id)):
+            message = "连接器失联，已保存的文件和结果可继续使用"
+            if run.frozen["config"].get("collection_steps"):
+                item.status = item.stage = collection_result(db, item, run, message)
+            else:
+                attention.settle(db, item, run)
+            attempt.status = item.status
+            item.error = None if item.status == "succeeded" else message
+            if item.upload_task_id and item.submission == "not_started":
+                task = db.get(HubUploadTask, item.upload_task_id)
+                if task and task.status in {"queued", "running"}:
+                    if task.status == "running":
+                        hub.finish_attempt(db, task, "failed")
+                    task.status, task.stage, task.failure_reason = "failed", "connection_lost", message
+                    task.claim_token = task.lease_expires_at = None
+            release_guard(db, item)
+            event(db, item, "lease.expired", {"status": item.status, "message": item.error or "结果已保存"})
+            recompute(db, run)
+            continue
         if (run.frozen["config"].get("collection_steps")
                 and (not item.upload_task_id or item.submission == "confirmed")
                 and item.submission not in {"request_sent", "unknown"}):
@@ -1064,14 +1095,25 @@ def bind_identity(db, agent, item_id, payload):
 
 
 def report(db, agent, item_id, payload):
+    from . import flash_sales, listing
+
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     requested = payload.status
     tasks = run.frozen["config"]["tasks"]
+    if listing.TASK in tasks and item.submission == "not_started" and not item.result.get("collection_retry_steps"):
+        issue = payload.listing_issue
+        if not issue and "此文件已存在" in payload.message:
+            issue = "duplicate_file"  # 旧连接器尚未上报结构化原因。
+        if issue:
+            item.result = {**item.result, "listing_issue": issue}
+            if issue == "duplicate_file" and item.upload_task_id:
+                item.submission = "unknown"
+    if item.submission == "rejected" and requested in {"awaiting_attention", "succeeded"}:
+        requested = "partial_success" if has_saved_result(item) else "failed"
     requested = export_result(item, tasks, requested)
     collect_reports = item.result.get("collect_reports") is True
     if requested == "failed" and collect_reports and item.collection_status == "committed":
         requested = "partial_success"
-    from . import flash_sales
     if flash_sales.has_unresolved(db, item.id): requested = "awaiting_attention"
     if item.submission in {"request_sent", "unknown"}: requested = "awaiting_attention"
     explicit = run.frozen["config"].get("collection_steps")
@@ -1087,10 +1129,8 @@ def report(db, agent, item_id, payload):
             if not item.result.get("flash_sale", {}).get("complete"): fail("秒杀续期缺少完整扫描及完成回执")
             if flash_sales.has_failures(db, item.id):
                 requested = "partial_success" if (item.result["flash_sale"].get("succeeded",0)>0 or item.submission=="confirmed" or item.collection_status=="committed") else "failed"
-        if "listing.catalog" in tasks and item.submission != "confirmed": fail("上品缺少持久化确认")
-        if "listing.catalog" in tasks and item.result.get("listing", {}).get("rejected"): fail("部分商品被拒绝，不能报告全成功")
-        listing = item.result.get("listing", {})
-        if "listing.catalog" in tasks and listing.get("accepted_count") is not None and listing["accepted_count"] < listing.get("imported_count", 0):
+        if listing.TASK in tasks and item.submission != "confirmed": fail("上品缺少持久化确认")
+        if listing.TASK in tasks and not listing.succeeded(item):
             requested = "partial_success"
         if "shop.collect" in tasks and item.collection_status != "committed": fail("采集数据尚未提交")
         if "shop.collect" in tasks:
@@ -1099,7 +1139,13 @@ def report(db, agent, item_id, payload):
             if snap and snap.quality.get("optional_errors"): requested = "partial_success"
     if requested == "partial_success" and not has_saved_result(item):
         requested = "failed"
-    message=payload.message
+    message = payload.message
+    if item.result.get("listing_issue") == "file_unavailable":
+        message = listing.FILE_UNAVAILABLE
+    elif item.result.get("listing_issue") == "duplicate_file" and item.submission == "unknown":
+        message = "平台提示文件已存在，请核对原店铺的上传记录"
+    elif item.submission == "rejected" and payload.status == "awaiting_attention":
+        message = "平台拒绝本次导入的全部商品"
     if requested == "succeeded" and tasks in ([ORDERS_TASK], [SETTLEMENT_TASK], [REPORTS_TASK]):
         message = {ORDERS_TASK: "订单报表已保存", SETTLEMENT_TASK: "所有结算报表已保存",
                    REPORTS_TASK: "订单和结算报表已保存"}[tasks[0]]
@@ -1116,11 +1162,13 @@ def report(db, agent, item_id, payload):
     attempt.status = requested
     if item.upload_task_id:
         task = db.get(HubUploadTask, item.upload_task_id)
-        if task.status == "running":
-            task.status = "awaiting_attention" if requested == "awaiting_attention" else "failed"
+        if task and task.status in {"queued", "running"}:
+            upload_status = "awaiting_attention" if requested == "awaiting_attention" else "failed"
+            if task.status == "running":
+                hub.finish_attempt(db, task, upload_status)
+            task.status = upload_status
             task.stage, task.failure_reason = item.stage, item.error
             task.claim_token, task.lease_expires_at = None, None
-            hub.finish_attempt(db, task, task.status)
     if requested != "awaiting_attention": release_guard(db, item)
     event(db, item, "item.result", {"status": requested, "message": message, "stage": final_stage})
     recompute(db, run); db.commit()

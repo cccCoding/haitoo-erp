@@ -475,9 +475,9 @@ def _run_view_query(query):
     )
 
 
-def _run_view_from_row(db, row, item_ids=None):
+def _run_view_from_row(db, row, item_ids=None, *, actor=None):
     run, environments, operation_name, executor, tasks, collection_steps = row
-    return s.run_view(db, run, item_ids, frozen={
+    return s.run_view(db, run, item_ids, actor=actor, frozen={
         "environments": environments,
         "operation_name": operation_name,
         "executor": executor,
@@ -521,7 +521,7 @@ def run_detail(identity:int, item_id:int | None=Query(None,gt=0), include_flash_
     ))).one_or_none()
     s.require_run_access(db, actor, row[0] if row is not None else None)
     if item_id and not db.scalar(select(MatrixItem.id).where(MatrixItem.id==item_id,MatrixItem.run_id==identity)): s.fail("执行项不存在",404)
-    detail = _run_view_from_row(db, row, {item_id} if item_id else None)
+    detail = _run_view_from_row(db, row, {item_id} if item_id else None, actor=actor)
     if include_flash_results:
         from . import flash_sales
         return flash_sales.add_run_results(db, detail, actor.company_id, s.environment_query(db, actor).with_only_columns(MatrixEnvironment.id))
@@ -705,12 +705,12 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
     if payload.action=="confirm-submitted":
         if not item.upload_task_id:s.fail("没有可确认的上品文件")
         if item.submission not in {'request_sent','unknown'}:s.fail('仅结果未知的提交可以人工确认，明确未提交项不能改记成功')
-        has_rejections=listing.manual_confirmation(db,item,payload.evidence)
+        listing.manual_confirmation(item,payload.evidence)
         item.submission="confirmed"
         task=db.get(HubUploadTask,item.upload_task_id)
         task.status,task.stage,task.completed_at,task.claim_token,task.lease_expires_at="completed","manually_confirmed",s.utcnow(),None,None
         hub.finish_attempt(db,task,'completed')
-        item.status="succeeded" if not has_rejections and ("shop.collect" not in run.frozen["config"]["tasks"] or item.collection_status=="committed") else "partial_success"
+        item.status,item.stage="partial_success","partial_success"
     elif payload.action=="confirm-not-submitted":
         if not item.upload_task_id or item.submission not in {"request_sent","unknown"}:s.fail("仅结果未知的上品可以核对为未提交")
         if listing.has_accepted(item):
@@ -720,20 +720,20 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
         task.status,task.stage,task.completed_at,task.claim_token,task.lease_expires_at="cancelled","manually_not_submitted",s.utcnow(),None,None
         task.resolved_by,task.resolved_at=actor.id,s.utcnow()
         hub.finish_attempt(db,task,'cancelled')
-        item.status,item.stage,item.submission="cancelled","manually_not_submitted","not_started"
+        item.status,item.stage,item.submission="failed","manually_not_submitted","not_started"
+        if item.result.get("listing_issue") == "duplicate_file":
+            item.result = {key: value for key, value in item.result.items() if key != "listing_issue"}
         item.result={**item.result,"manual_not_submitted":payload.evidence}
+    elif payload.action=="retry" and listing.TASK in run.frozen["config"]["tasks"]:
+        listing.queue_retry(db, item, run, actor, payload.revision)
     elif payload.action in {"retry","retransmit"}:
         if run.frozen["config"].get("collection_steps"):
             s.fail("请在运行详情中重试采集步骤")
         if run.owner_id!=actor.id:s.fail("仅任务所有者可重新执行",403)
         if run.stop_requested:s.fail("该运行已停止，请创建新运行")
         permissions.require_tasks(db,actor,run.frozen["config"]["tasks"])
-        if payload.action=="retry" and item.submission=="confirmed":s.fail("上品已确认完成，禁止重新导入；可重传原采集包或新建纯采集运行")
-        if payload.action=="retry":listing.require_retryable_file(db, item)
-        if payload.action=="retry" and item.upload_task_id:
-            task=db.get(HubUploadTask,item.upload_task_id);hub.require_file(task)
-            listing.reset_for_retry(item)
-            task.status,task.stage,task.claim_token,task.lease_expires_at="queued","queued",None,None
+        if payload.action=="retry" and (item.submission!="not_started" or item.upload_task_id):
+            s.fail("当前执行项不能重试")
         if payload.action=="retransmit":
             if not db.scalar(select(MatrixCollection.id).where(MatrixCollection.item_id==identity)):s.fail("没有持久化采集包")
             item.result={**item.result,"retransmit_only":True}

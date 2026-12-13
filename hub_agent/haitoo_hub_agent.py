@@ -30,7 +30,7 @@ import keyring
 from hubstudio import HubstudioClient, seller_url
 from connector import ConnectorServer, ERPRequestError
 from runtime_settings import validate_erp_url, debug_scope, connector_port
-from matrix_runtime import MatrixRuntime
+from matrix_runtime import DuplicateUploadError, MatrixRuntime
 from error_diagnostics import execution_error, response_detail
 from playwright.async_api import async_playwright, expect, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 
@@ -216,10 +216,6 @@ IMPORT_RECEIPT_PATTERN = re.compile(
     r'|(\d+(?:,\d{3})*)\s*[款个件](?:商品)?\s*导入成功)\s*[！!。.]?\s*$')
 
 
-class DuplicateUploadError(RuntimeError):
-    pass
-
-
 class ImportDataError(RuntimeError):
     pass
 
@@ -270,7 +266,7 @@ async def check_import_data_error(page, expected_count=None, allowed_error_count
                             if expected_count is not None and 0 < invalid < expected_count:continue
                             if allowed_error_count is not None and invalid == allowed_error_count:continue
                             # 提交前的报错数可能仍显示。提交后新增的失败计入导入结果。
-                            if import_total is not None and (allowed_error_count or 0) < invalid < import_total:
+                            if import_total is not None and (allowed_error_count or 0) < invalid <= import_total:
                                 partial_error_counts.add(invalid)
                                 continue
                         elif import_total is not None:
@@ -794,7 +790,7 @@ async def upload_and_import(debug_port: int, xlsx_path: Path, before_import=None
                     raise RuntimeError(f"平台导入回执数量冲突（{sorted(counts)}），预期 {expected_count} 个商品，请人工核对")
                 accepted, text = next(iter(counts.items()))
                 await progress(on_progress, 'listing_receipt', f'导入回执核对：预期 {expected_count} 个商品，平台确认 {accepted} 个商品')
-                if accepted != ready_count:
+                if accepted and accepted != ready_count:
                     raise RuntimeError(f"平台受理数量不一致：准备就绪 {ready_count} 个商品，实际 {accepted} 个商品，请人工核对部分提交")
                 if accepted < expected_count:
                     # 平台仅返回数量，不能据此推断成功商品的文件行号。

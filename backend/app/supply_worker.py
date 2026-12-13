@@ -316,6 +316,7 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
     dead = asyncio.Event()
     title_semaphore = asyncio.Semaphore(settings.supply_title_concurrency)
     uploaded_key = None
+    workbook_built = False
 
     def save(change, stage=None):
         if dead.is_set():
@@ -388,9 +389,11 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 category=strategy["category_name"], cod=strategy["cod"], attributes=strategy["attributes"],
                 products=products, template_bytes=bytes(category_blob), template_type=data["catalog_type"],
                 shipping_insurance=strategy.get("shipping_insurance"))
+            workbook_built = True
             mutate(job_id, epoch, owner, lambda db, job: setattr(job, "export_blob", content), session_factory)
         else:
             content = data["export_blob"]
+            workbook_built = True
 
         def upload_budget(db, job):
             if job.upload_attempts >= 4:
@@ -453,10 +456,15 @@ async def run_job(job_id, epoch, owner, session_factory=SessionLocal):
                 job.error = str(exc)[:500]
             else:
                 job.error = "生成失败，请联系管理员或重新提交"
+            recoverable = (exc.status_code >= 500 if isinstance(exc, HTTPException) else not isinstance(exc, ValueError))
+            if recoverable and not workbook_built and db.scalar(select(SupplyJob.id).where(
+                    SupplyJob.id == job.id, SupplyJob.snapshot["matrix_profile"].as_string().is_not(None),
+                    SupplyJob.export_blob.is_(None), SupplyJob.output_key.is_(None))):
+                job.progress = {**job.progress, "listing_generation_retryable": True}
             clear_title_profile(job)
             job.lease_owner, job.lease_expires_at, job.export_blob = None, None, None
         with suppress(LostLease):
-            mutate(job_id, epoch, owner, fail, session_factory)
+            mutate(job_id, epoch, owner, fail, session_factory, columns=(SupplyJob.progress,))
     finally:
         beat.cancel()
         with suppress(asyncio.CancelledError):

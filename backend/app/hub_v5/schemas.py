@@ -288,7 +288,7 @@ class EnvironmentTargetInput(AttemptInput):
 
 
 class ListingReceipt(Input):
-    accepted_count: int | None = Field(default=None, strict=True, gt=0, le=50)
+    accepted_count: int | None = Field(default=None, strict=True, ge=0, le=50)
     imported_count: int | None = Field(default=None, strict=True, gt=0, le=50)
     accepted: list[int] = Field(default_factory=list, max_length=50)
     rejected: list[int] = Field(default_factory=list, max_length=50)
@@ -302,6 +302,7 @@ class ListingResult(AttemptInput, ListingReceipt):
 class Report(AttemptInput):
     status: Literal["succeeded", "partial_success", "failed", "cancelled", "awaiting_attention"]
     message: str = Field(default="", max_length=500)
+    listing_issue: Literal["duplicate_file", "file_unavailable"] | None = None
 
 
 class CollectionStepUpdate(AttemptInput):
@@ -318,6 +319,7 @@ class CollectionRetry(Input):
 class Resolve(Input):
     action: Literal["confirm-submitted", "confirm-not-submitted", "retry", "retransmit", "cancel"]
     evidence: str = Field(default="", max_length=1000)
+    revision: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class CollectionHeader(Input):
@@ -512,3 +514,4 @@ class AttentionReport(AttemptInput):
     local_collection: bool = False
     listing_receipt: ListingReceipt | None = None
     file_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    listing_attempt_id: int | None = Field(default=None, gt=0)

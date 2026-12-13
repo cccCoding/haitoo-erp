@@ -759,13 +759,16 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         page = MagicMock()
         errors = AsyncMock()
         page.get_by_text.return_value = errors
-        for counts in ([9], [40], [41], [11, 12]):
+        for counts in ([9], [41], [11, 12]):
             matches = [AsyncMock(**{'inner_text.return_value': f'{count} 款商品存在错误'}) for count in counts]
             errors.count.return_value = len(matches)
             errors.inner_text.return_value = f'{counts[0]} 款商品存在错误'
             errors.nth = MagicMock(side_effect=matches.__getitem__)
             with self.subTest(counts=counts), self.assertRaises(self.agent.ImportDataError):
                 await self.agent.check_import_data_error(page, allowed_error_count=10, import_total=40)
+        errors.count.return_value = 1
+        errors.inner_text.return_value = '40 款商品存在错误'
+        self.assertEqual(await self.agent.check_import_data_error(page, allowed_error_count=10, import_total=40), 40)
 
     async def test_stopped_matrix_upload_never_selects_file(self):
         _,_,file_input,page=self.controls()

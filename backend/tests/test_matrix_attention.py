@@ -296,6 +296,7 @@ class AttentionChecksTests(FlashSaleTests):
         path=f"/agent/attention-checks/{info['check_id']}/report"
         self.assertEqual(self.ar('POST',path,json=body).status_code,409)
         body['file_sha256']='a'*64
+        self.assertEqual(self.ar('POST',path,json={**body,'listing_attempt_id':999}).status_code,409)
         r=self.ar('POST',path,json=body)
         self.assertEqual(r.status_code,200,r.text)
         with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).submission,'confirmed')

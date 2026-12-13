@@ -44,7 +44,7 @@ async function save(){
   const {data}=await api.post(`${path()}/resolve`,{renewal_id:props.renewalId,revision:selected.revision,action:selected.action},auth())
   if(disposed)return
   info.value=data;choice.value=null;manual.value=false;emit('changed')
-  if(selected.action==='continue'||selected.action==='end')emit('close')
+  if(selected.action==='continue'||selected.action==='end'||(selected.action==='not-executed'&&!props.renewalId))emit('close')
  }catch(e){handle(e);await refresh()}finally{busy.value=false}
 }
 function consequence(action:string){return ({completed:'将记录为人工确认完成，系统不会再次提交或发布。','not-executed':'将登记为尚未执行。请核实平台结果，后续可单独选择继续执行。',terminated:'将保留旧活动已结束的记录，继续前检查是否已有新活动。',continue:'将继续尚未完成的步骤，已完成步骤会跳过。',end:'将结束后续执行，已完成的平台操作会保留。'} as Record<string,string>)[action]}

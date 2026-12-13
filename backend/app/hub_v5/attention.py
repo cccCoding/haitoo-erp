@@ -126,8 +126,17 @@ def context(db, actor, item, run, row):
         checked = usable and state == 'completed' and result.get('outcome') not in {'unknown', 'waiting_login'}
         manually_checked = decision.get('action') in {'not-executed', 'terminated'} and not (usable and state == 'completed' and result.get('outcome') in {'unknown', 'waiting_login'})
         if row and not unstarted and any(r.stage in UNCONFIRMED_FLASH for r in flash.rows(db, item.id)): can_continue = False
-        if can_continue and (unstarted or checked or manually_checked) and not (listing.has_accepted(item) and item.submission != 'confirmed'):
-            actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission == 'confirmed' else '继续执行'})
+        tasks = run.frozen['config']['tasks']
+        if not row and listing.TASK in tasks:
+            if item.submission in listing.FINAL_SUBMISSIONS:
+                can_continue = can_continue and (
+                    'shop.collect' in tasks and not collection_done(item, run)
+                    or bool(set(tasks) & {flash.TASK, flash.COLLECT_TASK}) and not item.result.get('flash_sale', {}).get('complete'))
+            elif can_continue:
+                denial, _ = listing.retry_status(db, item, run, actor, tasks, target_env)
+                can_continue = denial is None
+        if can_continue and (unstarted or checked or manually_checked) and not (listing.has_accepted(item) and item.submission not in listing.FINAL_SUBMISSIONS):
+            actions.append({'action': 'continue', 'label': '继续剩余步骤' if row and row.terminated or item.submission in listing.FINAL_SUBMISSIONS else '继续执行'})
         if safe: actions.append({'action': 'end', 'label': '取消' if unstarted else '结束后续执行' if row and row.terminated or item.submission == 'confirmed' else '结束任务'})
     manual = []
     # 人工确认可以在只读检查期间保存，decide 会在同一事务中使检查失效。
@@ -138,7 +147,7 @@ def context(db, actor, item, run, row):
                 if not row.terminated: manual.append({'action': 'not-executed', 'label': '尚未执行'})
                 manual.append({'action': 'terminated', 'label': '旧活动已结束，尚未创建新活动'})
         elif item.upload_task_id and item.submission in {'request_sent', 'unknown'}:
-            manual = [{'action': 'completed', 'label': '已提交'}]
+            manual = [{'action': 'completed', 'label': '平台已处理'}]
             if not listing.has_accepted(item):
                 manual.append({'action': 'not-executed', 'label': '确认未提交'})
     return {'revision': version, 'state': state, 'check_id': check.id if usable else None,
@@ -250,6 +259,15 @@ def remember(db, item, row, action, source, actor_id):
     s.event(db, item, 'attention.resolved', {'renewal_id': row.id if row else None, **choice})
 
 
+def collection_done(item, run):
+    steps = run.frozen['config'].get('collection_steps')
+    if steps:
+        return all(s.collection_step_done(item, step) for step in steps)
+    return (item.collection_status == 'committed' and (not item.result.get('collect_reports')
+            or item.result.get('report_skip_reason')
+            or item.result.get('order_sync') and item.result.get('settlement_sync', {}).get('complete')))
+
+
 def settle(db, item, run):
     tasks = run.frozen['config']['tasks']
     rows = flash.rows(db, item.id)
@@ -259,21 +277,21 @@ def settle(db, item, run):
                    'succeeded': sum(r.stage == 'published' for r in rows), 'failed': sum(r.stage in {'failed','cancelled'} for r in rows),
                    'awaiting_attention': sum(r.stage not in flash.TERMINAL for r in rows), 'skipped': sum(r.stage == 'skipped' for r in rows)}
         item.result = {**item.result, 'flash_sale': summary}
-    listing_done = 'listing.catalog' not in tasks or item.submission == 'confirmed'
+    listing_done = listing.TASK not in tasks or item.submission in listing.FINAL_SUBMISSIONS
     steps = run.frozen['config'].get('collection_steps')
     collect_done = all(s.collection_step_done(item, step) for step in steps) if steps else (
         'shop.collect' not in tasks or item.collection_status == 'committed')
     reports_done = not item.result.get('collect_reports') or (
         item.result.get('order_sync') and item.result.get('settlement_sync', {}).get('complete'))
     flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
-    rejected = bool(item.result.get('listing', {}).get('rejected'))
+    listing_failed = listing.TASK in tasks and not listing.succeeded(item)
     optional_errors = any(c.quality.get('optional_errors') for c in db.scalars(select(MatrixCollection).where(MatrixCollection.item_id == item.id, MatrixCollection.status == 'committed'))) if 'shop.collect' in tasks else False
     completed_any = s.has_saved_result(item) if steps else (
         item.submission == 'confirmed' or item.collection_status == 'committed' or any(r.stage == 'published' for r in rows))
     if waiting or item.submission in {'request_sent', 'unknown'}:
         item.status = 'awaiting_attention'
     elif listing_done and collect_done and flash_done and reports_done:
-        failures = rejected or flash.has_failures(db, item.id) or optional_errors
+        failures = listing_failed or flash.has_failures(db, item.id) or optional_errors
         item.status = ('partial_success' if completed_any else 'failed') if failures else 'succeeded'
         if rows and all(r.stage in {'cancelled', 'skipped'} for r in rows) and not completed_any: item.status = 'cancelled'
         item.error = None
@@ -302,11 +320,16 @@ def report(db, agent, identity, payload):
         if payload.listing_receipt:
             job = db.get(SupplyJob, item.supply_job_id)
             if not job or not payload.file_sha256 or job.output_sha256 != payload.file_sha256: s.fail('本机回执与原文件不一致')
+            original_attempt = item.result.get('listing_intent_attempt_id', item.attempt_id)
+            attempt = db.get(MatrixAttempt, original_attempt) if original_attempt else None
+            if (not attempt or attempt.id != item.attempt_id or (payload.listing_attempt_id != attempt.id
+                    and (payload.listing_attempt_id is not None or attempt.number != 1))):
+                s.fail('本机回执与原执行尝试不一致')
             listing.apply_receipt(db, item, payload.listing_receipt, commit=False)
-            outcome = 'checked' if item.submission in {'confirmed', 'rejected'} else 'unknown'
+            outcome = 'checked' if item.submission in listing.FINAL_SUBMISSIONS else 'unknown'
             payload.message = '已恢复原文件的持久化平台回执' if outcome == 'checked' else '原平台回执仍有未知商品，请人工确认'
         if outcome == 'completed' and item.submission != 'confirmed' and item.collection_status != 'committed': s.fail('缺少已持久化的业务回执')
-        if outcome == 'not-executed' and item.submission in {'request_sent', 'unknown', 'confirmed'}: s.fail('未知提交不能判为未执行')
+        if outcome == 'not-executed' and item.submission != 'not_started': s.fail('当前提交状态不能判为未执行')
         settle(db, item, run)
     check.status = 'completed'
     check.result = {'outcome': outcome, 'message': payload.message, 'local_collection': payload.local_collection, 'source': 'system'}
@@ -342,7 +365,7 @@ def decide(db, actor, item_id, payload):
         remember(db, item, row, action, 'manual', actor.id)
         settle(db, item, run)
     elif action == 'completed':
-        listing.manual_confirmation(db, item, '')
+        listing.manual_confirmation(item, '')
         item.submission = 'confirmed'
         task = db.get(HubUploadTask, item.upload_task_id)
         task.status, task.stage, task.completed_at = 'completed', 'manually_confirmed', s.utcnow()
@@ -353,6 +376,9 @@ def decide(db, actor, item_id, payload):
         settle(db, item, run)
     elif action == 'not-executed':
         item.submission = 'not_started'
+        item.status, item.stage, item.error = 'failed', 'manually_not_submitted', None
+        if item.result.get('listing_issue') == 'duplicate_file':
+            item.result = {key: value for key, value in item.result.items() if key != 'listing_issue'}
         task = db.get(HubUploadTask, item.upload_task_id)
         task.status, task.stage = 'failed', 'manually_not_submitted'
         task.claim_token = task.lease_expires_at = None
@@ -360,23 +386,18 @@ def decide(db, actor, item_id, payload):
         hub.finish_attempt(db, task, 'failed')
         remember(db, item, None, action, 'manual', actor.id)
         s.release_guard(db, item)
-    if action == 'continue':
+    tasks = run.frozen['config']['tasks']
+    if action == 'continue' and not row and listing.TASK in tasks and item.submission == 'not_started':
+        listing.queue_retry(db, item, run, actor, listing.retry_revision(item))
+    elif action == 'continue':
         if flash.has_unresolved(db, item.id) and any(r.stage in UNCONFIRMED_FLASH for r in flash.rows(db, item.id)): s.fail('请先处理同环境其他结果未知的活动')
-        if item.submission not in {'confirmed', 'request_sent', 'unknown'} and item.upload_task_id:
-            listing.require_retryable_file(db, item)
-            task = db.get(HubUploadTask, item.upload_task_id)
-            hub.require_file(task)
-            listing.reset_for_retry(item)
-            task.status, task.stage = 'queued', 'queued'
-            task.claim_token = task.lease_expires_at = None
         device = db.get(MatrixDevice, item.agent_id)
         executor = {'agent_version': device.version, 'plugin_version': device.update_state.get('plugin_version', 'builtin'),
                     'plugin_digest': device.update_state.get('plugin_digest', 'builtin')}
-        tasks = run.frozen['config']['tasks']
         flash_done = not set(tasks)&{flash.TASK, flash.COLLECT_TASK} or item.result.get('flash_sale', {}).get('complete', False)
         retransmit = (not run.frozen['config'].get('collection_steps') and local_collection and 'shop.collect' in tasks
             and item.collection_status != 'committed' and not row and flash_done
-            and ('listing.catalog' not in tasks or item.submission == 'confirmed'))
+            and (listing.TASK not in tasks or item.submission in listing.FINAL_SUBMISSIONS))
         item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor,
                        'attention_direct_resume': bool(row and flash.is_unstarted(item, row)), 'retransmit_only': retransmit}
         item.status, item.stage, item.error = 'queued', 'queued', None

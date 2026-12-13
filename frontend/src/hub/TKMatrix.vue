@@ -539,19 +539,26 @@ async function copyLogs(){
 }
 function resolveItem(item:any){error.value='';if(item.result?.flash_sale?.renewal_ids?.length&&!item.result?.flash_sale?.complete){flashItemId.value=item.id;return}resolution.value={item,action:''};dialog.value='resolve'}
 async function resolutionChanged(){await Promise.all([loadRows(),loadRuns()]);await viewer.load()}
-const collectionRetryError=ref('')
-watch(()=>run.value?.id,()=>{collectionRetryError.value=''})
-async function retryCollection(itemId?:number,step?:CollectionStep){
- if(busy.value||!run.value)return
+const retryError=ref('')
+watch(()=>run.value?.id,()=>{retryError.value=''})
+async function retryRun(path:string,payload:object){
+ if(busy.value)return
  busy.value=true
- collectionRetryError.value=''
+ retryError.value=''
  try{
-  await api.post(`/hub-v5/runs/${run.value.id}/collection-retry`,{item_id:itemId,step},auth())
+  await api.post(path,payload,auth())
   await resolutionChanged()
  }catch(e:any){
   if(e.response?.status===401)emit('unauthorized')
-  collectionRetryError.value=matrixRequestError(e)
+  retryError.value=matrixRequestError(e)
+  if([409,410].includes(e.response?.status))await viewer.load()
  }finally{busy.value=false}
+}
+function retryCollection(itemId?:number,step?:CollectionStep){
+ if(run.value)void retryRun(`/hub-v5/runs/${run.value.id}/collection-retry`,{item_id:itemId,step})
+}
+function retryListing(itemId:number,revision:string){
+ void retryRun(`/hub-v5/run-items/${itemId}/resolve`,{action:'retry',revision})
 }
 async function download(){await perform(async()=>{const {data}=await api.get('/hub-v5/exports',{...auth(),params:filterParams(appliedFilters.value),responseType:'blob'});const url=URL.createObjectURL(data);const a=document.createElement('a');a.href=url;a.download=`店铺数据-${new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Hong_Kong'})}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)})}
 const overrideSite=ref('keep'),overrideShopType=ref('keep'),overrideActivity=ref('keep')
@@ -734,7 +741,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   </template>
 </section>
 <MatrixRunHistory v-if="dialog==='history'&&access.enabled" :scope="historyScope" :heading="historyTask?'店铺续期记录':undefined" :runs="historyRuns" :total="historyTotal" :page="historyPage" :page-size="historySize" :loading="historyLoading" :error="historyError" :scroll-top="historyScroll" :busy="busy" :can-manage="canManageRun" :cancelling-item-id="historyCancellingItem" @cancel="cancelHistoryItem" @close="close" @refresh="loadHistory" @page="changeHistoryPage" @page-size="changeHistorySize" @scroll="historyScroll=$event" @open="(value,itemId)=>openRun(value,itemId,true)"/>
-<MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" :collection-retry-error="collectionRetryError" @retry-collection="retryCollection" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
+<MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" :retry-error="retryError" @retry-listing="retryListing" @retry-collection="retryCollection" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
 <template #resolution><MatrixAttentionPanel :install-uuid="readOnly?undefined:localIdentity" v-if="resolution.item" :key="resolution.item.id" :token="token" :item-id="resolution.item.id" @changed="resolutionChanged" @close="dialog='run';logs()" @unauthorized="emit('unauthorized')"/></template>
 </MatrixRunViewer>
 <div v-if="dialog&&!['run','resolve','history'].includes(dialog)&&access.enabled" class="modal-backdrop mx-backdrop" @click.self="dismiss"><section :key="dialog" v-dialog-focus="{close:dismiss,busy}" class="modal-card mx-dialog" :class="{'mx-dialog-devices':dialog==='devices','mx-dialog-override':dialog==='override','mx-dialog-manual':dialog==='manual','mx-dialog-editor':['operation','plan'].includes(dialog),'mx-dialog-preview':dialog==='preview'}" role="dialog" aria-modal="true" aria-labelledby="matrix-dialog-title"><div class="mx-summary"><h2 id="matrix-dialog-title">{{({devices:'设备管理',plan:editing?'编辑运营计划':'新建运营计划',deletePlan:'删除运营计划',operation:operationEditing?'编辑操作方案':'新建操作方案',deleteOperation:'删除操作方案',manual:'临时批量执行',preview:'执行预览',run:'运行详情',history:historyScope?'店铺运行记录':'全部运行记录',resolve:'人工核对',override:'批量设置站点/类型/活跃',releases:'签名升级与插件分发'} as any)[dialog]}}</h2><button :disabled="busy" aria-label="关闭弹窗" @click="dialog==='deletePlan'?dialog='plan':dialog==='deleteOperation'?dialog='operation':close()">关闭</button></div>

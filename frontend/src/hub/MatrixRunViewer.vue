@@ -4,8 +4,8 @@ import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus,shopTypeLabel,historyTaskName,
  collectionStepOptions,collectionStepResult,type CollectionStep} from './matrix'
 import FlashSaleResults from './FlashSaleResults.vue'
-const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;canResolve?:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean;collectionRetryError?:string}>()
-const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number];'retry-collection':[itemId?:number,step?:CollectionStep]}>()
+const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;canResolve?:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean;retryError?:string}>()
+const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number];'retry-collection':[itemId?:number,step?:CollectionStep];'retry-listing':[itemId:number,revision:string]}>()
 const items=computed(()=>props.run.items||[])
 const verification=computed(()=>verificationItems(props.run))
 const selectedItems=computed(()=>props.itemId===null?items.value:items.value.filter((item:any)=>item.id===props.itemId))
@@ -13,11 +13,17 @@ const finished=computed(()=>items.value.filter((item:any)=>['succeeded','partial
 const groups=computed(()=>groupRunEvents(props.events))
 const flashRenewal=computed(()=>props.run.tasks?.includes('promotion.flash_sale.renew'))
 const selectedSteps=computed(()=>collectionStepOptions.filter(step=>props.run.collection_steps?.includes(step.id)))
+const hasListing=computed(()=>props.run.tasks?.includes('listing.catalog'))
 const canRetryCollection=computed(()=>props.canManage&&!props.run.stop_requested&&selectedSteps.value.length>0)
 const canRetryAll=computed(()=>canRetryCollection.value&&props.itemId===null&&['failed','partial_success'].includes(props.run.status)
  && items.value.some((item:any)=>selectedSteps.value.some(step=>collectionStepResult(item,step.id).retryable)))
 function stepsFor(item:any){
  return selectedSteps.value.map(step=>({...step,...collectionStepResult(item,step.id)}))
+}
+function canResolveItem(item:any){
+ if(!(props.canResolve||props.canManage)||!['awaiting_attention','failed','partial_success'].includes(item.status))return false
+ return !hasListing.value||item.status==='awaiting_attention'||['request_sent','unknown'].includes(item.submission)||
+  (['confirmed','rejected'].includes(item.submission)&&props.run.tasks.includes('shop.collect')&&!selectedSteps.value.length)
 }
 const flashResultEvents=computed(()=>{
  const results=new Map<number,any>()
@@ -81,7 +87,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
   <main class="rv-main">
    <div class="rv-content-top"><label class="rv-mobile-select">执行环境<select :value="itemId??''" @change="emit('select',($event.target as HTMLSelectElement).value?Number(($event.target as HTMLSelectElement).value):null)"><option value="">全部环境</option><option v-for="item in items" :key="item.id" :value="item.id">{{item.environment_name||`环境 #${item.environment_id}`}} · {{label(itemDisplayStatus(item))}}</option></select></label><div class="rv-tabs" role="tablist" @keydown="tabKeys" aria-label="运行内容"><button id="run-overview-tab" role="tab" :tabindex="view==='overview'?0:-1" :aria-selected="view==='overview'" aria-controls="run-overview-panel" :class="{active:view==='overview'}" @click="emit('update:view','overview')">执行概览</button><button id="run-logs-tab" role="tab" :tabindex="view==='logs'?0:-1" :aria-selected="view==='logs'" aria-controls="run-logs-panel" :class="{active:view==='logs'}" @click="emit('update:view','logs')">步骤日志 <small>{{events.length}}</small></button></div><span class="rv-scope">{{scopeName}}</span></div>
    <div v-if="error" class="rv-error" role="alert"><span>{{error}}</span><button :disabled="loading" @click="emit('refresh')">重试</button></div>
-   <p v-if="collectionRetryError" class="rv-error" role="alert">{{collectionRetryError}}</p>
+   <p v-if="retryError" class="rv-error" role="alert">{{retryError}}</p>
    <div class="rv-scroll" :aria-busy="loading">
     <div v-if="loading&&!items.length" class="rv-empty">正在加载运行详情…</div>
     <section v-show="view==='overview'" id="run-overview-panel" role="tabpanel" aria-labelledby="run-overview-tab" class="rv-overview">
@@ -104,7 +110,11 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
       <div v-if="item.status!=='succeeded'&&item.error" class="rv-failure"><b>异常原因</b><p>{{item.error}}</p></div><p v-if="run.tasks?.includes('listing.catalog')&&item.result?.listing" class="rv-result-note">平台结果：{{listingSummary(item.result.listing)}}</p>
       <FlashSaleResults v-if="flashRenewal" :key="item.id" :results="item.flash_sale_results" :summary="item.result?.flash_sale"/>
       <button v-if="flashSalesAvailable!==false&&flashRenewal" @click="emit('flash-sales',item.id)">查看秒杀活动明细</button>
-      <footer class="rv-result-footer"><details class="rv-attempts"><summary>执行尝试 · {{item.attempts?.length||0}} 次</summary><p v-for="attempt in item.attempts" :key="attempt.id">第 {{attempt.number}} 次 · {{label(attempt.status)}} · {{time(attempt.started_at)}}</p><p v-if="!item.attempts?.length">尚未开始执行</p></details><div><button @click="steps(item)">查看步骤 →</button><button v-if="(canResolve||canManage)&&['awaiting_attention','failed','partial_success'].includes(item.status)" class="rv-primary" :disabled="busy" @click="emit('resolve',item)">处理问题</button></div></footer>
+      <footer class="rv-result-footer"><details class="rv-attempts"><summary>执行尝试 · {{item.attempts?.length||0}} 次</summary><p v-for="attempt in item.attempts" :key="attempt.id">第 {{attempt.number}} 次 · {{label(attempt.status)}} · {{time(attempt.started_at)}}</p><p v-if="!item.attempts?.length">尚未开始执行</p></details><div>
+        <button @click="steps(item)">查看步骤 →</button>
+        <button v-if="canManage&&item.can_retry_listing" class="rv-primary" :disabled="busy" @click="emit('retry-listing',item.id,item.listing_retry_revision)">重试</button>
+        <button v-else-if="canResolveItem(item)" class="rv-primary" :disabled="busy" @click="emit('resolve',item)">处理问题</button>
+      </div></footer>
      </article><p v-if="!selectedItems.length&&!loading&&!error" class="rv-empty">暂无执行环境</p>
     </section>
     <section v-show="view==='logs'" id="run-logs-panel" role="tabpanel" aria-labelledby="run-logs-tab" class="rv-logs">

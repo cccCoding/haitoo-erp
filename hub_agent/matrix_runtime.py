@@ -28,6 +28,11 @@ REPORTS_TASK = 'shop.reports.collect'
 COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
 COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'settlements': '结算单'}
 PRODUCTS_PER_PART = 100
+FINAL_SUBMISSIONS = {'confirmed', 'rejected'}
+
+
+class DuplicateUploadError(RuntimeError):
+    pass
 
 
 def digest(value):
@@ -423,7 +428,9 @@ class MatrixRuntime:
     async def execute(self):
         claim=self.claim;item=claim['item'];tasks=claim['tasks'];submitted=False
         listing_confirmed = 'listing.catalog' in tasks and item['submission'] == 'confirmed'
-        listing_pending = 'listing.catalog' in tasks and not listing_confirmed
+        listing_finalized = item.get('submission') in FINAL_SUBMISSIONS
+        listing_pending = 'listing.catalog' in tasks and not listing_finalized
+        listing_issue = None
         flash_completed = False
         collection_committed = item.get('collection_status') == 'committed'
         products_only = claim.get('config', {}).get('products_only') is True
@@ -526,7 +533,7 @@ class MatrixRuntime:
                         executor_name = 'renew_flash_sales' if flash_task == flash_sales.TASK else 'collect_flash_sales'
                         execute_flash = getattr(flash_adapter, executor_name)
                         builtin_flash = execute_flash is getattr(flash_sales, executor_name)
-                    adapter=self.adapter('listing.catalog',site,**profile_args) if 'listing.catalog' in tasks else None
+                    adapter=self.adapter('listing.catalog',site,**profile_args) if listing_pending else None
                     collector=self.adapter('shop.collect',site,**profile_args) if 'shop.collect' in tasks else None
                     credentials=self.credentials()
                     identity = None
@@ -559,7 +566,9 @@ class MatrixRuntime:
                         destination=self.root/'files'/file['filename'];destination.parent.mkdir(parents=True,exist_ok=True)
                         await self.progress('downloading_file','货盘文件已生成，正在下载固定文件')
                         await self.client.matrix_download(self.path('file'),self.credentials(),destination,file['size'])
-                        if hashlib.sha256(destination.read_bytes()).hexdigest()!=file['sha256']:raise RuntimeError('固定文件摘要不一致')
+                        if hashlib.sha256(destination.read_bytes()).hexdigest() != file['sha256']:
+                            listing_issue = 'file_unavailable'
+                            raise RuntimeError('固定文件摘要不一致')
                         await self.progress('file_verified',f"文件校验通过，预期 {file['expected_count']} 个商品组")
                         async def upload_ready():
                             await self.check_stop()
@@ -574,7 +583,8 @@ class MatrixRuntime:
                                 raise RuntimeError('当前页面不属于目标站点入口，尚未导入')
                             if adapter is tiktok:await upload_ready()
                             journal.pop('listing_receipt', None)
-                            journal.update(submission='intent_recorded', file_sha256=file['sha256'])
+                            journal.update(submission='intent_recorded', file_sha256=file['sha256'],
+                                           listing_attempt_id=claim.get('attempt_id'))
                             atomic(journal_path, journal)
                             await self.progress('submission_pending','目标环境已就绪，正在保存提交意图，准备向平台导入商品')
                             await self.client.post(self.path('submission'),json=self.credentials());submitted=True
@@ -590,7 +600,7 @@ class MatrixRuntime:
                             result=await self.upload(port,destination,before_import=before_import,account=account,on_progress=self.progress,
                                 expected_count=file['expected_count'],site=site,page=page)
                         count_receipt=(result and type(result.get('accepted_count')) is int
-                            and 0 < result['accepted_count'] <= file['expected_count']
+                            and 0 <= result['accepted_count'] <= file['expected_count']
                             and result.get('imported_count') == file['expected_count']
                             and not result.get('accepted') and not result.get('rejected'))
                         if not result or not count_receipt and set(result.get('accepted',[]))|set(result.get('rejected',[]))!=set(range(file['expected_count'])):raise RuntimeError('平台回执无法核对全部商品，提交结果未知')
@@ -598,11 +608,14 @@ class MatrixRuntime:
                         atomic(journal_path, journal)
                         response=await self.client.post(self.path('listing-result'),json={**self.credentials(),**result})
                         listing_confirmed=response['status']=='confirmed'
+                        listing_finalized = response['status'] in FINAL_SUBMISSIONS
+                        if not listing_finalized:
+                            raise RuntimeError('平台回执仍有未知商品，请核对本次导入结果')
+                        if response['status'] == 'rejected':
+                            raise RuntimeError('平台拒绝本次导入的全部商品')
                         if response.get('partial'):
-                            if not listing_confirmed or not count_receipt:
-                                raise RuntimeError('平台部分商品拒绝，请核对明细')
-                            accepted = result['accepted_count']
-                            rejected = result['imported_count'] - accepted
+                            accepted = result['accepted_count'] if count_receipt else len(result.get('accepted', []))
+                            rejected = file['expected_count'] - accepted
                             partial_listing = f'上品部分成功，成功 {accepted} 款、失败 {rejected} 款'
                     if selected_steps:
                         if set(selected_steps) & {'orders', 'settlements'}:
@@ -638,7 +651,7 @@ class MatrixRuntime:
                             raise RuntimeError(message)
                         flash_completed = True
                     if not selected_steps and 'shop.collect' in tasks and item.get('collection_status') != 'committed':
-                        if adapter is not None or flash_task:
+                        if listing_pending or flash_task:
                             await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)
                         collection_args = {**profile_args, 'products_only': True} if products_only else profile_args
                         package=await collector.collect(page,site,identity,self.check_stop,self.progress,**collection_args)
@@ -677,14 +690,19 @@ class MatrixRuntime:
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
             if not self.lost_lease:
-                if submitted and not listing_confirmed:
+                if isinstance(exc, DuplicateUploadError) and listing_pending and not submitted:
+                    listing_issue = 'duplicate_file'
+                if (submitted and not listing_finalized) or listing_issue == 'duplicate_file':
                     status = 'awaiting_attention'
                 elif listing_confirmed or collection_committed or flash_completed:
                     status = 'partial_success'
                 else:
                     status = 'cancelled' if isinstance(exc, asyncio.CancelledError) else 'failed'
                 message='已停止，请查看阶段和平台结果' if isinstance(exc,asyncio.CancelledError) else execution_error(exc)
-                try:await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
+                report = {**self.credentials(), 'status':status, 'message':message}
+                if listing_issue:
+                    report['listing_issue'] = listing_issue
+                try:await self.client.post(self.path('report'),json=report)
                 except Exception as report_exc:
                     logger.error('矩阵结果报告未送达 item=%s；原始结果=%s；报告错误=%s',item['id'],message,execution_error(report_exc))
             logger.warning('矩阵环境项结束 item=%s detail=%s',item['id'],execution_error(exc,1500))
@@ -739,7 +757,7 @@ class MatrixRuntime:
                         finally:
                             await page.close()
                 else:
-                    if item['submission'] == 'confirmed':
+                    if item['submission'] in FINAL_SUBMISSIONS:
                         report = {'outcome': 'checked', 'message': '已保存原上品回执，继续执行将跳过上品'}
                     elif item['submission'] in {'request_sent', 'unknown'}:
                         report = {'outcome': 'unknown', 'message': '缺少能确认本次导入的完整回执，请查看原环境平台结果后人工确认'}
@@ -748,6 +766,8 @@ class MatrixRuntime:
                     if journal.get('listing_receipt') and item['submission'] in {'request_sent','unknown'}:
                         report['listing_receipt'] = journal['listing_receipt']
                         report['file_sha256'] = journal.get('file_sha256')
+                        if journal.get('listing_attempt_id'):
+                            report['listing_attempt_id'] = journal['listing_attempt_id']
                     report['local_collection'] = bool(journal.get('collection'))
                     if report['local_collection']:
                         report['message'] += '；原设备已有固定采集包'

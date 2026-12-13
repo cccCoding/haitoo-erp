@@ -15,6 +15,10 @@ from .storage import ExportMissingError, StorageError, _export_configuration, _r
 _KEY_PATTERN = re.compile(r"supply-exports/company/[1-9][0-9]*/jobs/[1-9][0-9]*/[1-9][0-9]*/[a-f0-9]{32}\.xlsx\Z")
 
 
+class SupplyExportIntegrityError(StorageError):
+    pass
+
+
 def _location(key: str):
     if not isinstance(key, str) or not _KEY_PATTERN.fullmatch(key):
         raise StorageError("货盘任务文件路径不合法")
@@ -53,7 +57,7 @@ def upload_supply_export(company_id: int, job_id: int, epoch: int, filename: str
 def read_supply_export(key: str, expected_sha256: str, expected_size: int) -> bytes:
     client, bucket = _location(key)
     if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size <= 0 or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256 or ""):
-        raise StorageError("货盘任务文件校验信息不合法")
+        raise SupplyExportIntegrityError("货盘任务文件校验信息不合法")
     try:
         response = client.get_object(Bucket=bucket, Key=key)
         body = response["Body"]
@@ -68,7 +72,7 @@ def read_supply_export(key: str, expected_sha256: str, expected_size: int) -> by
     except Exception as exc:
         raise StorageError("读取货盘 Excel 失败，请稍后重试") from exc
     if len(content) != expected_size or hashlib.sha256(content).hexdigest() != expected_sha256:
-        raise StorageError("货盘 Excel 文件校验失败")
+        raise SupplyExportIntegrityError("货盘 Excel 文件校验失败")
     return content
 
 

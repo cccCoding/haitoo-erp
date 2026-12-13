@@ -549,7 +549,13 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_listing_retry_replaces_the_local_receipt(self):
         await self.check_builtin_listing(['listing.catalog', 'shop.collect'], retry=True)
 
-    async def check_builtin_listing(self,tasks,partial=False,retry=False):
+    async def test_listing_all_rejected_is_reported_as_finished_failure(self):
+        await self.check_builtin_listing(['listing.catalog'], rejected=True)
+
+    async def test_listing_intent_response_loss_aborts_import(self):
+        await self.check_builtin_listing(['listing.catalog'], intent_lost=True)
+
+    async def check_builtin_listing(self,tasks,partial=False,retry=False,*,rejected=False,intent_lost=False):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         from matrix_runtime import MatrixRuntime
@@ -561,11 +567,15 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             if path.endswith('/listing-preparations'):
                 return {'status':'ready','filename':'test.xlsx','size':len(content),
                     'sha256':hashlib.sha256(content).hexdigest(),'expected_count':10}
-            if path.endswith('/submission') and retry:
-                journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
-                self.assertNotIn('listing_receipt', journal)
-                self.assertIn('collection', journal)
-            if path.endswith('/listing-result'):return {'status':'confirmed','partial':partial}
+            if path.endswith('/submission'):
+                if intent_lost:
+                    raise TimeoutError('ERP 已保存提交意图，响应未送达')
+                if retry:
+                    journal = json.loads(runtime.journal().read_text(encoding='utf-8'))
+                    self.assertNotIn('listing_receipt', journal)
+                    self.assertEqual(journal['listing_attempt_id'], 42)
+                    self.assertIn('collection', journal)
+            if path.endswith('/listing-result'):return {'status':'rejected' if rejected else 'confirmed','partial':partial or rejected}
             if path.endswith('/flash-sales/scan'):return {'renewals':[]}
             if path.endswith('/flash-sales/complete'):return {'complete':True}
             return {}
@@ -592,14 +602,17 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             await kwargs['on_upload_ready']()
             await kwargs['before_import']()
             self.assertTrue(any(c.args[0].endswith('/submission') for c in client.post.await_args_list))
+            if rejected:
+                return {'accepted_count':0,'imported_count':10,'receipt':'平台拒绝全部商品'}
             return {'accepted_count':6,'imported_count':10,'receipt':'成功导入6款商品'} if partial else {'accepted':list(range(10)),'rejected':[],'receipt':'成功导入10款商品'}
         with tempfile.TemporaryDirectory() as temp:
             host=SimpleNamespace(config={},state={},client=client,current_claim=None)
             runtime=MatrixRuntime(host,temp,lambda c:None,AsyncMock(side_effect=upload))
-            runtime.claim={'item':{'id':1,'result':{},'submission':'not_started'},'claim_token':'a'*32,'fencing':1,
+            runtime.claim={'item':{'id':1,'result':{},'submission':'not_started'},'attempt_id':42,'claim_token':'a'*32,'fencing':1,
                 'tasks':tasks,'environment':{'id':7,'site':'MY','name':'测试环境','container_code':'env-7'}}
             if retry:
                 atomic(runtime.journal(), {'file_sha256': hashlib.sha256(content).hexdigest(),
+                    'listing_attempt_id': 41,
                     'listing_receipt': {'accepted': [], 'rejected': list(range(10)), 'receipt': '上一轮全部拒绝'},
                     'collection': {'products': []}})
             runtime.progress=AsyncMock();runtime.check_stop=AsyncMock();runtime.upload_collection=AsyncMock()
@@ -617,8 +630,18 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             else:
                 open_page.assert_not_awaited();collect.assert_not_awaited()
             hub.bound_account.assert_not_awaited()
-            runtime.upload.assert_awaited_once();page.close.assert_awaited_once()
+            runtime.upload.assert_awaited_once()
             report = client.post.await_args_list[-1].kwargs['json']
+            if intent_lost:
+                self.assertFalse(any(call.args[0].endswith('/listing-result') for call in client.post.await_args_list))
+                self.assertNotIn('listing_receipt', json.loads(runtime.journal().read_text(encoding='utf-8')))
+                self.assertEqual(report['status'], 'failed')
+                return
+            if rejected:
+                self.assertEqual(report['status'], 'failed')
+                self.assertEqual(json.loads(runtime.journal().read_text(encoding='utf-8'))['listing_receipt']['accepted_count'], 0)
+                return
+            page.close.assert_awaited_once()
             self.assertEqual(report['status'], 'partial_success' if partial else 'succeeded')
             if partial:
                 self.assertIn('成功 6 款、失败 4 款', report['message'])

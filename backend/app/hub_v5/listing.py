@@ -1,12 +1,18 @@
 """矩阵货盘入队、固定文件与平台回执。"""
 from datetime import timedelta
-from sqlalchemy import inspect, select
-from ..models import SupplyJob, SupplyAgent, User, Company, Role, HubUploadTask, HubUploadAttempt
+from sqlalchemy import func, inspect, select
+from .. import hub
+from ..models import SupplyJob, SupplyAgent, User, Company, Role, HubAgent, HubUploadTask, HubUploadAttempt
 from ..supply_common import ACTIVE_STATES, digest, user_can_run
-from ..supply_files import read_supply_export
+from ..supply_files import ExportMissingError, SupplyExportIntegrityError, read_supply_export
 from . import permissions
-from .models import MatrixItem, MatrixRun, MatrixEnvironment
-from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key
+from .models import MatrixAccess, MatrixAttempt, MatrixCompany, MatrixDevice, MatrixItem, MatrixRun, MatrixEnvironment
+from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key, device_supports, release_guard
+
+TASK = "listing.catalog"
+FINAL_SUBMISSIONS = {"confirmed", "rejected"}
+MAX_FILE_SIZE = 20 * 1024 * 1024
+FILE_UNAVAILABLE = "原上品表格已过期或不可用"
 
 
 def has_accepted(item):
@@ -14,23 +20,107 @@ def has_accepted(item):
     return bool(receipt.get("accepted") or receipt.get("accepted_count"))
 
 
-def require_retryable_file(db, item):
-    if item.submission in {"request_sent", "unknown", "confirmed"} or has_accepted(item):
-        fail("上品已提交或结果未核对，禁止重试整份原文件")
-    if not item.supply_job_id:
-        return
-    job = db.execute(select(SupplyJob.state, SupplyJob.output_key, SupplyJob.output_expires_at,
-        SupplyJob.output_deleted_at).where(SupplyJob.id == item.supply_job_id,
-        SupplyJob.company_id == item.company_id)).one_or_none()
-    if (not job or job.state != "completed" or not job.output_key or job.output_deleted_at
-            or not job.output_expires_at or job.output_expires_at <= utcnow()):
-        fail("原货盘未生成有效固定文件或文件已过期，请创建新运行", 410)
+def succeeded(item):
+    receipt = item.result.get("listing", {})
+    return (item.submission == "confirmed" and not receipt.get("details_unverified")
+            and not receipt.get("rejected") and (receipt.get("accepted_count") is None
+            or receipt["accepted_count"] == receipt.get("imported_count")))
 
 
-def reset_for_retry(item):
-    item.submission = "not_started"
-    item.result = {key: value for key, value in item.result.items()
-                   if key not in {"listing", "listing_receipt_hash", "retransmit_only"}}
+def valid_output(job):
+    return (job.output_key and len(job.output_sha256 or "") == 64 and job.output_size
+            and 0 < job.output_size <= MAX_FILE_SIZE and not job.output_deleted_at
+            and job.link_count and 0 < job.link_count <= 50
+            and job.output_expires_at and job.output_expires_at > utcnow())
+
+
+def retry_revision(item):
+    return digest([item.id, item.attempt_id, item.status, item.stage, item.submission,
+                   item.supply_job_id, item.result.get("listing_issue"), item.result.get("listing_retry_count", 0)])
+
+
+def retry_status(db, item, run, actor, tasks, target):
+    """Return a denial (status, message), or the failed generation job to replace on claim."""
+    from . import flash_sales
+
+    if actor.id != run.owner_id:
+        return (403, "仅任务所有者可重试上品"), None
+    if (TASK not in tasks or run.stop_requested or item.status not in {"failed", "partial_success", "awaiting_attention"}
+            or item.submission != "not_started" or has_accepted(item)):
+        return (409, "当前状态不能重试上品"), None
+    if item.result.get("listing_issue") == "file_unavailable":
+        return (410, FILE_UNAVAILABLE), None
+    failed_job_id = None
+    if item.supply_job_id:
+        job = db.execute(select(SupplyJob.state, SupplyJob.output_key, SupplyJob.output_expires_at,
+            SupplyJob.output_deleted_at, SupplyJob.output_sha256, SupplyJob.output_size,
+            SupplyJob.snapshot["strategy"]["link_count"].as_integer().label("link_count"),
+            SupplyJob.progress["listing_generation_retryable"].as_boolean().label("retryable")).where(
+                SupplyJob.id == item.supply_job_id, SupplyJob.company_id == item.company_id,
+                SupplyJob.user_id == run.owner_id)).one_or_none()
+        if not job or (job.state == "completed" and not valid_output(job)):
+            return (410, FILE_UNAVAILABLE), None
+        if item.upload_task_id:
+            task = db.get(HubUploadTask, item.upload_task_id)
+            if (job.state != "completed" or not task or task.matrix_item_id != item.id
+                    or task.supply_job_id != item.supply_job_id or task.export_sha256 != job.output_sha256
+                    or task.export_size != job.output_size):
+                return (410, FILE_UNAVAILABLE), None
+        if job.state == "failed" and job.retryable and not job.output_key and not item.upload_task_id:
+            failed_job_id = item.supply_job_id
+        elif job.state not in (*ACTIVE_STATES, "completed"):
+            return (409, item.error or "原货盘无法继续生成"), None
+    elif item.upload_task_id:
+        return (410, FILE_UNAVAILABLE), None
+
+    company = db.get(MatrixCompany, item.company_id)
+    if not company or not company.enabled or not permissions.tasks_allowed(db, actor, tasks):
+        return (403, "当前没有自动上品权限"), None
+    env = db.get(MatrixEnvironment, item.environment_id)
+    agent, device = db.get(HubAgent, item.agent_id), db.get(MatrixDevice, item.agent_id)
+    profile = profile_key(target) if target else None
+    if (not agent or not agent.is_active or agent.user_id != run.owner_id or agent.company_id != item.company_id
+            or not device or not env or not profile or env.revision != target["revision"]
+            or env.hub_identity != device.hub_identity or env.container_code != target["container_code"]
+            or not device_supports(device, TASK, profile, env.container_code)
+            or not db.scalar(select(MatrixAccess.id).where(MatrixAccess.agent_id == item.agent_id,
+                MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True)))):
+        return (409, "原设备或店铺已不可执行上品"), None
+    attempt = db.get(MatrixAttempt, item.attempt_id) if item.attempt_id else None
+    if (attempt and attempt.status == "running" and attempt.lease_until > utcnow()) or flash_sales.has_unresolved(db, item.id):
+        return (409, "请先处理本店铺的未完成操作"), None
+    return None, failed_job_id
+
+
+def queue_retry(db, item, run, actor, revision):
+    denial, failed_job_id = retry_status(db, item, run, actor, run.frozen["config"]["tasks"], frozen_target(run, item))
+    if denial:
+        fail(denial[1], denial[0])
+    if revision != retry_revision(item):
+        fail("任务状态已变化，请刷新后重试")
+    from . import attention
+    attention.invalidate(db, item)
+    device = db.get(MatrixDevice, item.agent_id)
+    previous_receipt = item.result.get("listing")
+    item.result = {key: value for key, value in item.result.items() if key not in {
+        "listing", "listing_receipt_hash", "listing_issue", "listing_intent_attempt_id",
+        "collection_retry_steps", "retransmit_only", "attention_resume", "attention_direct_resume",
+        "listing_generation_retry_job_id"}}
+    item.result = {**item.result, "listing_retry_count": item.result.get("listing_retry_count", 0) + 1,
+        "attention_executor": {"agent_version": device.version,
+        "plugin_version": device.update_state.get("plugin_version", "builtin"),
+        "plugin_digest": device.update_state.get("plugin_digest", "builtin")}}
+    if failed_job_id:
+        item.result = {**item.result, "listing_generation_retry_job_id": failed_job_id}
+    if item.upload_task_id:
+        task = db.get(HubUploadTask, item.upload_task_id)
+        task.status, task.stage, task.claim_token, task.lease_expires_at = "queued", "queued", None, None
+        task.completed_at, task.failure_reason = None, None
+    item.status, item.stage, item.error = "queued", "queued", None
+    run.completed_at = None
+    release_guard(db, item)
+    event(db, item, "listing.retry", {"job_id": item.supply_job_id, "message": "已安排重试上品",
+        **({"previous_receipt": previous_receipt} if previous_receipt else {})})
 
 
 def expected_links(db, item):
@@ -41,13 +131,11 @@ def expected_links(db, item):
     return set(range(count))
 
 
-def manual_confirmation(db, item, evidence):
-    expected = expected_links(db, item)
-    rejected = set(item.result.get("listing", {}).get("rejected", []))
+def manual_confirmation(item, evidence):
+    receipt = item.result.get("listing", {})
+    message = "人工核对：" + evidence if evidence else "人工核对确认平台已处理"
     item.result = {**item.result, "manual_confirmation": evidence, "listing": {
-        "accepted": sorted(expected - rejected), "rejected": sorted(rejected),
-        "receipt": "人工核对：" + evidence if evidence else "人工核对确认提交"}}
-    return bool(rejected)
+        **receipt, "details_unverified": True, "receipt": receipt.get("receipt") or message}}
 
 
 def _supply_agent_for_item(db, item, owner, company_id):
@@ -67,9 +155,13 @@ def enqueue(db, item, run):
     owner = db.get(User, run.owner_id)
     permissions.require_tasks(db, owner, run.frozen["config"]["tasks"])
     supply_agent = _supply_agent_for_item(db, item, owner, run.company_id)
-    if item.supply_job_id:
+    if item.supply_job_id and not generation_retry_pending(item):
         return db.get(SupplyJob, item.supply_job_id)
     return _enqueue_new_job(db, item, run, owner, supply_agent)
+
+
+def generation_retry_pending(item):
+    return item.supply_job_id and item.result.get("listing_generation_retry_job_id") == item.supply_job_id
 
 
 def _enqueue_new_job(db, item, run, owner, supply_agent):
@@ -86,17 +178,23 @@ def _enqueue_new_job(db, item, run, owner, supply_agent):
     profile = profile_key(frozen_target(run, item))
     strategy = run.frozen["strategies"][profile]
     params = strategy["parameters"]
+    previous_id = item.supply_job_id if generation_retry_pending(item) else None
     job = SupplyJob(company_id=item.company_id, user_id=run.owner_id, strategy_id=strategy["strategy_id"],
         agent_id=supply_agent.id if supply_agent else None, agent_name=supply_agent.name if supply_agent else None,
         template_id=params["template_id"], category_catalog_id=params["category_catalog_id"],
-        idempotency_key=f"matrix-item-{item.id}", request_hash=digest({"strategy_id": strategy["strategy_id"]}),
+        idempotency_key=f"matrix-item-{item.id}-after-{previous_id}" if previous_id else f"matrix-item-{item.id}",
+        request_hash=digest({"strategy_id": strategy["strategy_id"]}),
         snapshot={"strategy": {"name": strategy["name"]}, "user_name": owner.name, "matrix_profile": profile,
                   **({"title_selection": strategy["title_selection"]} if "title_selection" in strategy else {})},
         progress={"links_done": 0, "links_total": params["link_count"]})
     db.add(job)
     db.flush()
     item.supply_job_id, item.stage = job.id, "generating_file"
-    event(db, item, "listing.preparing", {"job_id": job.id})
+    details = {"job_id": job.id}
+    if previous_id:
+        item.result = {key: value for key, value in item.result.items() if key != "listing_generation_retry_job_id"}
+        details["previous_job_id"] = previous_id
+    event(db, item, "listing.preparing", details)
     return job
 
 
@@ -106,14 +204,18 @@ def prepare(db, agent, item_id, payload):
         .where(MatrixRun.id == run.id)).one()
     owner = db.get(User, run.owner_id)
     permissions.require_tasks(db, owner, tasks)
-    if "listing.catalog" not in tasks: fail("任务不含自动上品")
+    if TASK not in tasks: fail("任务不含自动上品")
     if run.stop_requested: fail("任务已请求停止")
+    if item.submission != "not_started" or item.result.get("collection_retry_steps"):
+        fail("当前尝试不能准备上品文件")
     enabled(db, item.company_id, True)
     supply_agent = _supply_agent_for_item(db, item, owner, company_id)
 
-    if item.supply_job_id:
+    if item.supply_job_id and not generation_retry_pending(item):
         job = db.execute(select(SupplyJob.id, SupplyJob.state, SupplyJob.progress, SupplyJob.error)
-            .where(SupplyJob.id == item.supply_job_id)).one_or_none()
+            .where(SupplyJob.id == item.supply_job_id, SupplyJob.company_id == item.company_id,
+                   SupplyJob.user_id == run.owner_id)).one_or_none()
+        if not job: fail(FILE_UNAVAILABLE, 410)
     else:
         job = _enqueue_new_job(db, item, run, owner, supply_agent)
     if not job:
@@ -125,13 +227,13 @@ def prepare(db, agent, item_id, payload):
         return response
 
     export = db.execute(select(SupplyJob.template_id, SupplyJob.output_sha256, SupplyJob.output_size,
-        SupplyJob.output_expires_at, SupplyJob.snapshot["template"]["name"].as_string().label("template_name"),
+        SupplyJob.output_expires_at, SupplyJob.output_key, SupplyJob.output_deleted_at,
+        SupplyJob.snapshot["template"]["name"].as_string().label("template_name"),
         SupplyJob.snapshot["strategy"]["link_count"].as_integer().label("link_count"))
         .where(SupplyJob.id == job.id)).one()
-    if not export.output_expires_at or export.output_expires_at <= utcnow(): fail("货盘文件已过期，请创建新运行", 410)
-    if export.output_size > 20 * 1024 * 1024: fail("货盘表格超过20MB", 413)
+    if not valid_output(export): fail(FILE_UNAVAILABLE, 410)
+    env = db.get(MatrixEnvironment, item.environment_id)
     if not item.upload_task_id:
-        env = db.get(MatrixEnvironment, item.environment_id)
         task = HubUploadTask(company_id=item.company_id, created_by=run.owner_id, agent_id=agent.id, source_kind="supply",
             matrix_item_id=item.id, supply_job_id=job.id, environment_name=env.name, container_code=env.container_code,
             template_id=export.template_id, template_name=export.template_name,
@@ -142,12 +244,13 @@ def prepare(db, agent, item_id, payload):
         legacy_attempt = HubUploadAttempt(task_id=task.id, agent_id=agent.id, container_code=env.container_code, environment_name=env.name, number=1)
         db.add(legacy_attempt); db.flush(); task.attempt_id = legacy_attempt.id
         item.upload_task_id = task.id
-        from .. import hub
-        lock = hub.runtime_guard(db, item.company_id, env.container_code)
-        lock.task_id = task.id
     task = db.get(HubUploadTask, item.upload_task_id)
+    if (not task or task.matrix_item_id != item.id or task.supply_job_id != job.id
+            or task.container_code != env.container_code
+            or task.export_sha256 != export.output_sha256 or task.export_size != export.output_size):
+        fail(FILE_UNAVAILABLE, 410)
+    hub.runtime_guard(db, item.company_id, env.container_code).task_id = task.id
     if task.status != "running" or task.claim_token != payload.claim_token:
-        from sqlalchemy import func
         legacy_attempt = HubUploadAttempt(task_id=task.id, agent_id=agent.id, container_code=task.container_code, environment_name=task.environment_name,
             number=(db.scalar(select(func.max(HubUploadAttempt.number)).where(HubUploadAttempt.task_id == task.id)) or 0) + 1)
         db.add(legacy_attempt); db.flush(); task.attempt_id = legacy_attempt.id
@@ -160,31 +263,44 @@ def prepare(db, agent, item_id, payload):
 
 
 def download(db, agent, item_id, payload):
-    item, attempt, run = checked_attempt(db, agent, item_id, payload)
+    item, _, run = checked_attempt(db, agent, item_id, payload)
+    if item.submission != "not_started" or item.result.get("collection_retry_steps"):
+        fail("当前尝试不能下载上品文件")
     file = db.execute(select(SupplyJob.output_key, SupplyJob.output_sha256, SupplyJob.output_size).where(
         SupplyJob.id == item.supply_job_id, SupplyJob.company_id == item.company_id, SupplyJob.state == "completed",
-        SupplyJob.output_deleted_at.is_(None), SupplyJob.output_expires_at > utcnow())).one_or_none()
+        SupplyJob.user_id == run.owner_id, SupplyJob.output_deleted_at.is_(None), SupplyJob.output_expires_at > utcnow())).one_or_none()
     if not file:
-        fail("固定文件不可用", 410)
-    if file.output_size > 20 * 1024 * 1024:
+        fail(FILE_UNAVAILABLE, 410)
+    if file.output_size > MAX_FILE_SIZE:
         fail("文件超过20MB", 413)
     db.commit()
-    return read_supply_export(*file)
+    try:
+        return read_supply_export(*file)
+    except (ExportMissingError, SupplyExportIntegrityError):
+        item, _, _ = checked_attempt(db, agent, item_id, payload)
+        item.result = {**item.result, "listing_issue": "file_unavailable"}
+        db.commit()
+        fail(FILE_UNAVAILABLE, 410)
 
 
 def submission(db, agent, item_id, payload):
     item, attempt, run = checked_attempt(db, agent, item_id, payload)
     enabled(db, item.company_id, True)
     if run.stop_requested: fail("已请求停止，禁止开始提交")
-    if not item.upload_task_id or item.submission != "not_started" or has_accepted(item):
+    if (not item.upload_task_id or item.submission != "not_started" or has_accepted(item)
+            or item.result.get("listing_issue") or item.result.get("collection_retry_steps")):
         fail("已提交或状态不确定，禁止再次提交")
+    task = db.get(HubUploadTask, item.upload_task_id)
+    if not task or task.status != "running" or task.claim_token != payload.claim_token:
+        fail("本次尝试尚未准备固定文件")
     available = db.scalar(select(SupplyJob.id).where(SupplyJob.id == item.supply_job_id,
         SupplyJob.company_id == item.company_id, SupplyJob.state == "completed",
+        SupplyJob.output_sha256 == task.export_sha256, SupplyJob.output_size == task.export_size,
         SupplyJob.output_deleted_at.is_(None), SupplyJob.output_expires_at > utcnow()))
     if not available:
         fail("固定文件已过期", 410)
     item.submission, item.stage = "request_sent", "submission_pending"
-    task = db.get(HubUploadTask, item.upload_task_id)
+    item.result = {**item.result, "listing_intent_attempt_id": attempt.id}
     task.stage = "importing"
     event(db, item, "submission.intent", {"task_id": task.id})
     db.commit()
@@ -201,7 +317,7 @@ def apply_receipt(db, item, payload, commit=True):
         fail("未记录本次提交意图")
     expected = expected_links(db, item)
     previous = item.result.get("listing", {})
-    finalized = item.submission in {"confirmed", "rejected"}
+    finalized = item.submission in FINAL_SUBMISSIONS
     if payload.accepted_count is not None or payload.imported_count is not None:
         if (payload.accepted or payload.rejected or payload.accepted_count is None
                 or payload.imported_count != len(expected)
@@ -211,21 +327,20 @@ def apply_receipt(db, item, payload, commit=True):
                   "imported_count": payload.imported_count, "receipt": payload.receipt}
         if finalized:
             if previous != result: fail("上品确认内容冲突")
-            return {"status": "confirmed", "partial": payload.accepted_count != len(expected)}
+            return {"status": item.submission, "partial": payload.accepted_count != len(expected)}
         if (payload.accepted_count < len(previous.get("accepted", []))
                 or payload.accepted_count > len(expected) - len(previous.get("rejected", []))):
             fail("平台回执与已确认的商品结果冲突", 422)
-        item.submission = "confirmed"
+        item.submission = "confirmed" if payload.accepted_count else "rejected"
         item.result = {**item.result, "listing": result}
         task = db.get(HubUploadTask, item.upload_task_id)
-        task.status, task.stage = "completed", "imported"
+        task.status, task.stage = ("completed", "imported") if payload.accepted_count else ("failed", "partial_import")
         task.submitted_at = task.completed_at = utcnow()
         task.claim_token = task.lease_expires_at = None
-        from .. import hub
         hub.finish_attempt(db, task, task.status)
         event(db, item, "listing.result", result)
         if commit: db.commit()
-        return {"status": "confirmed", "partial": payload.accepted_count != len(expected)}
+        return {"status": item.submission, "partial": payload.accepted_count != len(expected)}
     accepted, rejected = set(payload.accepted), set(payload.rejected)
     if accepted & rejected or len(accepted) != len(payload.accepted) or len(rejected) != len(payload.rejected) or not (accepted | rejected) <= expected:
         fail("平台逐商品结果无效", 422)
@@ -250,7 +365,6 @@ def apply_receipt(db, item, payload, commit=True):
     task.stage = "imported" if accepted == expected else "partial_import"
     task.submitted_at, task.claim_token, task.lease_expires_at = utcnow(), None, None
     if accepted | rejected == expected: task.completed_at = utcnow()
-    from .. import hub
     hub.finish_attempt(db, task, task.status)
     event(db, item, "listing.result", {"accepted": len(accepted), "rejected": len(rejected), "unknown": len(expected - accepted - rejected)})
     if commit: db.commit()

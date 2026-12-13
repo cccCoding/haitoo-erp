@@ -131,6 +131,8 @@ test('listing quantity receipt shows accepted products over imported file total'
  const {listingSummary}=await import('../src/hub/matrix.ts')
  assert.equal(listingSummary({accepted_count:6,imported_count:10,accepted:[],rejected:[]}), '成功 6 / 导入 10')
  assert.equal(listingSummary({accepted:[0,1],rejected:[]}), '成功 2 / 导入 2')
+ assert.equal(listingSummary({accepted:[0],rejected:[1],details_unverified:true}), '已处理 · 已确认成功 1、拒绝 1')
+ assert.equal(listingSummary({details_unverified:true}), '已处理 · 商品明细待核实')
 })
 
 test('verification reminders follow active stages and clear on resume or terminal status', async()=>{
