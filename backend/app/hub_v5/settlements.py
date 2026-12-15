@@ -140,6 +140,8 @@ def save_report(db, company, owner, env, parsed):
             counts["updated"] += 1
         line.settled_on, line.currency, line.revenue, line.settlement = values
         line.source_details = details
+    from ..finance_sync import enqueue
+    enqueue(db, company, env.id, order_numbers)
     return counts
 
 

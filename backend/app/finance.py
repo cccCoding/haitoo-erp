@@ -1,6 +1,6 @@
 """公司管理员财务导入、按下单时间查询和人民币核算。"""
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 import hashlib
 import json
@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from jose import JWTError, jwt
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, exists, func, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,9 +17,13 @@ from .database import get_db
 from .config import get_settings as app_settings
 from .finance_import import LOCAL_TIMEZONE, MAX_BYTES, SheetChoice, decimal_value, parse_workbook
 from .finance_export import export_workbook
-from .models import (Company, FinanceAdCost, FinanceBill, FinanceErpItem, FinanceExchangeRate, FinanceImport,
+from .models import (Company, FinanceAdCost, FinanceBill, FinanceErpItem, FinanceExchangeRate, FinanceCompanyRate, FinanceImport,
     FinanceOrder, FinanceShop, FinanceShopSkuCost, Role, User)
 from .security import require_roles
+from . import finance_sync as sync
+from .hub_v5.models import MatrixEnvironment, MatrixShop
+from .finance_match import write_items, confirm_specified, route_orders, record
+from .models import FinanceMatch, FinanceLink, FinanceExpense, FinanceDispute, FinanceSyncJob
 
 router = APIRouter(prefix='/finance', tags=['finance'])
 admin = require_roles(Role.COMPANY_ADMIN)
@@ -64,9 +68,15 @@ def commit(db):
         raise HTTPException(409, '数据发生冲突，请刷新后重试') from exc
 
 
+class LinkInput(BaseModel):
+    environment_id: int
+    matrix_id: int
+
+
 class ShopInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     shop_type: Literal['cross_border', 'local'] = 'cross_border'
+    matrix: LinkInput | None = None
 
 
 class ShopTypeInput(BaseModel):
@@ -90,18 +100,56 @@ def list_shops(user: User = Depends(admin), db: Session = Depends(get_db)):
         FinanceShop.company_id == user.company_id).order_by(FinanceShop.id))]
 
 
-@router.post('/shops')
-def create_shop(payload: ShopInput, user: User = Depends(admin), db: Session = Depends(get_db)):
+class MatrixShopInput(ShopInput):
+    matrix: LinkInput
+
+
+def add_shop(db, user, payload: ShopInput):
     name = payload.name.strip()
     if not name:
         raise HTTPException(400, '请输入店铺名称')
-    lock_company(db, user)
+    source, key = matrix_source(db, user, payload.matrix) if payload.matrix else (None, None)
     if db.scalar(select(FinanceShop.id).where(FinanceShop.company_id == user.company_id, FinanceShop.name == name)):
         raise HTTPException(409, '已有同名店铺，请直接选择')
-    shop = FinanceShop(company_id=user.company_id, name=name, shop_type=payload.shop_type)
+    shop = FinanceShop(company_id=user.company_id, name=name,
+                       shop_type=source.shop_type if source else payload.shop_type)
     db.add(shop)
+    if source:
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(409, '已有同名店铺，请更换名称') from exc
+        queue_matrix_link(db, user, shop.id, source, payload.matrix.environment_id, key)
+    return shop
+
+
+@router.post('/shops')
+def create_shop(payload: ShopInput, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shop = add_shop(db, user, payload)
     commit(db)
     return shop_payload(shop)
+
+
+@router.post('/shops/from-matrix')
+def import_matrix_shops(payload: list[MatrixShopInput], user: User = Depends(admin), db: Session = Depends(get_db)):
+    if not 1 <= len(payload) <= 500:
+        raise HTTPException(400, '请选择 1 至 500 家矩阵店铺')
+    if len({item.matrix.matrix_id for item in payload}) != len(payload) or len({
+            item.matrix.environment_id for item in payload}) != len(payload):
+        raise HTTPException(400, '请勿重复选择同一家矩阵店铺或环境')
+    lock_company(db, user)
+    shops = []
+    for item in payload:
+        try:
+            shops.append(add_shop(db, user, item))
+        except HTTPException as exc:
+            db.rollback()
+            raise HTTPException(exc.status_code, f'“{item.name}”导入失败，{exc.detail}。本批未导入') from exc
+    result = [shop_payload(shop) for shop in shops]
+    commit(db)
+    return result
 
 
 def update_shop_details(db, user, shop_id, *, name=None, shop_type):
@@ -117,6 +165,8 @@ def update_shop_details(db, user, shop_id, *, name=None, shop_type):
     has_data = db.scalar(select(exists().where(FinanceOrder.shop_id == shop_id,
         FinanceBill.order_id == FinanceOrder.id)))
     if shop.shop_type != shop_type:
+        if db.get(FinanceLink, shop_id):
+            raise HTTPException(409, '请先解除矩阵关联')
         if has_data:
             raise HTTPException(409, '已导入后台账单的店铺不能修改类型，请新建对应类型的店铺')
         shop.shop_type = shop_type
@@ -133,6 +183,10 @@ def update_shop(shop_id: int, payload: ShopUpdateInput, user: User = Depends(adm
 @router.patch('/shops/{shop_id}/type')
 def change_shop_type(shop_id: int, payload: ShopTypeInput, user: User = Depends(admin), db: Session = Depends(get_db)):
     return update_shop_details(db, user, shop_id, shop_type=payload.shop_type)
+
+
+EXTRA_SHOP_DATA = dict(expenses=FinanceExpense, links=FinanceLink, jobs=FinanceSyncJob,
+                       disputes=FinanceDispute, matches=FinanceMatch)
 
 
 def deletion_state(db, user, shop):
@@ -154,13 +208,17 @@ def deletion_state(db, user, shop):
         'ad_costs': select(FinanceAdCost.__table__).where(
             FinanceAdCost.company_id == user.company_id, FinanceAdCost.shop_id == shop.id),
     }
+    for name, model in EXTRA_SHOP_DATA.items():
+        queries[name] = select(model.__table__).where(model.company_id == user.company_id, model.shop_id == shop.id)
     counts = {}
     for name, query in queries.items():
         add(name)
         counts[name] = 0
-        for row in db.execute(query.order_by(query.selected_columns.id).execution_options(yield_per=400)).mappings():
+        sequence = query.selected_columns.shop_id if name == "links" else query.selected_columns.id
+        for row in db.execute(query.order_by(sequence).execution_options(yield_per=400)).mappings():
             add(dict(row))
             counts[name] += 1
+    counts = {k: v for k, v in counts.items() if v or k not in EXTRA_SHOP_DATA}
     add(db.scalar(select(func.max(FinanceImport.id)).where(
         FinanceImport.company_id == user.company_id, FinanceImport.shop_id == shop.id)))
     return counts, digest.hexdigest()
@@ -216,6 +274,8 @@ def delete_shop(shop_id: int, payload: ShopDeletionInput, user: User = Depends(a
             execution_options={'synchronize_session': False})
         db.execute(delete(FinanceAdCost).where(FinanceAdCost.company_id == user.company_id,
             FinanceAdCost.shop_id == shop_id), execution_options={'synchronize_session': False})
+        for model in EXTRA_SHOP_DATA.values():
+            db.execute(delete(model).where(model.company_id == user.company_id, model.shop_id == shop.id))
         db.delete(shop)
         db.add(FinanceImport(company_id=user.company_id, shop_id=shop_id, created_by=user.id,
             kind='deletion', filename='', counts={**counts, 'shop_name': name, 'shop_deleted': True}))
@@ -230,15 +290,23 @@ def delete_shop(shop_id: int, payload: ShopDeletionInput, user: User = Depends(a
 def import_file(shop_id: int, kind: Literal['platform', 'erp', 'advertising'], file: UploadFile = File(...),
                 sheet_name: str | None = Form(None), user: User = Depends(admin), db: Session = Depends(get_db)):
     shop_type = shops_for(db, user, [shop_id])[0].shop_type
+    parsed = parse_upload(file, kind, sheet_name, shop_type)
+    return save_upload(db, user, shop_id, kind, shop_type, file, parsed)
+
+
+def parse_upload(file, kind, sheet_name, shop_type='cross_border'):
     if not (file.filename or '').lower().endswith('.xlsx'):
         raise HTTPException(400, '仅支持 XLSX 文件')
     data = file.file.read(MAX_BYTES + 1)
     try:
-        parsed = parse_workbook(data, kind, sheet_name, shop_type=shop_type)
+        return parse_workbook(data, kind, sheet_name, shop_type=shop_type)
     except SheetChoice as exc:
         raise HTTPException(409, {'message': str(exc), 'sheets': exc.sheets}) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+def save_upload(db, user, shop_id, kind, shop_type, file, parsed):
     lock_company(db, user)
     if shops_for(db, user, [shop_id])[0].shop_type != shop_type:
         raise HTTPException(409, '店铺类型已变更，请重新导入')
@@ -302,32 +370,19 @@ def import_file(shop_id: int, kind: Literal['platform', 'erp', 'advertising'], f
                 continue
             else:
                 counts['updated'] += 1
+            bill.matrix_shop_id = None
             bill.currency, bill.settlement, bill.revenue = values
             bill.source_details = parsed['bill_sources'][(number, settlement_id, sku_id)]
+        db.flush()
+        route_orders(db, user.company_id, numbers)
+        # 关联店铺手动补账后重新核对矩阵来源，避免沿用旧的冲突快照。
+        if db.get(FinanceLink, shop_id):
+            db.add(FinanceSyncJob(company_id=user.company_id, shop_id=shop_id, numbers=numbers))
         counts['unit'] = '账单明细' if shop_type == 'cross_border' else '订单账单'
     else:
-        items_by_order = defaultdict(dict)
-        for offset in range(0, len(order_ids), 400):
-            for item in db.scalars(select(FinanceErpItem).where(FinanceErpItem.order_id.in_(order_ids[offset:offset + 400]))):
-                items_by_order[item.order_id][item.platform_sku] = item
-        for number, imported in parsed['orders'].items():
-            order = existing_orders[number]
-            previous = items_by_order[order.id]
-            same = order.paid_at == imported['ordered_at'] and {
-                sku: (item.base_sku, item.quantity) for sku, item in previous.items()} == imported['items']
-            counts['unchanged' if same else 'updated' if order.paid_at else 'created'] += 1
-            if same:
-                continue
-            order.paid_at = imported['ordered_at']
-            for sku, item in previous.items():
-                if sku not in imported['items']:
-                    db.delete(item)
-            for sku, (base, quantity) in imported['items'].items():
-                item = previous.get(sku)
-                if item is None:
-                    item = FinanceErpItem(order_id=order.id, platform_sku=sku)
-                    db.add(item)
-                item.base_sku, item.quantity = base, quantity
+        write_items(db, existing_orders, parsed['orders'], counts)
+        db.flush()
+        confirm_specified(db, user.company_id, shop_id, numbers)
         counts['unit'] = '订单'
     db.add(FinanceImport(company_id=user.company_id, shop_id=shop_id, created_by=user.id,
         kind=kind, filename=(file.filename or '')[:255], counts=counts))
@@ -362,32 +417,57 @@ def import_ad_costs(db, user, shop_id, filename, parsed):
 
 
 @router.get('/imports')
-def import_history(user: User = Depends(admin), db: Session = Depends(get_db)):
+def import_history(user: User = Depends(admin), db: Session = Depends(get_db), include_settings: bool = False):
     return [{'id': i.id, 'shop_id': i.shop_id,
-             'shop_name': i.counts.get('shop_name', '店铺已删除') if i.counts.get('shop_deleted') else name or i.counts.get('shop_name', '店铺已删除'),
-             'shop_deleted': bool(i.counts.get('shop_deleted') or name is None), 'kind': i.kind, 'filename': i.filename,
-             'created_by': i.created_by, 'created_at': timestamp(i.created_at), 'counts': i.counts}
-        for i, name in db.execute(select(FinanceImport, FinanceShop.name).outerjoin(FinanceShop,
+             'shop_name': ('全公司' if i.kind == 'rate' else '多店铺') if not i.shop_id else i.counts.get('shop_name', '店铺已删除') if i.counts.get('shop_deleted') else name or i.counts.get('shop_name', '店铺已删除'),
+             'shop_deleted': bool(i.counts.get('shop_deleted') or (i.shop_id and name is None)), 'kind': i.kind, 'filename': i.filename,
+             'created_by': i.created_by, 'created_by_name': operator_name,
+             'created_at': timestamp(i.created_at), 'counts': i.counts}
+        for i, name, operator_name in db.execute(select(FinanceImport, FinanceShop.name, User.name).outerjoin(FinanceShop,
             (FinanceShop.id == FinanceImport.shop_id) & (FinanceShop.company_id == FinanceImport.company_id))
-            .where(FinanceImport.company_id == user.company_id).order_by(FinanceImport.id.desc()).limit(100))]
+            .outerjoin(User, (User.id == FinanceImport.created_by) & (User.company_id == FinanceImport.company_id))
+            .where(FinanceImport.company_id == user.company_id,
+                   True if include_settings else FinanceImport.kind.not_in(('sku', 'rate')))
+            .order_by(FinanceImport.id.desc()).limit(100))]
+
+
+class CompanyRates:
+    def __init__(self, db, company_id):
+        self.shared = dict(db.execute(select(FinanceCompanyRate.currency, FinanceCompanyRate.rate)
+            .where(FinanceCompanyRate.company_id == company_id)).all())
+        self.legacy = defaultdict(dict)
+        for row in db.scalars(select(FinanceExchangeRate).join(
+                FinanceShop, FinanceShop.id == FinanceExchangeRate.shop_id).where(
+                FinanceShop.company_id == company_id).order_by(FinanceExchangeRate.shop_id)):
+            self.legacy[row.currency][row.shop_id] = row.rate
+
+    def rate(self, currency, shop_id=None):
+        if currency == 'CNY':
+            return Decimal(1)
+        if currency in self.shared:
+            return self.shared[currency]
+        return self.legacy.get(currency, {}).get(shop_id)
 
 
 @router.get('/settings')
 def get_settings(user: User = Depends(admin), db: Session = Depends(get_db)):
-    rates = {(r.shop_id, r.currency): r.rate for r in db.scalars(select(FinanceExchangeRate).join(
-        FinanceShop, FinanceShop.id == FinanceExchangeRate.shop_id).where(FinanceShop.company_id == user.company_id))}
-    currencies = db.execute(select(FinanceOrder.shop_id, FinanceBill.currency).join(
-        FinanceBill, FinanceBill.order_id == FinanceOrder.id).where(FinanceOrder.company_id == user.company_id).distinct()).all()
-    currencies = set(currencies) | set(db.execute(select(FinanceAdCost.shop_id, FinanceAdCost.currency).where(
-        FinanceAdCost.company_id == user.company_id).distinct()).all())
-    return {'rates': [{'shop_id': shop, 'currency': currency,
-                       'rate': str(Decimal(1) if currency == 'CNY' else rates[(shop, currency)])
-                       if currency == 'CNY' or (shop, currency) in rates else None}
-                      for shop, currency in sorted(currencies)]}
+    company = user.company_id
+    rates = CompanyRates(db, company)
+    currencies = set(rates.shared) | set(rates.legacy)
+    currencies.update(db.scalars(select(FinanceBill.currency).join(
+        FinanceOrder, FinanceBill.order_id == FinanceOrder.id).where(FinanceOrder.company_id == company).distinct()))
+    for model in (FinanceAdCost, FinanceExpense):
+        currencies.update(db.scalars(select(model.currency).where(model.company_id == company).distinct()))
+    return {'rates': [dict(currency=currency,
+                           rate=str(value) if (value := rates.rate(currency)) is not None else None,
+                           legacy=[dict(shop_id=shop, rate=str(rate))
+                                   for shop, rate in rates.legacy.get(currency, {}).items()])
+                      for currency in sorted(currencies)]}
 
 
 class RateInput(BaseModel):
-    shop_id: int = Field(gt=0)
+    # 拒绝旧页面提交的单店配置，避免误改整家公司。
+    model_config = {'extra': 'forbid'}
     currency: str = Field(pattern='^[A-Z]{3}$')
     rate: str = Field(max_length=40)
 
@@ -398,29 +478,39 @@ class RatesInput(BaseModel):
 
 @router.put('/exchange-rates')
 def save_rates(payload: RatesInput, user: User = Depends(admin), db: Session = Depends(get_db)):
-    shops_for(db, user, [item.shop_id for item in payload.items])
-    values = []
+    values = {}
     try:
         for item in payload.items:
             rate = decimal_value(item.rate, '汇率', places=8, maximum=Decimal('9999999999.99999999'), positive=True)
+            if item.currency in values:
+                raise ValueError('同一币种不能重复提交')
             if item.currency == 'CNY' and rate != 1:
                 raise ValueError('人民币汇率固定为 1')
-            values.append((item, rate))
+            values[item.currency] = rate
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if len({(i.shop_id, i.currency) for i, _ in values}) != len(values):
-        raise HTTPException(400, '同店铺同币种不能重复提交')
+    values.pop('CNY', None)
+    if not values:
+        return {'updated': 0}
     lock_company(db, user)
-    shops_for(db, user, [item.shop_id for item in payload.items])
-    for item, rate in values:
-        row = db.scalar(select(FinanceExchangeRate).where(FinanceExchangeRate.shop_id == item.shop_id,
-            FinanceExchangeRate.currency == item.currency))
-        if row is None:
-            row = FinanceExchangeRate(shop_id=item.shop_id, currency=item.currency)
-            db.add(row)
-        row.rate = rate
+    company = user.company_id
+    existing = {row.currency: row for row in db.scalars(select(FinanceCompanyRate).where(
+        FinanceCompanyRate.company_id == company, FinanceCompanyRate.currency.in_(values)))}
+    for currency, rate in values.items():
+        if currency in existing:
+            existing[currency].rate = rate
+        else:
+            db.add(FinanceCompanyRate(company_id=company, currency=currency, rate=rate))
+    db.execute(delete(FinanceExchangeRate).where(
+        FinanceExchangeRate.shop_id.in_(select(FinanceShop.id).where(FinanceShop.company_id == company)),
+        FinanceExchangeRate.currency.in_(values)), execution_options={'synchronize_session': False})
+    changes = '、'.join(f'{code} {value}' for code, value in values.items())
+    record(db, company, user.id, None, 'rate', dict(summary=f'公司统一汇率 · {changes}'))
     commit(db)
     return {'updated': len(values)}
+
+
+SKU_COST_LIMIT = 2000
 
 
 class ShopSkuInput(BaseModel):
@@ -429,7 +519,7 @@ class ShopSkuInput(BaseModel):
 
 
 class SkuCostsInput(BaseModel):
-    items: list[ShopSkuInput] = Field(min_length=1, max_length=1000)
+    items: list[ShopSkuInput] = Field(min_length=1, max_length=SKU_COST_LIMIT)
     unit_cost: str = Field(max_length=40)
 
 
@@ -462,20 +552,77 @@ def save_sku_costs(payload: SkuCostsInput, user: User = Depends(admin), db: Sess
             row = FinanceShopSkuCost(company_id=user.company_id, shop_id=shop_id, base_sku=sku)
             db.add(row)
         row.unit_cost = cost
+    for shop_id in shop_ids:
+        skus = sorted(base for sid, base in keys if sid == shop_id)
+        record(db, user.company_id, user.id, shop_id, 'sku', dict(
+            summary=f'{len(skus)} 个 SKU 调整为 ¥{cost}，含 {", ".join(skus[:3])}', skus=skus))
     commit(db)
     return {'updated': len(keys)}
 
 
-def query_scope(shop_ids: list[int] = Query(..., min_length=1, max_length=500),
-                paid_from: datetime = Query(...), paid_to: datetime = Query(...),
-                user: User = Depends(admin), db: Session = Depends(get_db)):
-    shops = shops_for(db, user, shop_ids)
+def finance_range(paid_from, paid_to):
     if paid_from.tzinfo is None or paid_to.tzinfo is None:
         raise HTTPException(400, '开始和结束时间必须包含时区')
     start, end = [value.astimezone(timezone.utc).replace(tzinfo=None) for value in (paid_from, paid_to)]
     if start >= end or end - start > timedelta(days=365):
         raise HTTPException(400, '开始时间须早于结束时间，且查询范围不能超过一年（365 天）')
-    return shops, start, end
+    return start, end
+
+
+def query_scope(shop_ids: list[int] = Query(..., min_length=1, max_length=500),
+                paid_from: datetime = Query(...), paid_to: datetime = Query(...),
+                user: User = Depends(admin), db: Session = Depends(get_db)):
+    return shops_for(db, user, shop_ids), *finance_range(paid_from, paid_to)
+
+
+def sku_update_times(db, company_id, keys):
+    """按本页已设置的店铺 SKU 倒查最近一次批量设置，旧数据不推测时间。"""
+    times = {}
+    if not keys:
+        return times
+    logs = select(FinanceImport.shop_id, FinanceImport.created_at, FinanceImport.counts).where(
+        FinanceImport.company_id == company_id, FinanceImport.kind == 'sku',
+        FinanceImport.shop_id.in_({sid for sid, _ in keys})).order_by(FinanceImport.id.desc())
+    with db.execute(logs.execution_options(yield_per=100)) as records:
+        for sid, created, counts in records:
+            for sku in counts.get('skus', []):
+                if (sid, sku) in keys:
+                    times.setdefault((sid, sku), timestamp(created))
+            if len(times) == len(keys):
+                break
+    return times
+
+
+@router.get('/sku-costs')
+def list_sku_costs(shop_ids: list[int] = Query(..., min_length=1, max_length=500),
+                   paid_from: datetime | None = None, paid_to: datetime | None = None,
+                   sku_search: str = Query('', max_length=120), sku_cost_status: Literal['all', 'set', 'unset'] = 'all',
+                   page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=SKU_COST_LIMIT),
+                   user: User = Depends(admin), db: Session = Depends(get_db)):
+    names = {s.id: s.name for s in shops_for(db, user, shop_ids)}
+    sku = FinanceErpItem.base_sku
+    known = select(FinanceOrder.shop_id, sku).join(FinanceErpItem, FinanceErpItem.order_id == FinanceOrder.id).where(
+        FinanceOrder.company_id == user.company_id, FinanceOrder.shop_id.in_(names))
+    if paid_from is not None or paid_to is not None:
+        if not paid_from or not paid_to:
+            raise HTTPException(400, '请同时指定开始和结束日期')
+        known = known.where(FinanceOrder.paid_at.between(*finance_range(paid_from, paid_to)))
+    prefix = sku_search.strip()
+    if prefix:
+        known = known.where(func.substr(sku, 1, len(prefix)) == prefix)
+    pairs = known.distinct().subquery()
+    cost = FinanceShopSkuCost
+    query = select(pairs.c.shop_id, pairs.c.base_sku, cost.unit_cost).outerjoin(cost,
+        (cost.company_id == user.company_id) & (cost.shop_id == pairs.c.shop_id) & (cost.base_sku == pairs.c.base_sku))
+    total, configured = db.execute(query.with_only_columns(func.count(), func.count(cost.id))).one()
+    if sku_cost_status != 'all':
+        query = query.where(cost.id.is_not(None) if sku_cost_status == 'set' else cost.id.is_(None))
+    rows = db.execute(query.order_by(pairs.c.base_sku, pairs.c.shop_id).offset((page-1)*page_size).limit(page_size)).all()
+    times = sku_update_times(db, user.company_id, {(sid, base) for sid, base, unit in rows if unit is not None})
+    counts = {'all': total, 'set': configured, 'unset': total - configured}
+    return dict(total=counts[sku_cost_status], counts=counts, items=[
+        dict(shop_id=sid, shop_name=names[sid], base_sku=base, unit_cost=money(unit), updated_at=times.get((sid, base)))
+        for sid, base, unit in rows])
 
 
 def calculate(db, user, shops, start, end):
@@ -484,26 +631,32 @@ def calculate(db, user, shops, start, end):
         return _calculate(db, user, shops, start, end)
 
 
-def ad_cost_query(user, shops, start, end):
+def ad_cost_query(user, shops, start, end, model=FinanceAdCost):
     first, last = [value.replace(tzinfo=timezone.utc).astimezone(LOCAL_TIMEZONE).date() for value in (start, end)]
-    return select(FinanceAdCost).where(FinanceAdCost.company_id == user.company_id,
-        FinanceAdCost.shop_id.in_([s.id for s in shops]),
-        FinanceAdCost.cost_date >= first, FinanceAdCost.cost_date <= last)
+    return select(model).where(model.company_id == user.company_id,
+        model.shop_id.in_([s.id for s in shops]),
+        model.cost_date >= first, model.cost_date <= last)
 
 
-def ad_summaries(db, user, shops, start, end, rates):
+def cost_summaries(db, user, shops, start, end, rates, model, daily):
     output = {s.id: {'amount': Decimal(0), 'ad_record_count': 0, 'ad_missing_currencies': []} for s in shops}
-    query = ad_cost_query(user, shops, start, end).with_only_columns(
-        FinanceAdCost.shop_id, FinanceAdCost.currency, func.sum(FinanceAdCost.amount), func.count(FinanceAdCost.id)
-    ).group_by(FinanceAdCost.shop_id, FinanceAdCost.currency)
-    for shop_id, currency, amount, count in db.execute(query):
+    query = ad_cost_query(user, shops, start, end, model).with_only_columns(
+        model.shop_id, model.currency, model.cost_date, func.sum(model.amount), func.count(model.id)
+    ).group_by(model.shop_id, model.currency, model.cost_date).order_by(model.cost_date)
+    for shop_id, currency, day, amount, count in db.execute(query):
         row = output[shop_id]
         row['ad_record_count'] += count
-        rate = Decimal(1) if currency == 'CNY' else rates.get((shop_id, currency))
+        rate = rates.rate(currency, shop_id)
         if rate is None and amount:
             row['ad_missing_currencies'].append(currency)
+            daily[(shop_id, day)][model] = None
         else:
+            previous = Decimal(money(row['amount']))
             row['amount'] += amount * (rate if rate is not None else Decimal(0))
+            # 分日差额吸收分位尾差，使趋势合计与店铺汇总一致。
+            bucket = daily[(shop_id, day)]
+            if bucket.get(model, 0) is not None:
+                bucket[model] += Decimal(money(row['amount'])) - previous
     for row in output.values():
         row['ad_missing_currencies'].sort()
         row['amount'] = None if row['ad_missing_currencies'] else row['amount'].quantize(CENT, rounding=ROUND_HALF_UP)
@@ -521,14 +674,13 @@ def list_ad_costs(scope=Depends(query_scope), page: int = Query(1, ge=1),
     names = {s.id: s.name for s in shops}
     query = ad_cost_query(user, shops, start, end)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    rates = {(r.shop_id, r.currency): r.rate for r in db.scalars(select(FinanceExchangeRate).where(
-        FinanceExchangeRate.shop_id.in_(names)))}
+    rates = CompanyRates(db, user.company_id)
     items = []
     with localcontext() as context:
         context.prec = 64
         for row in db.scalars(query.order_by(FinanceAdCost.cost_date.desc(), FinanceAdCost.shop_id,
                 FinanceAdCost.currency).offset((page - 1) * page_size).limit(page_size)):
-            rate = Decimal(1) if row.currency == 'CNY' else rates.get((row.shop_id, row.currency))
+            rate = rates.rate(row.currency, row.shop_id)
             missing = rate is None and row.amount != 0
             items.append({'id': row.id, 'shop_id': row.shop_id, 'shop_name': names[row.shop_id],
                 'cost_date': row.cost_date.isoformat(), 'currency': row.currency, 'amount': str(row.amount),
@@ -552,8 +704,7 @@ def _calculate(db, user, shops, start, end):
         items[item.order_id].append(item)
     costs = {(c.shop_id, c.base_sku): c.unit_cost for c in db.scalars(select(FinanceShopSkuCost).where(
         FinanceShopSkuCost.company_id == user.company_id, FinanceShopSkuCost.shop_id.in_(shop_names)))}
-    rates = {(r.shop_id, r.currency): r.rate for r in db.scalars(select(FinanceExchangeRate).where(
-        FinanceExchangeRate.shop_id.in_(shop_names)))}
+    rates = CompanyRates(db, user.company_id)
     summaries = {s.id: {'shop_id': s.id, 'shop_name': s.name, 'order_count': 0, 'converted_count': 0,
         'calculated_count': 0, 'erp_only_count': 0, 'sales': Decimal(0), 'settlement': Decimal(0),
         'cost': Decimal(0), 'profit': Decimal(0)} for s in shops}
@@ -568,7 +719,7 @@ def _calculate(db, user, shops, start, end):
         converted = bool(currencies)
         currency_rows = []
         for currency, raw in sorted(currencies.items()):
-            rate = Decimal(1) if currency == 'CNY' else rates.get((order.shop_id, currency))
+            rate = rates.rate(currency, order.shop_id)
             if rate is None:
                 converted = False
                 statuses.append('缺汇率')
@@ -589,7 +740,7 @@ def _calculate(db, user, shops, start, end):
                 'unit_cost': money(unit_cost), 'line_cost': money(unit_cost * item.quantity) if unit_cost is not None else None}
             details.append(detail)
             sku_row = sku_rows.setdefault((order.shop_id, item.base_sku), {'shop_id': order.shop_id,
-                'shop_name': shop_names[order.shop_id], 'base_sku': item.base_sku, 'quantity': 0, 'order_count': 0,
+                'shop_name': shop_names[order.shop_id], 'base_sku': item.base_sku, 'quantity': 0, 'accounted_quantity': 0, 'order_count': 0,
                 'unit_cost': detail['unit_cost'],
                 '_orders': set()})
             sku_row['quantity'] += item.quantity
@@ -612,6 +763,8 @@ def _calculate(db, user, shops, start, end):
                 summary['settlement'] += settlement
             if ready:
                 summary['calculated_count'] += 1
+                for item in items[order.id]:
+                    sku_rows[order.shop_id, item.base_sku]['accounted_quantity'] += item.quantity
                 summary['cost'] += cost
                 summary['profit'] += profit
         else:
@@ -620,17 +773,60 @@ def _calculate(db, user, shops, start, end):
             'order_number': order.order_number, 'paid_at': timestamp(order.paid_at), 'has_bill': bool(currencies),
             'statuses': sorted(set(statuses)) or ['已核算'], 'sales': money(revenue), 'settlement': money(settlement),
             'cost': money(cost), 'profit': money(profit), 'currencies': currency_rows, 'items': details,
-            'bills': [{'settlement_id': b.settlement_id, 'sku_id': b.sku_id or None, 'currency': b.currency,
+            'bills': [{'source': 'matrix' if b.matrix_shop_id else 'manual', 'settlement_id': b.settlement_id, 'sku_id': b.sku_id or None, 'currency': b.currency,
                       'settlement': str(b.settlement), 'revenue': str(b.revenue),
                       'source_details': b.source_details or []} for b in bills[order.id]]})
     total = {'shop_id': None, 'shop_name': '合计', **{key: sum(s[key] for s in summaries.values()) for key in (
         'order_count', 'converted_count', 'calculated_count', 'erp_only_count', 'sales', 'settlement', 'cost', 'profit')}}
     output_summaries = []
-    advertising = ad_summaries(db, user, shops, start, end, rates)
+    daily = defaultdict(lambda: defaultdict(Decimal))
+    advertising = cost_summaries(db, user, shops, start, end, rates, FinanceAdCost, daily)
+    expenses = cost_summaries(db, user, shops, start, end, rates, FinanceExpense, daily)
+    for order in rows:
+        day = datetime.fromisoformat(order["paid_at"]).astimezone(LOCAL_TIMEZONE).date()
+        bucket = daily[(order["shop_id"], day)]
+        if order["has_bill"]:
+            bucket["count"] += 1
+            for field in ("profit", "sales", "settlement"):
+                if order[field] is not None:
+                    bucket[field] += Decimal(order[field])
+                    bucket[field + "_count"] += 1
+    trend = defaultdict(list)
+    totals = defaultdict(lambda: defaultdict(Decimal))
+    for (_, day), bucket in daily.items():
+        for key, value in bucket.items():
+            if value is None or totals[day][key] is None:
+                totals[day][key] = None
+            else:
+                totals[day][key] += value
+    daily.update({(None, day): bucket for day, bucket in totals.items()})
+    for (shop_id, day), bucket in sorted(daily.items(), key=lambda pair: pair[0][1]):
+        ads, extra = bucket[FinanceAdCost], bucket[FinanceExpense]
+        point = dict(day=day.isoformat(), ad_cost=money(ads), other_cost=money(extra),
+                     order_count=int(bucket["count"]))
+        for field in ("profit", "sales", "settlement"):
+            value = bucket[field] if bucket[field + "_count"] or not bucket["count"] else None
+            if field == "profit":
+                value = None if None in (ads, extra, value) else value - ads - extra
+            point[field] = money(value)
+        trend[shop_id].append(point)
+    unresolved = dict(db.execute(select(FinanceDispute.shop_id, func.count()).join(FinanceOrder,
+        (FinanceOrder.shop_id == FinanceDispute.shop_id) & (FinanceOrder.order_number == FinanceDispute.order_number))
+        .where(FinanceDispute.company_id == user.company_id, FinanceDispute.decision.is_(None),
+               FinanceDispute.shop_id.in_(shop_names), FinanceOrder.paid_at.between(start, end))
+        .group_by(FinanceDispute.shop_id)).all())
+    unresolved[None] = sum(unresolved.values())
     for summary in [*summaries.values(), total]:
         ad = advertising[summary['shop_id']]
         profit = summary['profit'] if summary['calculated_count'] or not summary['order_count'] else None
-        output_summaries.append({**summary, 'pending_count': summary['order_count'] - summary['calculated_count'],
+        extra = expenses[summary['shop_id']]
+        net = None if None in (profit, ad['amount'], extra['amount']) else profit - ad['amount'] - extra['amount']
+        partial = summary['order_count'] != summary['calculated_count'] or bool(summary['erp_only_count']) or net is None
+        conflict_count = unresolved.get(summary['shop_id'], 0)
+        partial = partial or bool(conflict_count)
+        output_summaries.append({**summary, 'net_profit': money(net), 'partial': partial, 'conflict_count': conflict_count,
+            'other_cost': money(extra['amount']), 'other_missing_currencies': extra['ad_missing_currencies'],
+            'trend': trend[summary['shop_id']], 'pending_count': summary['order_count'] - summary['calculated_count'],
             'sales': money(summary['sales']) if summary['converted_count'] or not summary['order_count'] else None,
             'settlement': money(summary['settlement']) if summary['converted_count'] or not summary['order_count'] else None,
             'cost': money(summary['cost']) if summary['calculated_count'] or not summary['order_count'] else None,
@@ -640,8 +836,13 @@ def _calculate(db, user, shops, start, end):
     for row in sku_rows.values():
         row['order_count'] = len(row.pop('_orders'))
         unit_cost = costs.get((row['shop_id'], row['base_sku']))
+        row['accounted_cost'] = money(unit_cost * row['accounted_quantity']) if unit_cost is not None else None
         row['total_cost'] = money(unit_cost * row['quantity']) if unit_cost is not None else None
     return rows, sorted(sku_rows.values(), key=lambda row: (row['base_sku'], row['shop_id'])), output_summaries
+
+
+def beijing(value):
+    return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
 
 
 @router.get('/results')
@@ -649,7 +850,10 @@ def results(scope=Depends(query_scope), order_page: int = Query(1, ge=1), sku_pa
             page_size: int = Query(20, ge=1, le=1000), sku_search: str = Query('', max_length=120),
             sku_page_size: int = Query(20, ge=1, le=1000),
             sku_cost_status: Literal['all', 'set', 'unset'] = Query('all'),
-            order_status: Literal['all', 'calculated', 'pending'] = Query('all'),
+            order_status: Literal['all', 'calculated', 'pending', 'settled', 'unsettled'] = Query('all'),
+            order_search: str = Query('', max_length=120),
+            reason: Literal['', '缺成本', '缺汇率', '缺后台账单', '缺 ERP'] = Query(''),
+            download_orders: bool = False,
             user: User = Depends(admin), db: Session = Depends(get_db)):
     shops, start, end = scope
     rows, skus, summaries = calculate(db, user, shops, start, end)
@@ -657,6 +861,18 @@ def results(scope=Depends(query_scope), order_page: int = Query(1, ge=1), sku_pa
         rows = [row for row in rows if '已核算' in row['statuses']]
     elif order_status == 'pending':
         rows = [row for row in rows if '已核算' not in row['statuses']]
+    elif order_status in ('settled', 'unsettled'):
+        rows = [row for row in rows if row['has_bill'] == (order_status == 'settled')]
+    if reason:
+        rows = [row for row in rows if reason in row['statuses']]
+    if term := order_search.strip().casefold():
+        rows = [row for row in rows if term in row['order_number'].casefold()]
+    if download_orders:
+        records = [(row['shop_name'], row['order_number'], beijing(row['paid_at']),
+                    *(Decimal(row[k]) if row[k] is not None else None for k in ('sales', 'settlement', 'cost', 'profit')),
+                    '、'.join(row['statuses'])) for row in rows]
+        return export_workbook('订单明细.xlsx', [('订单明细', ['店铺', '订单编号', '下单时间（北京时间）',
+            '销售额', '结算金额', '商品成本', '订单利润', '核算状态'], records)])
     skus = [s for s in skus if s['base_sku'].startswith(sku_search.strip())]
     if sku_cost_status != 'all':
         skus = [s for s in skus if (s['unit_cost'] is not None) == (sku_cost_status == 'set')]
@@ -689,8 +905,6 @@ def export_missing_bills(scope=Depends(query_scope), user: User = Depends(admin)
     shops, start, end = scope
     rows, _, _ = calculate(db, user, shops, start, end)
     rows = [row for row in rows if not row['has_bill']]
-    def beijing(value):
-        return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
     orders = [(row['shop_name'], row['order_number'], beijing(row['paid_at']),
                Decimal(row['cost']) if row['cost'] is not None else None, '缺后台账单') for row in rows]
     items = [(row['shop_name'], row['order_number'], item['platform_sku'], item['base_sku'], item['quantity'],
@@ -717,3 +931,273 @@ def export_pending_time(shop_ids: list[int] = Query(..., min_length=1, max_lengt
         ('订单汇总', ['店铺', '订单编号', '待处理'],
             [(names[row.shop_id], row.order_number, '补导 ERP 商品及下单时间') for row in orders]),
         ('账单明细', ['店铺', '订单编号', '结算单 ID', 'SKU ID', '货币', '总收入（原币）', '结算金额（原币）'], details)])
+
+
+@router.post('/imports/erp')
+def multi_import(file: UploadFile = File(...), sheet_name: str | None = Form(None),
+                 user: User = Depends(admin), db: Session = Depends(get_db)):
+    parsed = parse_upload(file, 'erp', sheet_name)
+    lock_company(db, user)
+    result = route_orders(db, user.company_id, list(parsed['orders']), parsed['orders'])
+    result['summary'] = (f"共 {result['total']} 单，匹配 {result['matched']}，"
+                         f"待匹配 {result['pending']}，冲突 {result['conflict']}")
+    record(db, user.company_id, user.id, None, 'multi_erp', result, file.filename or '')
+    commit(db)
+    return result
+
+
+class ExpenseInput(BaseModel):
+    shop_id: int
+    cost_date: date
+    currency: str = Field(default='CNY', pattern='^[A-Z]{3}$')
+    amount: str = Field(max_length=40)
+    note: str = Field(default='', max_length=523)
+
+
+@router.get('/expenses')
+def expenses(scope=Depends(query_scope), page: int = Query(1, ge=1), note: str = Query('', max_length=523),
+             page_size: int = Query(20, ge=1, le=1000),
+             user: User = Depends(admin), db: Session = Depends(get_db)):
+    shops, start, end = scope
+    query = ad_cost_query(user, shops, start, end, FinanceExpense)
+    if note.strip():
+        query = query.where(FinanceExpense.note.contains(note.strip(), autoescape=True))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rates = CompanyRates(db, user.company_id)
+    items = []
+    for row in db.scalars(query.order_by(FinanceExpense.cost_date.desc(), FinanceExpense.id.desc())
+                          .offset((page-1)*page_size).limit(page_size)):
+        rate = rates.rate(row.currency, row.shop_id)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            items.append(dict(id=row.id, shop_id=row.shop_id, cost_date=row.cost_date,
+                currency=row.currency, amount=str(row.amount), note=row.note, updated_by=row.updated_by,
+                updated_at=timestamp(row.updated_at), cny_amount=money(row.amount * rate) if rate else None))
+    return dict(total=total, items=items)
+
+
+def expense_row(db, user, expense_id):
+    row = db.get(FinanceExpense, expense_id)
+    if not row or row.company_id != user.company_id:
+        raise HTTPException(404, '费用不存在')
+    return row
+
+
+@router.post('/expenses')
+@router.put('/expenses/{expense_id}')
+def save_expense(payload: ExpenseInput, expense_id: int | None = None,
+                 user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shops_for(db, user, [payload.shop_id])
+    row = expense_row(db, user, expense_id) if expense_id is not None else FinanceExpense(company_id=user.company_id)
+    try:
+        row.amount = decimal_value(payload.amount, '费用金额', positive=True)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    row.shop_id, row.cost_date = payload.shop_id, payload.cost_date
+    row.currency, row.note, row.updated_by = payload.currency, payload.note.strip(), user.id
+    row.updated_at = datetime.utcnow()
+    db.add(row)
+    db.flush()
+    action = '修改' if expense_id else '新增'
+    record(db, user.company_id, user.id, row.shop_id, 'expense', dict(
+        summary=f"{action} #{row.id} · {row.cost_date} 其他成本 {row.amount} {row.currency}"))
+    commit(db)
+    return {'id': row.id}
+
+
+@router.delete('/expenses/{expense_id}')
+def delete_expense(expense_id: int, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    row = expense_row(db, user, expense_id)
+    record(db, user.company_id, user.id, row.shop_id, 'expense', dict(
+        summary=f"删除 #{row.id} · {row.cost_date} 其他成本 {row.amount} {row.currency}"))
+    db.delete(row)
+    commit(db)
+    return {'deleted': expense_id}
+
+
+@router.get('/exports/profit')
+def export_profit(scope=Depends(query_scope), user: User = Depends(admin), db: Session = Depends(get_db)):
+    _, _, summaries = calculate(db, user, *scope)
+    rows = [(s['shop_name'], s['order_count'], *[Decimal(s[k]) if s[k] is not None else None
+             for k in ('sales', 'settlement', 'cost', 'ad_cost', 'other_cost', 'net_profit')],
+             '部分核算' if s['partial'] else '已核算', s['order_count'] + s['erp_only_count'], s['erp_only_count'],
+             s['calculated_count'], s['pending_count'] + s['erp_only_count']) for s in summaries]
+    return export_workbook('店铺利润.xlsx', [('店铺利润', ['店铺', '已结算', '销售额', '结算金额',
+        '商品成本', '广告成本', '其他成本', '核算利润', '状态', '总订单', '未结算', '已核算', '待核算'], rows)])
+
+
+@router.get('/matrix')
+def matrix_choices(user: User = Depends(admin), db: Session = Depends(get_db)):
+    company = user.company_id
+    links = list(db.scalars(select(FinanceLink).where(FinanceLink.company_id == company)))
+    busy = set(db.scalars(select(FinanceSyncJob.shop_id).where(FinanceSyncJob.company_id == company)))
+    bound = {link.matrix_shop_id for link in links}
+    choices = []
+    names = {}
+    for env, shop in db.execute(select(MatrixEnvironment, MatrixShop).join(
+            MatrixShop, MatrixShop.id == MatrixEnvironment.shop_id).where(
+            MatrixEnvironment.company_id == company, MatrixShop.company_id == company)):
+        label = f"{shop.name} · MY · {shop.external_id or shop.verified_seller_id or env.container_code}"
+        names[env.id] = label
+        if shop.id not in bound and sync.identity(env, shop):
+            choices.append(dict(value=env.id, name=shop.name, label=label, shop_type=shop.shop_type, matrix_id=shop.id))
+    return dict(choices=choices, links={l.shop_id: dict(
+        name=names.get(l.environment_id, f"矩阵店铺 #{l.matrix_shop_id}") if sync.valid(db, l) else f"原矩阵店铺 #{l.matrix_shop_id}",
+        synced_at=timestamp(l.synced_at), status=('身份变化，已暂停' if not sync.valid(db, l) else
+        l.error or ('同步中' if l.shop_id in busy else '已同步'))) for l in links})
+
+
+def clear_jobs(db, company, shop):
+    db.execute(delete(FinanceSyncJob).where(FinanceSyncJob.company_id == company, FinanceSyncJob.shop_id == shop))
+
+
+def matrix_source(db, user, payload):
+    env = db.get(MatrixEnvironment, payload.environment_id)
+    source = db.get(MatrixShop, payload.matrix_id)
+    key = sync.identity(env, source)
+    if not key or source.company_id != user.company_id or source.shop_type not in ('local', 'cross_border'):
+        raise HTTPException(400, '请重新选择同公司、同类型的马来西亚店铺')
+    if db.scalar(select(FinanceLink).where(FinanceLink.matrix_shop_id == source.id)):
+        raise HTTPException(409, '店铺已关联，请刷新后重试')
+    return source, key
+
+
+def queue_matrix_link(db, user, shop_id, source, environment_id, key):
+    db.add(FinanceLink(company_id=user.company_id, shop_id=shop_id, environment_id=environment_id,
+                       matrix_shop_id=source.id, identity=key, created_by=user.id))
+    db.add(FinanceSyncJob(company_id=user.company_id, shop_id=shop_id))
+    record(db, user.company_id, user.id, shop_id, 'link', dict(summary=f'关联 {source.name} #{source.id}'))
+
+
+@router.put('/shops/{shop_id}/matrix')
+def link_matrix(shop_id: int, payload: LinkInput, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shop = shops_for(db, user, [shop_id])[0]
+    source, key = matrix_source(db, user, payload)
+    if shop.shop_type != source.shop_type:
+        raise HTTPException(400, '请重新选择同公司、同类型的马来西亚店铺')
+    if db.get(FinanceLink, shop_id):
+        raise HTTPException(409, '店铺已关联，请刷新后重试')
+    queue_matrix_link(db, user, shop_id, source, payload.environment_id, key)
+    commit(db)
+    return {'queued': True}
+
+
+@router.delete('/shops/{shop_id}/matrix')
+def unlink_matrix(shop_id: int, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shops_for(db, user, [shop_id])
+    link = db.get(FinanceLink, shop_id)
+    if link:
+        clear_jobs(db, user.company_id, shop_id)
+        db.execute(delete(FinanceDispute).where(FinanceDispute.shop_id == shop_id))
+        record(db, user.company_id, user.id, shop_id, 'link', dict(summary=f'解除关联 #{link.matrix_shop_id}'))
+        db.delete(link)
+        commit(db)
+    return {'linked': False}
+
+
+@router.post('/shops/{shop_id}/matrix/sync')
+def resync(shop_id: int, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shops_for(db, user, [shop_id])
+    link = db.get(FinanceLink, shop_id)
+    if not link or not sync.valid(db, link):
+        raise HTTPException(409, '请检查矩阵店铺身份与类型后重新关联')
+    clear_jobs(db, user.company_id, shop_id)
+    link.error = ''
+    db.add(FinanceSyncJob(company_id=user.company_id, shop_id=shop_id))
+    commit(db)
+    return {'queued': True}
+
+
+@router.get('/reconciliation')
+def reconciliation(kind: Literal['pending', 'conflict', 'missing_erp', 'missing_bill'], q: str = '',
+                   page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=1000),
+                   download: bool = False,
+                   user: User = Depends(admin), db: Session = Depends(get_db)):
+    names = dict(db.execute(select(FinanceShop.id, FinanceShop.name).where(
+        FinanceShop.company_id == user.company_id)).all())
+    if kind in ('pending', 'conflict'):
+        query = select(FinanceMatch.id, FinanceMatch.order_number, FinanceMatch.shop_id,
+                       FinanceMatch.state).where(FinanceMatch.company_id == user.company_id,
+                       FinanceMatch.state == kind, FinanceMatch.order_number.contains(q, autoescape=True))
+        if kind == 'conflict':
+            query = query.union_all(select(FinanceDispute.id, FinanceDispute.order_number, FinanceDispute.shop_id,
+                literal('bill')).where(FinanceDispute.company_id == user.company_id, FinanceDispute.decision.is_(None),
+                FinanceDispute.order_number.contains(q, autoescape=True)))
+    else:
+        billed = exists().where(FinanceBill.order_id == FinanceOrder.id)
+        query = select(FinanceOrder.id, FinanceOrder.order_number, FinanceOrder.shop_id, literal(kind)).where(
+            FinanceOrder.company_id == user.company_id, FinanceOrder.order_number.contains(q, autoescape=True),
+            (FinanceOrder.paid_at.is_(None) & billed) if kind == 'missing_erp' else
+            (FinanceOrder.paid_at.is_not(None) & ~billed))
+    sub = query.subquery()
+    total = db.scalar(select(func.count()).select_from(sub))
+    query = select(sub).order_by(sub.c.order_number, sub.c.id)
+    if not download:
+        query = query.offset((page - 1) * page_size).limit(page_size)
+    rows = [dict(id=i, order_number=n, shop_id=s, shop_name=names.get(s, '未分配'), state=k)
+            for i, n, s, k in db.execute(query)]
+    labels = dict(pending='ERP 待匹配', conflict='跨店冲突', bill='账单冲突', missing_erp='待补 ERP', missing_bill='缺少结算')
+    if download:
+        return export_workbook('对账.xlsx', [('对账', ['订单编号', '店铺', '状态'], [
+            (r['order_number'], r['shop_name'], labels[r['state']]) for r in rows])])
+    for r in rows:
+        if r['state'] == 'bill':
+            r['options'] = db.get(FinanceDispute, r['id']).options
+        elif r['state'] in ('pending', 'conflict'):
+            r['payload'] = db.get(FinanceMatch, r['id']).payload
+            r['candidates'] = list(db.scalars(select(FinanceOrder.shop_id).where(
+                FinanceOrder.company_id == user.company_id, FinanceOrder.order_number == r['order_number'],
+                (FinanceOrder.paid_at.is_not(None) | exists().where(FinanceBill.order_id == FinanceOrder.id)))))
+    return dict(items=rows, total=total)
+
+
+@router.post('/matches/{key}/{shop_id}')
+def assign_order(key: int, shop_id: int, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shops_for(db, user, [shop_id])
+    row = db.get(FinanceMatch, key)
+    if not row or row.company_id != user.company_id or row.state == 'matched':
+        raise HTTPException(409, '待匹配记录已变化，请刷新')
+    if row.state == 'conflict' and not db.scalar(select(FinanceOrder.id).where(
+            FinanceOrder.shop_id == shop_id, FinanceOrder.order_number == row.order_number,
+            (FinanceOrder.paid_at.is_not(None) | exists().where(FinanceBill.order_id == FinanceOrder.id)))):
+        raise HTTPException(409, '请选择候选店铺')
+    route_orders(db, user.company_id, [row.order_number], forced=shop_id)
+    record(db, user.company_id, user.id, shop_id, 'match', dict(summary=f'指定订单 {row.order_number} 归属'))
+    commit(db)
+    return {'matched': True}
+
+
+@router.post('/disputes/{key}/{choice}')
+def decide_bill(key: int, choice: str, options: dict, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    row = db.get(FinanceDispute, key)
+    if not row or row.company_id != user.company_id or row.decision or options != row.options:
+        raise HTTPException(409, '冲突记录已变化，请刷新')
+    link = db.get(FinanceLink, row.shop_id)
+    order = db.scalar(select(FinanceOrder).where(FinanceOrder.company_id == user.company_id,
+        FinanceOrder.shop_id == row.shop_id, FinanceOrder.order_number == row.order_number))
+    bills = list(db.scalars(select(FinanceBill).where(FinanceBill.order_id == order.id)))
+    if db.scalar(select(FinanceSyncJob.id).where(FinanceSyncJob.shop_id == row.shop_id)):
+        raise HTTPException(409, '该店铺正在同步，请稍后刷新再确认')
+    if not link or not sync.valid(db, link) or sync.snapshot(bills) != options['current']:
+        raise HTTPException(409, '账单已变化，请重新同步')
+    if choice != 'keep':
+        lines = options['choices'].get(choice)
+        if not lines or (link.identity['type'] == 'local' and len(lines) > 1):
+            raise HTTPException(400, '无有效来源或本土订单存在多币种，请先核对原始结算')
+        sync.apply_lines(db, order, bills, lines, link)
+        db.flush()
+        db.expire_all()
+        row.options = {**options, 'current': sync.snapshot(list(db.scalars(
+            select(FinanceBill).where(FinanceBill.order_id == order.id))))}
+        route_orders(db, user.company_id, [row.order_number])
+    row.decision = choice
+    record(db, user.company_id, user.id, row.shop_id, 'match', dict(summary=f'订单 {row.order_number} 账单选择 {choice}'))
+    commit(db)
+    return {'resolved': True}

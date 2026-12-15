@@ -98,6 +98,11 @@ def schedule_plan(db, identity, now=None):
 
 
 def cycle(factory=SessionLocal):
+    from ..finance_sync import run_jobs
+    try:
+        run_jobs(factory)
+    except Exception:
+        logger.exception("财务队列暂时不可用")
     with factory() as db:
         s.sweep(db)
         plan_ids=list(db.scalars(select(MatrixPlan.id).where(MatrixPlan.deleted.is_(False))))

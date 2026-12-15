@@ -993,6 +993,7 @@ class FinanceOrder(Base):
     __tablename__ = "finance_orders"
     __table_args__ = (
         UniqueConstraint("shop_id", "order_number", name="uq_finance_order"),
+        Index("ix_finance_company_number", "company_id", "order_number"),
         Index("ix_finance_order_scope_time", "company_id", "shop_id", "paid_at"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1004,6 +1005,7 @@ class FinanceOrder(Base):
 
 
 class FinanceBill(Base):
+    matrix_shop_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     __tablename__ = "finance_bills"
     __table_args__ = (UniqueConstraint("order_id", "settlement_id", "sku_id", name="uq_finance_bill"),)
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1067,7 +1069,17 @@ class FinanceShopSkuCost(Base):
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(18, 2))
 
 
+class FinanceCompanyRate(Base):
+    __tablename__ = "finance_company_rates"
+    __table_args__ = (UniqueConstraint("company_id", "currency", name="uq_finance_company_currency"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    currency: Mapped[str] = mapped_column(String(3))
+    rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+
+
 class FinanceExchangeRate(Base):
+    """迁移后仅保留未确认的旧店铺汇率，不再新增。"""
     __tablename__ = "finance_exchange_rates"
     __table_args__ = (UniqueConstraint("shop_id", "currency", name="uq_finance_exchange_rate"),)
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1106,3 +1118,64 @@ from .hub_v5.models import (MatrixCompany, MatrixDevice, MatrixEnvironment, Matr
     MatrixSync, MatrixPart, MatrixShop, MatrixPlan, MatrixPlanVersion, MatrixPreview,
     MatrixRun, MatrixItem, MatrixAttempt, MatrixEvent, MatrixCommand,
     MatrixCollection, MatrixFire, MatrixAudit, MatrixRelease)
+
+
+class FinanceExpense(Base):
+    __tablename__ = "finance_expenses"
+    __table_args__ = (Index("ix_expense_scope", "company_id", "shop_id", "cost_date"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    shop_id: Mapped[int]
+    cost_date: Mapped[date]
+    currency: Mapped[str] = mapped_column(String(3))
+    amount: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    note: Mapped[str] = mapped_column(String(523))
+    updated_by: Mapped[int]
+    updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class FinanceLink(Base):
+    __tablename__ = "finance_links"
+    shop_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    company_id: Mapped[int] = mapped_column(index=True)
+    matrix_shop_id: Mapped[int] = mapped_column(unique=True)
+    environment_id: Mapped[int] = mapped_column(unique=True)
+    identity: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[int]
+    synced_at: Mapped[datetime | None]
+    error: Mapped[str] = mapped_column(String(255), default="")
+
+
+class FinanceSyncJob(Base):
+    __tablename__ = "finance_sync_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    shop_id: Mapped[int] = mapped_column(index=True)
+    numbers: Mapped[list | None] = mapped_column(JSON)
+    cursor: Mapped[str] = mapped_column(String(120), default="")
+    attempts: Mapped[int] = mapped_column(default=0)
+    due: Mapped[datetime] = mapped_column(default=datetime.utcnow, index=True)
+
+
+class FinanceMatch(Base):
+    # 仅保存跨店导入的待处理内容，完成后保留归属以便重导。
+    __tablename__ = "finance_matches"
+    __table_args__ = (UniqueConstraint("company_id", "order_number", name="uq_finance_match"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    order_number: Mapped[str] = mapped_column(String(120))
+    shop_id: Mapped[int | None] = mapped_column(index=True)
+    manual: Mapped[bool] = mapped_column(default=False)
+    state: Mapped[str] = mapped_column(String(20))
+    payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class FinanceDispute(Base):
+    __tablename__ = "finance_disputes"
+    __table_args__ = (UniqueConstraint("shop_id", "order_number", name="uq_finance_dispute"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(index=True)
+    shop_id: Mapped[int]
+    order_number: Mapped[str] = mapped_column(String(120))
+    options: Mapped[dict] = mapped_column(JSON)
+    decision: Mapped[str | None] = mapped_column(String(60))

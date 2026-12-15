@@ -19,7 +19,7 @@ from app.database import Base, get_db
 from app.finance import router
 from app.finance_import import parse_workbook
 from app.models import (Company, FinanceAdCost, FinanceBill, FinanceErpItem, FinanceImport, FinanceOrder,
-    FinanceShop, FinanceShopSkuCost, FinanceExchangeRate, FinanceSkuCost, FinanceSkuMapping, FinanceTemplateCost, ProductTemplate, Role, User)
+    FinanceShop, FinanceShopSkuCost, FinanceCompanyRate, FinanceExchangeRate, FinanceSkuCost, FinanceSkuMapping, FinanceTemplateCost, ProductTemplate, Role, User)
 from app.schema_version import alembic_config
 from app.security import create_access_token
 
@@ -101,7 +101,7 @@ class FinanceTests(TestCase):
 
     def settings(self, cost='5', rate='1.63'):
         self.ok(self.request('PUT', '/finance/sku-costs', json={'items':[{'shop_id':self.shop,'base_sku':sku} for sku in ['Y1AA001']], 'unit_cost':cost}))
-        self.ok(self.request('PUT', '/finance/exchange-rates', json={'items': [{'shop_id': self.shop, 'currency': 'MYR', 'rate': rate}]}))
+        self.ok(self.request('PUT', '/finance/exchange-rates', json={'items': [{'currency': 'MYR', 'rate': rate}]}))
 
     def deletion_preview(self, shop=None, uid=1):
         return self.request('GET', f'/finance/shops/{shop or self.shop}/deletion-preview', uid=uid)
@@ -116,9 +116,9 @@ class FinanceTests(TestCase):
             'shop_ids': shops or [self.shop], 'paid_from': '2026-10-01T00:00:00+08:00',
             'paid_to': '2026-10-25T23:59:59.999999+08:00', **kwargs})
 
-    def ad_rate(self, rate='7', currency='USD', shop=None):
+    def ad_rate(self, rate='7', currency='USD'):
         self.ok(self.request('PUT', '/finance/exchange-rates', json={'items': [
-            {'shop_id': shop or self.shop, 'currency': currency, 'rate': rate}]}))
+            {'currency': currency, 'rate': rate}]}))
 
     def test_ad_daily_aggregation_summary_rows_zero_and_partial_reimport(self):
         rows = [['2026-10-20 00:00:00', '1.001', 'usd'], [date(2026, 10, 20), '2.002', 'USD'],
@@ -285,7 +285,7 @@ class FinanceTests(TestCase):
             db.add(FinanceSkuCost(company_id=1, base_sku='legacy', unit_cost=Decimal('9')))
             db.commit()
         preview = self.ok(self.deletion_preview())
-        self.assertEqual(preview['counts'], {'orders':1,'bills':1,'erp_items':1,'sku_costs':1,'exchange_rates':1,'ad_costs':0})
+        self.assertEqual(preview['counts'], {'orders':1,'bills':1,'erp_items':1,'sku_costs':1,'exchange_rates':0,'ad_costs':0})
         self.assertEqual(self.ok(self.delete_finance_shop(preview))['counts'], preview['counts'])
         with self.sessions() as db:
             self.assertIsNone(db.get(FinanceShop, self.shop))
@@ -324,7 +324,7 @@ class FinanceTests(TestCase):
         # 无需现存店铺也可读取历史。
         self.assertTrue(self.ok(self.request('GET','/finance/imports')))
 
-    def test_delete_last_shop_and_recreate_without_old_settings(self):
+    def test_recreated_shop_keeps_company_rate_but_not_sku_costs(self):
         self.ok(self.upload('platform',[bill()]))
         self.ok(self.upload('erp',[erp()]))
         self.settings()
@@ -340,7 +340,7 @@ class FinanceTests(TestCase):
         self.ok(self.upload('erp',[erp()],shop=recreated))
         result=self.ok(self.query(shops=[recreated]))
         self.assertEqual(result['skus']['items'][0]['unit_cost'],None)
-        self.assertEqual(self.ok(self.request('GET','/finance/settings'))['rates'][0]['rate'],None)
+        self.assertEqual(Decimal(self.ok(self.request('GET','/finance/settings'))['rates'][0]['rate']), Decimal('1.63'))
 
     def test_deletion_permission_name_and_token_validation(self):
         preview=self.ok(self.deletion_preview())
@@ -369,7 +369,6 @@ class FinanceTests(TestCase):
             lambda:self.upload('platform',[bill(amount='21')]),
             lambda:self.upload('erp',[erp(quantity=2)]),
             lambda:self.request('PUT','/finance/sku-costs',json={'items':[{'shop_id':self.shop,'base_sku':'Y1AA001'}],'unit_cost':'6'}),
-            lambda:self.request('PUT','/finance/exchange-rates',json={'items':[{'shop_id':self.shop,'currency':'MYR','rate':'1.7'}]}),
             lambda:self.upload('erp',[erp(quantity=2)]),
         ]
         for mutate in mutations:
@@ -396,7 +395,7 @@ class FinanceTests(TestCase):
 
     def test_writes_recheck_shop_after_company_lock(self):
         from app.finance import lock_company
-        for action in ('import','edit','rates','costs'):
+        for action in ('import','edit','costs'):
             with self.subTest(action=action):
                 shop=self.ok(self.request('POST','/finance/shops',json={'name':action}))['id']
                 def remove_then_lock(db,user):
@@ -407,7 +406,6 @@ class FinanceTests(TestCase):
                 with patch('app.finance.lock_company',side_effect=remove_then_lock):
                     if action=='import': response=self.upload('platform',[bill()],shop=shop)
                     elif action=='edit': response=self.request('PATCH',f'/finance/shops/{shop}',json={'name':'changed','shop_type':'local'})
-                    elif action=='rates': response=self.request('PUT','/finance/exchange-rates',json={'items':[{'shop_id':shop,'currency':'MYR','rate':'1'}]})
                     else: response=self.request('PUT','/finance/sku-costs',json={'items':[{'shop_id':shop,'base_sku':'Y1AA001'}],'unit_cost':'2'})
                 self.assertEqual(response.status_code,404,response.text)
                 with self.sessions() as db:
@@ -730,13 +728,21 @@ class FinanceTests(TestCase):
                 self.assertEqual(result['orders']['total'],len(numbers))
                 self.assertEqual(result['total'],baseline['total'])
                 self.assertEqual(result['skus'],baseline['skus'])
+        self.assertEqual(self.ok(self.query(order_status='settled'))['orders']['total'], 5)
+        self.assertEqual(self.ok(self.query(order_status='unsettled'))['orders']['items'][0]['order_number'], 'erp-only')
+        self.assertEqual(sum(r['accounted_quantity'] for r in baseline['skus']['items']), 1)
+        filters = dict(order_status='pending', reason='缺成本', order_search='O', page_size=1)
+        self.assertEqual(self.ok(self.query(**filters))['orders']['total'], 2)
+        workbook = load_workbook(BytesIO(self.query(**filters, download_orders=True).content))
+        self.assertEqual({c.value for c in workbook.active['B'][1:]}, {'cost', 'both'})
+        workbook.close()
         page=self.ok(self.query(order_status='pending',page_size=1,order_page=2))
         self.assertEqual(page['orders']['total'],5)
         self.assertEqual(len(page['orders']['items']),1)
         self.assertNotEqual(page['orders']['items'][0]['order_number'],'done')
         for status in ('invalid','missing_bill','missing_erp','missing_cost','missing_rate'):
             self.assertEqual(self.query(order_status=status).status_code,422)
-        self.ok(self.request('PUT','/finance/exchange-rates',json={'items':[{'shop_id':self.shop,'currency':'MYR','rate':'1'}]}))
+        self.ok(self.request('PUT','/finance/exchange-rates',json={'items':[{'currency':'MYR','rate':'1'}]}))
         self.assertEqual({r['order_number'] for r in self.ok(self.query(order_status='calculated'))['orders']['items']},
             {'done','rate'})
         pending=self.ok(self.query(order_status='pending'))['orders']['items']
@@ -774,11 +780,53 @@ class FinanceTests(TestCase):
         self.assertEqual(self.query(paid_from='2025-12-31T16:00:00Z',
             paid_to='2027-01-01T15:59:59.999999Z').status_code,400)
 
+    def test_company_rate_applies_to_new_shop_orders_ads_expenses_and_is_isolated(self):
+        self.ad_rate('2','MYR')
+        other = self.ok(self.request('POST', '/finance/shops', json={'name': '新店'}))['id']
+        for shop in (self.shop, other):
+            self.ok(self.upload('platform', [bill()], shop=shop))
+            self.ok(self.upload('erp', [erp()], shop=shop))
+            self.ok(self.upload('advertising', [['2026-10-20','5','MYR']], shop=shop))
+            self.ok(self.request('POST','/finance/expenses',json=dict(
+                shop_id=shop,cost_date='2026-10-20',note='人工',currency='MYR',amount='3')))
+        self.assertEqual(len(self.ok(self.request('GET','/finance/settings'))['rates']), 1)
+        self.assertEqual(self.ok(self.request('GET','/finance/settings',uid=4))['rates'], [])
+        payload = dict(items=[dict(currency='MYR',rate='3')])
+        for uid in (2,3,5):
+            self.assertEqual(self.request('PUT','/finance/exchange-rates',uid=uid,json=payload).status_code,403)
+        self.ok(self.request('PUT','/finance/exchange-rates',uid=4,json=payload))
+        for rate in (2,3):
+            if rate == 3:
+                self.ok(self.request('PUT','/finance/exchange-rates',json=payload))
+            rows = self.ok(self.query(shops=[self.shop,other]))['summaries']
+            for row in rows:
+                self.assertEqual([Decimal(row[k]) for k in ('settlement','ad_cost','other_cost')],
+                                 [20*rate,5*rate,3*rate])
+        self.assertEqual(self.request('PUT','/finance/exchange-rates',
+            json=dict(items=payload['items']*2)).status_code,400)
+        self.assertEqual(self.request('PUT','/finance/exchange-rates',
+            json=dict(items=[dict(shop_id=self.shop,currency='MYR',rate='8')])).status_code,422)
+
+    def test_conflicting_legacy_rates_are_used_until_company_confirmation(self):
+        other = self.ok(self.request('POST','/finance/shops',json={'name':'旧店'}))['id']
+        for shop, rate in [(self.shop,2),(other,3)]:
+            self.ok(self.upload('advertising',[['2026-10-20','5','MYR']],shop=shop))
+            with self.sessions() as db:
+                db.add(FinanceExchangeRate(shop_id=shop,currency='MYR',rate=rate))
+                db.commit()
+        row, = self.ok(self.request('GET','/finance/settings'))['rates']
+        self.assertIsNone(row['rate'])
+        self.assertEqual(len(row['legacy']),2)
+        self.assertEqual(self.ok(self.query(shops=[self.shop,other]))['total']['ad_cost'],'25.00')
+        self.ad_rate('4','MYR')
+        self.assertEqual(self.ok(self.query(shops=[self.shop,other]))['total']['ad_cost'],'40.00')
+        self.assertEqual(self.ok(self.request('GET','/finance/settings'))['rates'][0]['legacy'],[])
+
     def test_multishop_same_number_pagination_and_missing_rates_partial_summary(self):
         other = self.ok(self.request('POST', '/finance/shops', json={'name': '另一店铺'}))['id']
         for shop in (self.shop, other):
             self.ok(self.upload('erp', [erp()], shop=shop))
-            self.ok(self.upload('platform', [bill()], shop=shop))
+            self.ok(self.upload('platform', [bill(currency='MYR' if shop == self.shop else 'USD')], shop=shop))
         self.settings()
         result = self.ok(self.query(shops=[self.shop,other],page_size=1))
         self.assertEqual(len(result['orders']['items']), 1)
@@ -856,6 +904,44 @@ class FinanceTests(TestCase):
         self.assertEqual(self.request('PUT','/finance/sku-costs',uid=4,json={'items':[{'shop_id':self.shop,'base_sku':sku} for sku in ['Y1AA001']],'unit_cost':'99'}).status_code,404)
         self.assertEqual(self.request('POST','/finance/sku-mappings',json={'base_skus':['Y1AA001'],'mode':'auto'}).status_code,404)
         self.assertEqual(self.request('PUT','/finance/template-costs',json={'items':[]}).status_code,404)
+
+    def test_sku_maintenance_across_dates_and_shops(self):
+        other = self.ok(self.request('POST', '/finance/shops', json={'name':'第二店'}))['id']
+        self.ok(self.upload('erp', [erp(), erp('o2', 'Y1AA001-L'), erp('o3', 'y1aa001-L')]))
+        self.ok(self.upload('erp', [erp(paid='2024-01-01 12:00:00')], shop=other))
+        self.ok(self.request('PUT', '/finance/sku-costs', json=dict(
+            items=[dict(shop_id=other, base_sku='Y1AA001')], unit_cost='0')))
+        def fetch(uid=1, **params):
+            return self.request('GET', '/finance/sku-costs', uid=uid, params=dict(shop_ids=[self.shop,other], **params))
+        data = self.ok(fetch(page_size=1))
+        self.assertEqual(data['counts'], {'all':3,'set':1,'unset':2})
+        self.assertEqual(len(data['items']), 1)
+        configured = self.ok(fetch(sku_cost_status='set', sku_search='Y1'))
+        self.assertEqual(configured['counts'], {'all':2,'set':1,'unset':1})
+        self.assertEqual(configured['total'], 1)
+        row = configured['items'][0]
+        self.assertEqual((row['shop_id'], row['unit_cost']), (other,'0.00'))
+        self.assertTrue(row['updated_at'])
+        self.assertEqual(self.ok(fetch(sku_cost_status='unset'))['total'], 2)
+        self.assertEqual(self.ok(fetch(paid_from='2026-10-01T00:00:00Z', paid_to='2026-11-01T00:00:00Z'))['total'], 2)
+        self.assertEqual(fetch(paid_to='2026-11-01T00:00:00Z').status_code, 400)
+        self.assertEqual(fetch(uid=4).status_code, 404)
+        self.assertEqual(fetch(uid=2).status_code, 403)
+
+    def test_sku_cost_page_sizes_and_full_page_update(self):
+        self.ok(self.upload('erp', [erp(order=f'o{i//50}', sku=f'SKU{i:04d}-S') for i in range(2001)]))
+        def fetch(size, page=1):
+            return self.request('GET', '/finance/sku-costs', params=dict(
+                shop_ids=[self.shop], page_size=size, page=page, sku_cost_status='unset'))
+        for size in (200, 500, 1000, 2000):
+            rows = self.ok(fetch(size))['items']
+            self.assertEqual(len(rows), size)
+        self.assertEqual(self.ok(fetch(2000, 2))['items'][0]['base_sku'], 'SKU2000')
+        self.assertEqual(fetch(2001).status_code, 422)
+        items = [dict(shop_id=self.shop, base_sku=row['base_sku']) for row in rows]
+        result = self.ok(self.request('PUT', '/finance/sku-costs', json=dict(items=items, unit_cost='1')))
+        self.assertEqual(result['updated'], 2000)
+        self.assertEqual(self.ok(fetch(2000))['total'], 1)
 
     def test_shop_sku_costs_are_independent_and_batches_validate_all_pairs(self):
         other = self.ok(self.request('POST', '/finance/shops', json={'name':'第二店'}))['id']
@@ -1036,10 +1122,289 @@ class FinanceTests(TestCase):
         for uid in (2,3,5):
             self.assertEqual(self.request('PUT','/finance/sku-costs',uid=uid,json={'items':[{'shop_id':self.shop,'base_sku':sku} for sku in ['Y1AA001']],'unit_cost':'2'}).status_code,403)
         for currency, value in [('MYR','0'),('MYR','-2'),('CNY','2')]:
-            self.assertEqual(self.request('PUT','/finance/exchange-rates',json={'items':[{'shop_id':self.shop,'currency':currency,'rate':value}]}).status_code,400)
+            self.assertEqual(self.request('PUT','/finance/exchange-rates',json={'items':[{'currency':currency,'rate':value}]}).status_code,400)
+
+
+    def multi(self, *rows, uid=1):
+        return self.request('POST', '/finance/imports/erp', uid=uid,
+                            files={'file': ('erp.xlsx', workbook(ERP_HEADERS, rows))})
+
+    def test_history_operator_names_are_scoped_to_company(self):
+        with self.sessions() as db:
+            for uid in (2, 0, 4, 999):
+                db.add(FinanceImport(company_id=1, shop_id=self.shop, created_by=uid,
+                                     kind='matrix', filename='', counts={}))
+            db.commit()
+        history = self.ok(self.request('GET', '/finance/imports?include_settings=true'))
+        self.assertEqual({row['created_by']: row['created_by_name'] for row in history},
+                         {2: '用户2', 0: None, 4: None, 999: None})
+
+    def test_reconciliation_page_size_and_full_export(self):
+        self.ok(self.upload('platform', [bill(f'O{i:02d}') for i in range(53)]))
+        url = '/finance/reconciliation?kind=missing_erp'
+        self.assertEqual(len(self.ok(self.request('GET', url))['items']), 20)
+        second = self.ok(self.request('GET', url + '&page_size=50&page=2'))
+        self.assertEqual(second['total'], 53)
+        self.assertEqual([row['order_number'] for row in second['items']], ['O50', 'O51', 'O52'])
+        for size in (0, 1001):
+            self.assertEqual(self.request('GET', url + f'&page_size={size}').status_code, 422)
+        export = self.request('GET', url + '&page_size=50&page=2&download=true')
+        sheet = load_workbook(BytesIO(export.content)).active
+        self.assertEqual(sheet.max_row, 54)
+
+    def test_multi_route_late_conflict_and_manual_pin(self):
+        shops = [self.shop] + [self.ok(self.request('POST', '/finance/shops', json={'name': str(n)}))['id']
+                                for n in range(2)]
+        for i, shop in enumerate(shops):
+            self.ok(self.upload('platform', [bill(str(i))], shop=shop))
+        incoming = [erp(str(i)) for i in range(4)]
+        result = self.ok(self.multi(*incoming))
+        self.assertEqual((result['matched'], result['pending'], len(result['shops'])), (3, 1, 3))
+        self.assertEqual(self.ok(self.multi(*incoming))['shops'][str(self.shop)]['unchanged'], 1)
+        self.ok(self.upload('platform', [bill('3'), bill('1')]))
+        conflicts = self.ok(self.request('GET', '/finance/reconciliation?kind=conflict'))
+        self.assertEqual(conflicts['total'], 1)
+        key = conflicts['items'][0]['id']
+        self.ok(self.request('POST', f'/finance/matches/{key}/{self.shop}'))
+        self.assertEqual(self.ok(self.multi(erp('1', quantity=9)))['matched'], 1)
+        orders = self.ok(self.query(shops))['orders']['items']
+        self.assertEqual(len(orders), 4)
+        order = next(o for o in orders if o['order_number'] == '1')
+        self.assertEqual((order['shop_id'], order['items'][0]['quantity']), (self.shop, 9))
+        self.assertEqual(self.request('GET', '/finance/reconciliation?kind=conflict&download=true').status_code, 200)
+        self.assertEqual(self.multi(erp(), uid=2).status_code, 403)
+        self.assertEqual(self.ok(self.multi(erp('0'), uid=4))['pending'], 1)
+
+    def matrix_setup(self, kind='cross_border'):
+        from app.hub_v5.models import MatrixEnvironment, MatrixShop
+        if kind == 'local':
+            self.ok(self.request('PATCH', f'/finance/shops/{self.shop}', json={'shop_type': kind, 'name':'本土'}))
+        with self.sessions() as db:
+            db.add(MatrixEnvironment(id=3, company_id=1, hub_identity='h', container_code='m',
+                                     name='MY', shop_id=2, observed_site='MY', shop_type=kind))
+            db.add(MatrixShop(id=2, company_id=1, environment_id=3, name='MY', site='MY', shop_type=kind))
+            db.commit()
+        self.link_url = f'/finance/shops/{self.shop}/matrix'
+        self.link_data = dict(environment_id=3, matrix_id=2)
+
+    def matrix_write(self, owner=2, amount=10, local=False, day=10):
+        from app.hub_v5.models import MatrixEnvironment
+        from app.hub_v5.settlements import save_report
+        with self.sessions() as db:
+            env = db.get(MatrixEnvironment, 3)
+            when = date(2026, 10, day)
+            key = ('o1', when, 'CNY') if local else ('o1', 's1', 'sku1')
+            parsed = ({key:(when, 'CNY', Decimal(30), Decimal(amount))}, {key:[]}, {})
+            save_report(db, 1, owner, env, parsed)
+            db.commit()
+
+    def test_batch_matrix_import_is_atomic(self):
+        from app.hub_v5.models import MatrixEnvironment, MatrixShop
+        from app.models import FinanceLink, FinanceSyncJob
+        self.matrix_setup()
+        with self.sessions() as db:
+            db.add(MatrixEnvironment(id=4, company_id=1, hub_identity='h', container_code='n',
+                                     name='本土', shop_id=5, observed_site='MY', shop_type='local'))
+            db.add(MatrixShop(id=5, company_id=1, environment_id=4, name='本土', site='MY', shop_type='local'))
+            db.commit()
+        url = '/finance/shops/from-matrix'
+        first = dict(name='跨境一', matrix=self.link_data)
+        second = dict(name='本土二', matrix=dict(environment_id=4, matrix_id=5))
+        for batch, status in [([], 400), ([first, first], 400),
+                              ([first, dict(second, name='测试店铺')], 409),
+                              ([first, dict(second, name=' 跨境一 ')], 409),
+                              ([first, dict(second, matrix=dict(environment_id=4, matrix_id=99))], 400)]:
+            self.assertEqual(self.request('POST', url, json=batch).status_code, status)
+        with self.sessions() as db:
+            self.assertEqual(list(db.scalars(select(FinanceShop.id))), [self.shop])
+            self.assertIsNone(db.scalar(select(FinanceLink)))
+            self.assertIsNone(db.scalar(select(FinanceSyncJob)))
+        shops = self.ok(self.request('POST', url, json=[first, second]))
+        self.assertEqual([(s['name'], s['shop_type']) for s in shops], [('跨境一', 'cross_border'), ('本土二', 'local')])
+        with self.sessions() as db:
+            self.assertEqual(list(db.scalars(select(FinanceSyncJob.shop_id).order_by(FinanceSyncJob.shop_id))),
+                             [s['id'] for s in shops])
+            self.assertEqual([db.get(FinanceLink, s['id']).matrix_shop_id for s in shops], [2, 5])
+
+    def test_create_from_matrix(self):
+        from app.models import FinanceSyncJob
+        self.matrix_setup('local')
+        choice = self.ok(self.request('GET', '/finance/matrix'))['choices'][0]
+        self.assertEqual(choice['name'], 'MY')
+        payload = dict(name=choice['name'], matrix=self.link_data)
+        self.assertEqual(self.request('POST', '/finance/shops', uid=4, json=payload).status_code, 400)
+        self.assertEqual(self.request('POST', '/finance/shops', json={**payload, 'name':'本土'}).status_code, 409)
+        shop = self.ok(self.request('POST', '/finance/shops', json=payload))
+        self.assertEqual((shop['name'], shop['shop_type']), ('MY', 'local'))
+        matrix = self.ok(self.request('GET', '/finance/matrix'))
+        self.assertEqual(matrix['choices'], [])
+        self.assertEqual(matrix['links'][str(shop['id'])]['status'], '同步中')
+        self.assertEqual(self.request('POST', '/finance/shops', json={**payload, 'name':'重复'}).status_code, 409)
+        with self.sessions() as db:
+            self.assertEqual(list(db.scalars(select(FinanceSyncJob.shop_id))), [shop['id']])
+            self.assertEqual(set(db.scalars(select(FinanceShop.id))), {self.shop, shop['id']})
+
+    def test_sync_retry_duplicate_link_and_cross_company(self):
+        from app.finance_sync import run_jobs
+        from app.models import FinanceSyncJob
+        self.matrix_setup()
+        other = self.ok(self.request('POST','/finance/shops',json={'name':'第二家'}))['id']
+        self.assertEqual(self.request('PUT', self.link_url, uid=4, json=self.link_data).status_code,404)
+        self.assertEqual(self.request('PUT', self.link_url, uid=2, json=self.link_data).status_code,403)
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        self.assertEqual(self.request('PUT', f'/finance/shops/{other}/matrix', json=self.link_data).status_code,409)
+        self.matrix_write()
+        with patch('app.finance_sync.sync_page',side_effect=RuntimeError('模拟失败')), self.assertLogs('app.finance_sync'):
+            run_jobs(self.sessions)
+        with self.sessions() as db:
+            jobs = list(db.scalars(select(FinanceSyncJob)))
+            self.assertEqual(len(jobs),2)
+            for job in jobs:
+                self.assertEqual(job.attempts,1)
+                job.due = datetime(2020,1,1)
+            db.commit()
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.request('GET','/finance/reconciliation?kind=missing_erp'))['total'],1)
+        with self.sessions() as db:
+            self.assertIsNone(db.scalar(select(FinanceSyncJob)))
+            self.assertEqual(len(list(db.scalars(select(FinanceBill)))),1)
+
+    def test_profit_export_trend_and_cost_history(self):
+        self.ok(self.upload('platform',[bill(currency='CNY')]))
+        self.ok(self.multi(erp()))
+        self.settings()
+        self.ok(self.request('POST','/finance/expenses',json=dict(
+            shop_id=self.shop,cost_date='2026-10-21',note='人工',amount='3')))
+        total = self.ok(self.query())['total']
+        self.assertEqual(total['net_profit'], '12.00')
+        self.assertNotIn('margin', total)
+        self.assertEqual([x['profit'] for x in total['trend']],['15.00','-3.00'])
+        history=self.ok(self.request('GET','/finance/imports?include_settings=true'))
+        self.assertTrue({'expense','sku','rate','multi_erp'}.issubset({r['kind'] for r in history}))
+        params=dict(shop_ids=self.shop, paid_from='2026-10-01T00:00:00+08:00',paid_to='2026-10-30T00:00:00+08:00')
+        response=self.request('GET','/finance/exports/profit',params=params)
+        workbook=load_workbook(BytesIO(response.content))
+        self.assertEqual(workbook.active['H3'].value,12)
+        self.assertEqual(workbook.active['I1'].value, '状态')
+        self.assertEqual(workbook.active.max_column, 13)
+        workbook.close()
+
+    def test_worker_backfill_update_and_dispute(self):
+        from app.finance_sync import run_jobs
+        from app.hub_v5.models import MatrixSettlementOrder, MatrixEnvironment
+        self.matrix_setup()
+        self.matrix_write()
+        with self.sessions() as db:
+            db.add(MatrixSettlementOrder(company_id=1, owner_id=2, environment_id=3, shop_type='cross_border',
+                order_number='only', order_created_at=datetime.utcnow(), order_items=[{'sku':'wrong'}]))
+            db.commit()
+        self.assertEqual(self.request('GET','/finance/matrix',uid=2).status_code,403)
+        self.assertEqual(self.ok(self.request('GET','/finance/matrix',uid=4))['choices'],[])
+        self.ok(self.multi(erp(),erp('only')))
+        self.ok(self.request('PUT',self.link_url,json=self.link_data))
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'10.00')
+        self.assertEqual(self.ok(self.request('GET','/finance/reconciliation?kind=pending'))['total'],1)
+        self.matrix_write(amount=15)
+        self.matrix_write(owner=1, amount=15)
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'15.00')
+        self.matrix_write(owner=1, amount=25)
+        run_jobs(self.sessions)
+        row = self.ok(self.request('GET','/finance/reconciliation?kind=conflict'))['items'][0]
+        self.ok(self.request('POST',f"/finance/disputes/{row['id']}/1",json=row['options']))
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'25.00')
+        self.ok(self.request('POST',self.link_url+'/sync'))
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.request('GET','/finance/reconciliation?kind=conflict'))['total'],0)
+        with self.sessions() as db:
+            db.get(MatrixEnvironment,3).shop_type='local'
+            db.commit()
+        self.assertIn('暂停',self.ok(self.request('GET','/finance/matrix'))['links'][str(self.shop)]['status'])
+        self.ok(self.request('DELETE',self.link_url))
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'25.00')
+
+    def test_local_full_reaggregate_and_manual_conflict(self):
+        from app.finance_sync import run_jobs
+        self.matrix_setup('local')
+        self.ok(self.request('PUT',self.link_url,json=self.link_data))
+        self.ok(self.upload('erp',[erp()]))
+        self.ok(self.upload('platform',[bill(currency='CNY',amount='8')]))
+        self.matrix_write(local=True)
+        self.matrix_write(local=True,day=11,amount=12)
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'8.00')
+        row = self.ok(self.request('GET','/finance/reconciliation?kind=conflict'))['items'][0]
+        self.ok(self.request('POST',f"/finance/disputes/{row['id']}/0",json=row['options']))
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'22.00')
+        self.matrix_write(local=True,day=11,amount=2)
+        run_jobs(self.sessions)
+        self.assertEqual(self.ok(self.query())['total']['settlement'],'12.00')
+        self.ok(self.delete_finance_shop(self.ok(self.deletion_preview()), name='本土'))
+
+    def test_expenses_daily_no_orders(self):
+        data=dict(shop_id=self.shop,cost_date='2026-10-10',note='仓储',amount='15',currency='MYR')
+        key=self.ok(self.request('POST','/finance/expenses',json=data))['id']
+        params = dict(shop_ids=[self.shop], paid_from='2026-10-01T00:00:00+08:00',
+                      paid_to='2026-10-25T23:59:59+08:00')
+        item = self.ok(self.request('GET', '/finance/expenses', params=params))['items'][0]
+        self.assertEqual(item['note'], '仓储')
+        self.assertNotIn('category', item)
+        for term, expected in [('仓',1), ('运费',0), ('%',0)]:
+            self.assertEqual(self.ok(self.request('GET', '/finance/expenses', params=dict(params, note=term)))['total'], expected)
+        self.assertIsNone(self.ok(self.query())['total']['net_profit'])
+        self.ok(self.request('PUT','/finance/exchange-rates',json={'items':[dict(currency='MYR',rate='2')]}))
+        result=self.ok(self.query())
+        self.assertEqual(result['total']['net_profit'],'-30.00')
+        self.assertEqual(result['summaries'][0]['trend'][0]['profit'],'-30.00')
+        self.assertEqual(self.ok(self.query(paid_from='2026-10-11T00:00:00+08:00'))['total']['net_profit'],'0.00')
+        self.ok(self.request('PUT',f'/finance/expenses/{key}',json={**data,'amount':'20'}))
+        self.assertEqual(self.ok(self.query())['total']['net_profit'],'-40.00')
+        self.assertEqual(self.request('DELETE',f'/finance/expenses/{key}',uid=4).status_code,404)
+        self.ok(self.request('DELETE',f'/finance/expenses/{key}'))
+        self.assertEqual(self.ok(self.query())['total']['net_profit'],'0.00')
 
 
 class FinanceMigrationTests(TestCase):
+    def test_expense_notes_migration(self):
+        from sqlalchemy import MetaData, Table
+        with create_engine('sqlite://').begin() as conn:
+            config = alembic_config(conn)
+            command.upgrade(config, '20261214_103')
+            old = Table('finance_expenses', MetaData(), autoload_with=conn)
+            rows = [('人工', ''), ('其他', '快递'), ('仓储', '租金'), ('服务费', '租'*500), ('其他', '')]
+            conn.execute(old.insert(), [
+                dict(id=i, company_id=1, shop_id=2, cost_date=date(2026, 11, 1), category=kind,
+                     currency='CNY', amount=10, note=note, updated_by=1, updated_at=datetime(2026, 11, 1))
+                for i, (kind, note) in enumerate(rows, 1)])
+            command.upgrade(config, '20261215_104')
+            current = Table('finance_expenses', MetaData(), autoload_with=conn)
+            self.assertNotIn('category', current.c)
+            self.assertEqual(list(conn.scalars(select(current.c.note).order_by(current.c.id))),
+                             ['人工', '快递', '仓储 · 租金', '服务费 · '+'租'*500, ''])
+            self.assertIn('ix_expense_scope', {idx.name for idx in current.indexes})
+            command.downgrade(config, '20261214_103')
+            self.assertEqual(list(conn.execute(select(old.c.category, old.c.note).order_by(old.c.id))), rows)
+
+    def test_company_rates_upgrade_and_downgrade(self):
+        with create_engine('sqlite://').begin() as conn:
+            config = alembic_config(conn)
+            command.upgrade(config, '20261214_102')
+            conn.execute(FinanceShop.__table__.insert(), [
+                dict(id=i,company_id=c,name=str(i)) for i,c in [(1,1),(2,1),(3,2)]])
+            original = [(1,'USD',7),(2,'USD',7),(1,'MYR',2),(2,'MYR',3),(3,'USD',8)]
+            conn.execute(FinanceExchangeRate.__table__.insert(), [
+                dict(shop_id=shop,currency=currency,rate=rate) for shop,currency,rate in original])
+            command.upgrade(config, '20261214_103')
+            c, old = FinanceCompanyRate, FinanceExchangeRate
+            self.assertEqual(sorted(conn.execute(select(c.company_id,c.currency,c.rate))),
+                             [(1,'USD',7),(2,'USD',8)])
+            query = select(old.shop_id,old.currency,old.rate)
+            self.assertEqual(sorted(conn.execute(query)),[(1,'MYR',2),(2,'MYR',3)])
+            command.downgrade(config,'20261214_102')
+            self.assertEqual(sorted(conn.execute(query)),sorted(original))
+
+
     def test_ad_cost_migration_unique_key_and_downgrade_preserves_shops(self):
         engine = create_engine('sqlite://')
         with engine.begin() as connection:
@@ -1107,7 +1472,7 @@ class FinanceMigrationTests(TestCase):
             ])
             command.upgrade(config,'head')
             self.assertEqual(connection.scalar(select(FinanceShop.shop_type)),'cross_border')
-            restored=connection.execute(select(FinanceBill.__table__).order_by(FinanceBill.id)).mappings().all()
+            restored=connection.execute(select(*[c for c in FinanceBill.__table__.columns if c.name != 'matrix_shop_id']).order_by(FinanceBill.id)).mappings().all()
             self.assertEqual({r['sku_id'] for r in restored},{'A','a',''})
             self.assertEqual(sum(r['settlement'] for r in restored),Decimal('8'))
             self.assertEqual(sum(len(r['source_details']) for r in restored),3)
@@ -1115,7 +1480,7 @@ class FinanceMigrationTests(TestCase):
             constraint=next(c for c in inspect(connection).get_unique_constraints('finance_bills') if c['name']=='uq_finance_bill')
             self.assertEqual(constraint['column_names'],['order_id','settlement_id','sku_id'])
             command.downgrade(config,'20261026_47')
-            rows=connection.execute(select(FinanceBill.__table__)).mappings().all()
+            rows=connection.execute(select(*[c for c in FinanceBill.__table__.columns if c.name != 'matrix_shop_id'])).mappings().all()
             self.assertEqual(len(rows),2)
             self.assertEqual(sum(r['settlement'] for r in rows),Decimal('8'))
             self.assertNotIn('shop_type',{c['name'] for c in inspect(connection).get_columns('finance_shops')})
@@ -1138,7 +1503,7 @@ class FinanceMigrationTests(TestCase):
                 FinanceBill.currency,FinanceBill.settlement,FinanceBill.revenue]
             before=connection.execute(select(*columns).order_by(FinanceBill.id)).all()
             command.upgrade(config,'20261026_47')
-            merged=connection.execute(select(FinanceBill.__table__).order_by(FinanceBill.id)).mappings().all()
+            merged=connection.execute(select(*[c for c in FinanceBill.__table__.columns if c.name != 'matrix_shop_id']).order_by(FinanceBill.id)).mappings().all()
             self.assertEqual(len(merged),4)
             self.assertEqual((merged[0]['settlement'],merged[0]['revenue']),(Decimal('1'),Decimal('3')))
             self.assertEqual([r['sku_id'] for r in merged[0]['source_details']],['A','B'])
@@ -1178,7 +1543,7 @@ class FinanceMigrationTests(TestCase):
             connection.execute(Company.__table__.insert().values(id=1,name='已有公司',is_active=True,created_at=datetime.utcnow()))
             command.upgrade(config,'head')
             finance_tables={t.name for t in Base.metadata.tables.values() if t.name.startswith('finance_')}
-            self.assertEqual(len(finance_tables),11)
+            self.assertEqual(len(finance_tables),17)
             self.assertTrue(finance_tables.issubset(inspect(connection).get_table_names()))
             command.downgrade(config,'20261025_44')
             self.assertFalse(finance_tables.intersection(inspect(connection).get_table_names()))

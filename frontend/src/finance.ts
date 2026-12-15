@@ -5,7 +5,7 @@ export function beijingInput(value: Date): string {
   return new Date(value.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
 }
 export function financeDefaults(now = new Date()) {
-  return { start: beijingInput(new Date(now.getTime() - 29 * 86400000)), end: beijingInput(now) }
+  return financeRangePreset('lastMonth',now)
 }
 export function financeInstant(value: string, boundary:'start'|'end'='start'): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('请选择有效的开始和结束日期')

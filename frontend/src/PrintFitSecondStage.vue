@@ -238,7 +238,7 @@ watch([library, () => props.token, folderId, page, pageSize, imagesRetry], async
     <div v-show="expanded" id="print-fit-options-content" class="print-fit-content" :class="{ 'has-references': referenceCount }">
       <div class="print-fit-references">
         <div v-for="item in rows" :key="item.library" class="print-fit-field">
-          <span>{{ item.label }}</span>
+          <span>{{ item.referenceLabel }}</span>
           <article v-if="item.image" class="print-fit-reference">
             <button type="button" class="print-fit-thumb" :aria-label="`预览 ${item.image.name}`" @click="preview=item.image">
               <img :src="imageUrl(item.image.image_url)" :alt="item.image.name" />
@@ -246,14 +246,14 @@ watch([library, () => props.token, folderId, page, pageSize, imagesRetry], async
             <div class="print-fit-reference-info">
               <span class="print-fit-file-name" :title="item.image.name">{{ item.image.name }}</span>
               <div class="print-fit-actions">
-                <button type="button" :data-reference-picker="item.library" :aria-label="`更换${item.label}图片`" :disabled="disabled"
+                <button type="button" :data-reference-picker="item.library" :aria-label="`更换${item.referenceLabel}`" :disabled="disabled"
                   @click="openPicker(item.library)">更换</button>
-                <button type="button" :aria-label="`清除${item.label}图片`" :disabled="disabled"
+                <button type="button" :aria-label="`清除${item.referenceLabel}`" :disabled="disabled"
                   @click="clearReference(item.library)">清除</button>
               </div>
             </div>
           </article>
-          <button v-else type="button" class="print-fit-reference print-fit-add" :data-reference-picker="item.library" :aria-label="`选择${item.label}图片`"
+          <button v-else type="button" class="print-fit-reference print-fit-add" :data-reference-picker="item.library" :aria-label="`选择${item.referenceLabel}`"
             :disabled="disabled" @click="openPicker(item.library)">
             <span class="print-fit-add-icon" aria-hidden="true">+</span>
             <span class="print-fit-reference-info">选择图片</span>
@@ -265,7 +265,7 @@ watch([library, () => props.token, folderId, page, pageSize, imagesRetry], async
         <div class="creative-requirement-editor print-fit-prompt-editor" :class="{ 'has-error': promptError }">
           <textarea id="print-fit-second-prompt" ref="promptField" v-model="prompt" rows="5" maxlength="1000" required :disabled="disabled" :aria-invalid="!!promptError"
             :aria-describedby="promptError ? 'print-fit-prompt-error' : undefined"
-            placeholder="例如：以街景为背景，使用自然光，保留原印花和服装版型。"></textarea>
+            placeholder="「商品图」指第一段生成的印花贴合图。请结合已选参考图描述想要的效果。&#10;例如：让人模参考图中的模特穿上商品图中的衣服，在背景参考图的场景中摆出姿势参考图中的动作，保持胸前印花清晰可见。"></textarea>
           <div class="creative-requirement-tools">
             <div class="print-fit-preset-controls">
               <select aria-label="选择二段提示词预设" :aria-describedby="!presets.length ? 'print-fit-preset-note' : undefined"

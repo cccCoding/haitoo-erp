@@ -4,8 +4,11 @@ import { beijingInput, validateFinanceDateRange } from './finance'
 import { financeDatePresets, financeMonth, financeMonthGrid, financeRangePreset, financeRangeSpan, financeWindowDays, shiftFinanceDate } from './finance'
 import type { FinanceDatePreset } from './finance'
 
-const props=withDefaults(defineProps<{start:string;end:string;disabled?:boolean;required?:boolean;clearable?:boolean;teleportTo?:string}>(),
-  {required:true,clearable:true,teleportTo:'body'})
+const props=withDefaults(defineProps<{start:string;end:string;label?:string;disabled?:boolean;required?:boolean;clearable?:boolean;teleportTo?:string;presetKeys?:readonly FinanceDatePreset[]}>(),
+  {label:'下单日期',required:true,clearable:true,teleportTo:'body'})
+const presets=computed(()=>props.presetKeys
+  ? props.presetKeys.map(key=>financeDatePresets.find(item=>item.key===key)!)
+  : financeDatePresets)
 const emit=defineEmits<{'update:start':[string];'update:end':[string]}>()
 const root=ref<HTMLElement|null>(null),trigger=ref<HTMLButtonElement|null>(null),panel=ref<HTMLElement|null>(null)
 const open=ref(false),draftStart=ref(''),draftEnd=ref(''),hoverDate=ref(''),pickingEnd=ref(false)
@@ -19,7 +22,7 @@ const previewRange=computed(()=>{
   const start=draftStart.value,end=draftEnd.value || (pickingEnd.value ? hoverDate.value : '')
   return start && end ? [start,end].sort() : [start,start]
 })
-const display=computed(()=>props.start && props.end ? `${props.start}  至  ${props.end}` : '请选择下单日期范围')
+const display=computed(()=>props.start && props.end ? `${props.start}  至  ${props.end}` : (props.required?'请选择'+props.label+'范围':'不限日期'))
 function monthLabel(month:string) { const [year,value]=month.split('-'); return `${year} 年 ${Number(value)} 月` }
 function reposition() {
   if (!open.value || !trigger.value || !panel.value) return
@@ -35,7 +38,7 @@ async function show() {
   if (props.disabled) return
   if (open.value) { close(); return }
   openedAt.value=new Date(); today.value=beijingInput(openedAt.value); draftStart.value=props.start; draftEnd.value=props.end
-  chosenPreset.value=financeDatePresets.find(item=>{
+  chosenPreset.value=presets.value.find(item=>{
     const range=financeRangePreset(item.key,openedAt.value)
     return range.start===props.start && range.end===props.end
   })?.key ?? null
@@ -99,12 +102,12 @@ onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);window.
 
 <template>
   <div ref="root" class="finance-range-field">
-    <span class="finance-range-label">下单日期 <b v-if="required">*</b></span>
-    <button ref="trigger" class="finance-range-trigger" type="button" aria-label="下单日期范围" aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="show" @keydown.esc.prevent="close()"><span aria-hidden="true">▦</span><span :class="{'is-placeholder':!start || !end}">{{display}}</span><span aria-hidden="true">⌄</span></button>
+    <span class="finance-range-label">{{label}} <b v-if="required">*</b></span>
+    <button ref="trigger" class="finance-range-trigger" type="button" :aria-label="label+'范围'" aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="show" @keydown.esc.prevent="close()"><span aria-hidden="true">▦</span><span :class="{'is-placeholder':!start || !end}">{{display}}</span><span aria-hidden="true">⌄</span></button>
   </div>
   <Teleport :to="teleportTo" defer>
-    <div v-if="open" ref="panel" class="finance-range-panel" :style="panelStyle" role="dialog" aria-label="选择下单日期范围" @keydown.esc.stop.prevent="close()">
-      <aside class="finance-range-presets" aria-label="快捷日期范围"><button v-for="item in financeDatePresets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
+    <div v-if="open" ref="panel" class="finance-range-panel" :style="panelStyle" role="dialog" :aria-label="'选择'+label+'范围'" @keydown.esc.stop.prevent="close()">
+      <aside class="finance-range-presets" aria-label="快捷日期范围"><button v-for="item in presets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
       <div class="finance-range-main">
         <div class="finance-range-inputs"><label>开始日期<input v-model="draftStart" type="date" aria-label="开始日期" @change="edited('start')"/></label><span aria-hidden="true">→</span><label>结束日期<input v-model="draftEnd" type="date" aria-label="结束日期" @change="edited('end')"/></label></div>
         <div class="finance-range-calendars">

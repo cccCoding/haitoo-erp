@@ -27,7 +27,7 @@ def export_workbook(filename, sheets):
                     cell.number_format = 'yyyy-mm-dd hh:mm:ss'
         for cell in sheet[1]:
             cell.font = Font(bold=True, color='FFFFFF')
-            cell.fill = PatternFill('solid', fgColor='6043D4')
+            cell.fill = PatternFill('solid', fgColor='2456E8')
         sheet.freeze_panes = 'A2'
         sheet.row_dimensions[1].height = 24
         sheet.auto_filter.ref = sheet.dimensions

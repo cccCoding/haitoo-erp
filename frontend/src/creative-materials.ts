@@ -26,9 +26,9 @@ export interface CreativePromptPreset {
 }
 
 export const printFitReferenceLibraries = [
-  { library: 'models', label: '人模库', field: 'model_image_id' },
-  { library: 'backgrounds', label: '背景库', field: 'background_image_id' },
-  { library: 'poses', label: '姿势库', field: 'pose_image_id' },
+  { library: 'models', label: '人模库', referenceLabel: '人模参考图', field: 'model_image_id' },
+  { library: 'backgrounds', label: '背景库', referenceLabel: '背景参考图', field: 'background_image_id' },
+  { library: 'poses', label: '姿势库', referenceLabel: '姿势参考图', field: 'pose_image_id' },
 ] as const
 
 type PrintFitReference = typeof printFitReferenceLibraries[number]

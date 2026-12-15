@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { defaultFinanceShop, financeDefaults, financeInstant, financeOverviewAmounts, financeQueryKey, validateFinanceQuery, validateFinanceUnitCost } from '../src/finance.ts'
 
-test('Default range includes thirty calendar days through today in Beijing time',()=>{
+test('Default range covers the previous calendar month in Beijing time',()=>{
   const range=financeDefaults(new Date('2026-10-25T04:15:16.900Z'))
-  assert.deepEqual(range,{start:'2026-09-26',end:'2026-10-25'})
-  assert.deepEqual(financeDefaults(new Date('2026-10-24T16:00:00Z')),range)
-  assert.equal(financeInstant(range.start),'2026-09-25T16:00:00.000Z')
-  assert.equal(financeInstant(range.end,'end'),'2026-10-25T15:59:59.999999Z')
+  assert.deepEqual(range,{start:'2026-09-01',end:'2026-09-30'})
+  assert.deepEqual(financeDefaults(new Date('2026-09-30T16:00:00Z')),range)
+  assert.equal(financeInstant(range.start),'2026-08-31T16:00:00.000Z')
+  assert.equal(financeInstant(range.end,'end'),'2026-09-30T15:59:59.999999Z')
   assert.equal(financeInstant('2024-02-29'),'2024-02-28T16:00:00.000Z')
   assert.throws(()=>financeInstant('2026-10-25T12:15'))
 })
