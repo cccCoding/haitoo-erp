@@ -1,4 +1,4 @@
-"""矩阵结算到财务的单向、可重放同步。只读取结算行。"""
+"""矩阵结算到财务的单向、可重放同步。订单仅用于归属，金额只读取结算行。"""
 import logging
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -6,31 +6,14 @@ from decimal import Decimal, localcontext
 
 from sqlalchemy import select, exists
 
-from .hub_v5.models import (MatrixEnvironment, MatrixShop, MatrixSettlementOrder as Source,
+from .hub_v5.models import (MatrixSettlementOrder as Source,
                             MatrixSettlementLine, MatrixLocalSettlementLine)
 from .models import (Company, FinanceOrder, FinanceBill, FinanceLink,
                      FinanceSyncJob, FinanceDispute)
-from .finance_match import route_orders, record
+from .finance_match import route_orders, record, identity, valid, recheck_link
 
 logger = logging.getLogger(__name__)
 PAGE = 400
-
-
-def identity(env, shop):
-    if not env or not shop or env.company_id != shop.company_id or env.shop_id != shop.id:
-        return None
-    if (env.override_site or env.observed_site) != "MY" or shop.site != "MY" or env.shop_type != shop.shop_type:
-        return None
-    if shop.environment_id not in (None, env.id):
-        return None
-    return dict(site=shop.site, type=shop.shop_type, seller=shop.verified_seller_id,
-                external=shop.external_id, hub=env.hub_identity, code=env.container_code)
-
-
-def valid(db, link):
-    env = db.get(MatrixEnvironment, link.environment_id)
-    shop = db.get(MatrixShop, link.matrix_shop_id)
-    return identity(env, shop) == link.identity and env.company_id == link.company_id
 
 
 def enqueue(db, company, environment_id, numbers):
@@ -134,9 +117,9 @@ def sync_page(db, link, numbers, model):
             db.delete(dispute)
         apply_lines(db, order, old, incoming, link)
     db.flush()
-    result = route_orders(db, link.company_id, list(data))
+    result = route_orders(db, link.company_id, numbers)
     record(db, link.company_id, 0, link.shop_id, "matrix", dict(
-        summary=f"检查 {len(data)} 单，账单冲突 {conflicts} 单，补配 ERP {sum(sum(v.values()) for v in result['shops'].values())} 单"))
+        summary=f"检查 {len(numbers)} 单，账单冲突 {conflicts} 单，补配 ERP {sum(sum(v.values()) for v in result['shops'].values())} 单"))
 
 
 def source_scope(link):
@@ -150,13 +133,14 @@ def process(db, job):
         db.delete(job)
         return
     if not valid(db, link):
+        recheck_link(db, link.company_id, link.shop_id)
         link.error = "店铺身份或类型已变化，已暂停同步"
         db.delete(job)
         return
     model = MatrixLocalSettlementLine if link.identity["type"] == "local" else MatrixSettlementLine
     if job.numbers is None:
         numbers = list(db.scalars(select(Source.order_number).where(*source_scope(link),
-            Source.order_number > job.cursor, exists().where(model.order_id == Source.id))
+            Source.order_number > job.cursor, (Source.order_created_at.is_not(None) | exists().where(model.order_id == Source.id)))
             .distinct().order_by(Source.order_number).limit(PAGE)))
     else:
         numbers = job.numbers[:PAGE]

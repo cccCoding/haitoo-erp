@@ -2,9 +2,102 @@
 from collections import defaultdict
 from datetime import datetime
 
-from sqlalchemy import exists, select
+from sqlalchemy import case, exists, func, select, tuple_
 
-from .models import FinanceBill, FinanceErpItem, FinanceMatch, FinanceOrder, FinanceImport
+from .hub_v5.models import MatrixEnvironment, MatrixShop, MatrixSettlementOrder as Source
+from .models import FinanceLink, FinanceBill, FinanceErpItem, FinanceMatch, FinanceOrder, FinanceImport
+
+
+def identity(env, shop):
+    if not env or not shop or env.company_id != shop.company_id or env.shop_id != shop.id:
+        return None
+    if (env.override_site or env.observed_site) != "MY" or shop.site != "MY" or env.shop_type != shop.shop_type:
+        return None
+    if shop.environment_id not in (None, env.id):
+        return None
+    return dict(site=shop.site, type=shop.shop_type, seller=shop.verified_seller_id,
+                external=shop.external_id, hub=env.hub_identity, code=env.container_code)
+
+
+def valid(db, link):
+    env = db.get(MatrixEnvironment, link.environment_id)
+    shop = db.get(MatrixShop, link.matrix_shop_id)
+    return identity(env, shop) == link.identity and env.company_id == link.company_id
+
+
+def linked_shops(db, company):
+    links = {}
+    for link, env, shop in db.execute(select(FinanceLink, MatrixEnvironment, MatrixShop)
+            .select_from(FinanceLink)
+            .outerjoin(MatrixEnvironment, MatrixEnvironment.id == FinanceLink.environment_id)
+            .outerjoin(MatrixShop, MatrixShop.id == FinanceLink.matrix_shop_id)
+            .where(FinanceLink.company_id == company)):
+        links[link.environment_id] = None
+        if env and env.company_id == company and identity(env, shop) == link.identity:
+            links[env.id] = (env.shop_type, link.shop_id)
+    return links
+
+
+def pending_status(db, company, q):
+    """先按订单聚合多个采集账号的命中结果，再统计原因和分页。"""
+    links = linked_shops(db, company)
+    valid_keys = [(env, link[0]) for env, link in links.items() if link]
+    priority = case(
+        (tuple_(Source.environment_id, Source.shop_type).in_(valid_keys), 3),
+        (Source.environment_id.in_(list(links)), 2),
+        (Source.id.is_not(None), 1), else_=0)
+    reason = case({3: 'ready', 2: 'invalid', 1: 'unlinked'}, value=func.max(priority), else_='missing')
+    return (select(FinanceMatch.id, FinanceMatch.order_number, reason.label('reason'))
+        .outerjoin(Source, (Source.company_id == FinanceMatch.company_id) &
+                   (Source.order_number == FinanceMatch.order_number) & Source.order_created_at.is_not(None))
+        .where(FinanceMatch.company_id == company, FinanceMatch.state == 'pending',
+               FinanceMatch.order_number.contains(q, autoescape=True))
+        .group_by(FinanceMatch.id, FinanceMatch.order_number)).subquery()
+
+
+def matrix_evidence(db, company, numbers):
+    """同环境的多个采集账号只算一家店。结算占位行没有订单创建时间。"""
+    result = defaultdict(lambda: dict(matrix=set(), names=set()))
+    links = linked_shops(db, company)
+    query = select(Source.order_number, Source.environment_id, Source.shop_type,
+                   MatrixEnvironment.name, MatrixShop.name).select_from(Source).outerjoin(
+        MatrixEnvironment, (MatrixEnvironment.id == Source.environment_id) &
+        (MatrixEnvironment.company_id == company)).outerjoin(
+        MatrixShop, (MatrixShop.id == MatrixEnvironment.shop_id) & (MatrixShop.company_id == company)
+    ).where(Source.company_id == company, Source.order_number.in_(numbers),
+            Source.order_created_at.is_not(None)).distinct()
+    for number, env_id, kind, env_name, name in db.execute(query):
+        item = result[number]
+        item['names'].add(name or env_name or f'环境 #{env_id}')
+        link = links.get(env_id)
+        if link and kind == link[0]:
+            item['matrix'].add(link[1])
+    return result
+
+
+def evidence(db, company, numbers, tracked, matrix=None):
+    if matrix is None:
+        matrix = matrix_evidence(db, company, numbers)
+    orders = defaultdict(dict)
+    details = {n: dict(matrix=sorted(matrix[n]['matrix']), bill=[], specified=[]) for n in numbers}
+    for order, billed in db.execute(select(FinanceOrder, exists().where(
+            FinanceBill.order_id == FinanceOrder.id)).where(
+            FinanceOrder.company_id == company, FinanceOrder.order_number.in_(numbers))):
+        n = order.order_number
+        if n not in details:
+            continue
+        orders[n][order.shop_id] = order
+        if billed:
+            details[n]['bill'].append(order.shop_id)
+        row = tracked.get(n)
+        # 自动归属产生的 ERP 明细不能成为它自己的匹配依据。
+        if order.paid_at and not (row and row.shop_id == order.shop_id and not row.manual):
+            details[n]['specified'].append(order.shop_id)
+    return orders, details
+
+
+def candidates(detail):
+    return set(detail['matrix'] + detail['bill'] + detail['specified'])
 
 
 def write_items(db, existing_orders, orders, counts):
@@ -48,32 +141,44 @@ def matches(db, company, numbers):
         FinanceMatch.company_id == company, FinanceMatch.order_number.in_(numbers)))}
 
 
+def recheck_link(db, company, shop):
+    affected = list(db.scalars(select(FinanceMatch.order_number).where(
+        FinanceMatch.company_id == company, FinanceMatch.manual.is_(False),
+        (FinanceMatch.shop_id == shop) | (FinanceMatch.state == 'conflict'))))
+    return route_orders(db, company, affected)
+
+
 def confirm_specified(db, company, shop, numbers):
     for batch in chunks(numbers):
         for row in matches(db, company, batch).values():
             if row.shop_id in (None, shop):
+                row.match_source, row.matched_at = 'specified', datetime.utcnow()
                 row.shop_id, row.manual, row.payload, row.state = shop, True, None, "matched"
 
 
 def route_orders(db, company, numbers, incoming=None, forced=None):
-    """只用有账单的财务订单匹配。结算迟到时也检查之前自动匹配的归属。"""
+    """统一校验矩阵订单、财务账单与指定导入，迟到的证据也会触发复核。"""
     groups = defaultdict(lambda: dict(created=0, updated=0, unchanged=0))
-    result = dict(total=len(numbers), matched=0, pending=0, conflict=0, shops=groups)
+    result = dict(total=len(numbers), matched=0, pending=0, conflict=0, shops=groups, sources=defaultdict(int))
     for batch in chunks(numbers):
         tracked = matches(db, company, batch)
         if incoming is None:
             batch = list(tracked)
         if not batch:
             continue
-        candidates = defaultdict(dict)
-        specified = defaultdict(set)
-        for order, billed in db.execute(select(FinanceOrder, exists().where(
-                FinanceBill.order_id == FinanceOrder.id)).where(
-                FinanceOrder.company_id == company, FinanceOrder.order_number.in_(batch))):
-            if billed or order.paid_at:
-                candidates[order.order_number][order.shop_id] = order
-            if order.paid_at:
-                specified[order.order_number].add(order.shop_id)
+        orders, details = evidence(db, company, batch, tracked)
+        # 解绑时可能整批撤销归属，一次加载这批需要保留的商品明细。
+        rollback_ids = []
+        for number in batch:
+            row = tracked.get(number)
+            if row and row.shop_id and not row.manual and candidates(details[number]) != {row.shop_id}:
+                old = orders[number].get(row.shop_id)
+                if old and old.paid_at:
+                    rollback_ids.append(old.id)
+        rollback_lines = defaultdict(list)
+        if rollback_ids:
+            for line in db.scalars(select(FinanceErpItem).where(FinanceErpItem.order_id.in_(rollback_ids))):
+                rollback_lines[line.order_id].append(line)
         targets = defaultdict(dict)
         values = {}
         for number in batch:
@@ -84,32 +189,43 @@ def route_orders(db, company, numbers, incoming=None, forced=None):
             if incoming is not None:
                 data = incoming[number]
                 row.payload = dict(time=data["ordered_at"].isoformat(), items=data["items"])
-            options = candidates[number]
+            detail = details[number]
+            options = candidates(detail)
+            previous = orders[number].get(row.shop_id)
             target = forced or (row.shop_id if row.manual else None)
             if target is None and len(options) == 1:
                 target = next(iter(options))
+            if previous and previous.paid_at and not row.manual and row.shop_id != target:
+                lines = rollback_lines[previous.id]
+                if row.payload is None:
+                    row.payload = dict(time=previous.paid_at.isoformat(), items={
+                        i.platform_sku: (i.base_sku, i.quantity) for i in lines})
+                for line in lines:
+                    db.delete(line)
+                previous.paid_at = None
+            if row.manual and options - {target} and row.match_detail != detail:
+                record(db, company, 0, target, 'match', dict(summary=f'订单 {number} 出现其他店铺依据，保留人工归属'))
+            row.match_detail = detail
             if target is None:
-                # 迟到的第二家店铺账单使自动归属失效，退回待确认，不能重复计利润。
-                if row.shop_id and row.shop_id in options and not row.manual:
-                    previous = options[row.shop_id]
-                    lines = list(db.scalars(select(FinanceErpItem).where(FinanceErpItem.order_id == previous.id)))
-                    if row.payload is None:
-                        row.payload = dict(time=previous.paid_at.isoformat(), items={
-                            i.platform_sku: (i.base_sku, i.quantity) for i in lines})
-                    for line in lines:
-                        db.delete(line)
-                    previous.paid_at = None
-                row.shop_id = None
+                row.shop_id = row.match_source = row.matched_at = None
                 row.state = "conflict" if options else "pending"
                 result[row.state] += 1
                 continue
-            if forced or (row.shop_id is None and target in specified[number]):
+            if forced or (not row.manual and target in detail['specified']):
                 row.manual = True
+                row.match_source = 'manual' if forced else 'specified'
+            if row.shop_id != target or not row.match_source or forced:
+                row.matched_at = datetime.utcnow()
+                if not row.manual:
+                    row.match_source = 'bill' if target in detail['bill'] else 'matrix'
+                elif not row.match_source:
+                    row.match_source = 'manual'
             row.state, row.shop_id = "matched", target
             result["matched"] += 1
+            result['sources'][row.match_source] += 1
             if row.payload is None:
                 continue
-            order = options.get(target)
+            order = orders[number].get(target)
             if order is None:
                 order = FinanceOrder(company_id=company, shop_id=target, order_number=number)
                 db.add(order)

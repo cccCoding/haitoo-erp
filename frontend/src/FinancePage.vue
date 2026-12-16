@@ -16,7 +16,7 @@ type Shop = {id:number; name:string; shop_type:ShopType; has_platform_data:boole
 type Rate = {currency:string; rate:string|null; legacy:{shop_id:number;rate:string}[]}
 type Sku = {shop_id:number; shop_name:string; base_sku:string; unit_cost:string|null; updated_at:string|null}
 type Order = {id:number; shop_id:number; shop_name:string; shop_type:ShopType; order_number:string; paid_at:string; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; statuses:string[]; currencies:any[]; items:any[]; bills:any[]}
-type Summary = {[key:string]:any;shop_id:number|null; shop_name:string; order_count:number; converted_count:number; calculated_count:number; pending_count:number; erp_only_count:number; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; ad_cost:string|null; profit_after_ads:string|null; ad_record_count:number; ad_missing_currencies:string[]}
+type Summary = {[key:string]:any;shop_id:number|null; shop_name:string; order_count:number; converted_count:number; calculated_count:number; pending_count:number; erp_only_count:number; unit_count:number; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; ad_cost:string|null; profit_after_ads:string|null; ad_record_count:number; ad_missing_currencies:string[]}
 type Results = {summaries:Summary[]; total:Summary; orders:{items:Order[]; total:number}}
 const props = defineProps<{token:string; user:any}>()
 const emit = defineEmits<{unauthorized:[]}>()
@@ -100,8 +100,11 @@ const queryError = computed(() => validateFinanceQuery(selectedShopIds.value, st
 const dirty = computed(() => !!applied.value && financeQueryKey(selectedShopIds.value,start.value,end.value) !== financeQueryKey(applied.value.ids,applied.value.start,applied.value.end))
 const main=ref('profit'), autoMode=ref(true)
 const automatic=computed(()=>importKind.value==='erp' && autoMode.value)
+const pendingReason=ref('')
+const reasonLabels:Record<string,string>={missing:'矩阵未找到订单',unlinked:'店铺未关联',invalid:'关联失效',ready:'待重新匹配'}
+const sourceLabels:Record<string,string>={matrix:'TK 矩阵订单',manual:'人工指定',specified:'指定店铺导入',bill:'结算账单',legacy:'历史自动匹配'}
 const reconciliationHelp:Record<string,string>={
-  pending:'已导入 ERP 订单，但尚未确定所属店铺。系统将在获取对应结算账单后自动匹配，也可手动指定店铺。',
+  pending:'已导入 ERP 订单，但尚未确定所属店铺。系统按订单编号自动核对已关联的 TK 矩阵订单和结算账单。重新自动匹配会检查全部待匹配订单，不受筛选条件限制。',
   missing_erp:'已获取平台结算账单，但缺少对应的 ERP 订单数据。请补导 ERP 数据，以获取商品 SKU、数量及下单时间。',
   missing_bill:'已导入 ERP 订单并确定所属店铺，但尚未获取对应结算账单。请等待平台结算及自动同步，或手动补导账单。',
   conflict:'同一订单匹配到多个店铺，或不同来源的结算数据存在差异。请核对后确认订单归属或选择正确的结算账单。',
@@ -112,7 +115,7 @@ const tabs:Record<string,string[][]>={
   check:[['pending','ERP 待匹配'],['missing_erp','待补 ERP'],['missing_bill','缺少结算'],['conflict','匹配冲突'],['history','操作记录']]
 }
 const operation:Record<string,string>={link:'矩阵关联',matrix:'矩阵自动同步',match:'处理对账',expense:'其他成本',multi_erp:'多店铺 ERP',sku:'SKU 成本',rate:'汇率设置'}
-const columns=[['total_count','总订单'],['order_count','已结算'],['erp_only_count','未结算'],['sales','销售额'],['settlement','结算金额'],['cost','商品成本'],['ad_cost','广告成本'],['other_cost','其他成本'],['net_profit','核算利润']]
+const columns=[['total_count','总订单'],['order_count','已结算'],['erp_only_count','未结算'],['unit_count','总销量'],['sales','销售额'],['settlement','结算金额'],['cost','商品成本'],['ad_cost','广告成本'],['other_cost','其他成本'],['net_profit','核算利润']]
 const sortKey=ref('net_profit'), direction=ref(-1)
 function sortBy(k:string){direction.value=sortKey.value===k?-direction.value:-1; sortKey.value=k}
 const profitPage=ref(1), profitPageSize=ref(20)
@@ -136,7 +139,7 @@ const summaryRows=computed(()=>{
   return [...rows.slice(offset,offset+profitPageSize.value),counts(results.value.total)]
 })
 const drillKinds:Record<string,string>={
-  total_count:'all',order_count:'settled',erp_only_count:'unsettled',cost:'skus',ad_cost:'ads',other_cost:'expenses'
+  total_count:'all',order_count:'settled',erp_only_count:'unsettled',unit_count:'skus',cost:'skus',ad_cost:'ads',other_cost:'expenses'
 }
 const breakdown=ref<{ids:number[];name:string;start:string;end:string;kind:string}|null>(null)
 function drill(row:Summary,kind:string){
@@ -196,7 +199,7 @@ async function refreshMatrix(){
 }
 async function matrixAction(action:'link'|'unlink'|'sync',shop:Shop){
   if(saving.value)return
-  if(action==='unlink'&&!confirm('解除“'+shop.name+'”的矩阵关联？将停止同步并保留历史账单。'))return
+  if(action==='unlink'&&!confirm('解除“'+shop.name+'”的矩阵关联？历史账单和人工归属会保留。仅依靠该关联匹配的 ERP 订单将退回待匹配。'))return
   const url='/finance/shops/'+shop.id+'/matrix'
   saving.value=true;shopFormError.value='';error.value=''
   try{
@@ -214,7 +217,7 @@ async function matrixAction(action:'link'|'unlink'|'sync',shop:Shop){
   }catch(e){shopFormError.value=fail(e)}finally{saving.value=false}
 }
 let polling:ReturnType<typeof setInterval>|undefined
-const page=ref(1), term=ref(''), list=ref<{total:number;items:any[];counts?:{all:number;set:number;unset:number}}>({total:0,items:[]})
+const page=ref(1), term=ref(''), list=ref<{total:number;items:any[];reasons?:Record<string,number>;counts?:{all:number;set:number;unset:number}}>({total:0,items:[]})
 const skuPageSizes=[200,500,1000,2000]
 const skuPageSize=ref(skuPageSizes[0]), otherPageSize=ref(20), listLoading=ref(false)
 const listPageSize=computed(()=>tab.value==='skus' ? skuPageSize.value : otherPageSize.value)
@@ -232,6 +235,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   const params=new URLSearchParams(cost?filters:'')
   params.set('page',String(target));params.set('page_size',String(size))
   if(!cost){
+    if(tab.value==='pending')params.set('reason',pendingReason.value)
     params.set('q',term.value);params.set('kind',tab.value);params.set('download',String(download))
   }
   const request=download ? listRequest : ++listRequest
@@ -255,7 +259,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   }
 }
 function changeTab(value:string){
-  draft.value=null;tab.value=value;term.value='';list.value={items:[],total:0};listRequest++
+  draft.value=null;tab.value=value;term.value='';pendingReason.value='';list.value={items:[],total:0};listRequest++
   page.value=1;listLoading.value=false;historyPage.value=1
   appliedCost.value='';selectedSkus.value=[]
   if(main.value==='cost'){searchCosts();return}
@@ -273,7 +277,8 @@ async function mutate(work:()=>Promise<any>){
   if(saving.value)return
   saving.value=true;error.value=''
   try{
-    await work();draft.value=null;notice.value='已保存'
+    const response=await work()
+    draft.value=null;notice.value=response?.data?.summary||'已保存'
     await Promise.all([settings(),loadResults(),reloadList(),loadHistory()])
   }catch(e){fail(e)}finally{saving.value=false}
 }
@@ -290,6 +295,9 @@ function saveExpense(){
 }
 function removeExpense(r:any){
   if(confirm('确认删除 '+shopName(r.shop_id)+' '+r.cost_date+' 其他成本 '+r.amount+' '+r.currency+' '+r.note+'？'))mutate(()=>api.delete('/finance/expenses/'+r.id,auth()))
+}
+function rematch(){
+  mutate(()=>api.post('/finance/rematch',{},auth()))
 }
 function resolveRow(r:any,choice?:string){
   if(!confirm('确认处理订单 '+r.order_number+'？此操作会更新核算数据。'))return
@@ -635,7 +643,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
           <button v-if="pending.total" @click="reconcile('missing_erp')">另有 {{pending.total}} 单待补 ERP，未计入日期范围 →</button>
           <button @click="switchMain('check')">查看对账 →</button>
         </div>
-        <p class="finance-footnote">核算利润＝已核算订单结算金额 − 对应商品成本 − 广告成本 − 其他成本。订单按下单日期统计，费用按记账日期扣除。</p>
+        <p class="finance-footnote">核算利润＝已核算订单结算金额 − 对应商品成本 − 广告成本 − 其他成本。订单按下单日期统计，费用按记账日期扣除。总销量为已结算和未结算订单的 ERP 商品件数之和。</p>
       </section>
     </template>
 
@@ -649,8 +657,13 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
         <template v-if="main==='check'">
           <div v-if="tab!=='history'" class="finance-actions reconciliation-actions">
             <input v-model="term" placeholder="搜索订单编号" @keyup.enter="reloadList()"/>
+            <select v-if="tab==='pending'" v-model="pendingReason" aria-label="待匹配原因" @change="reloadList()">
+              <option value="">全部待匹配原因</option>
+              <option v-for="(label,key) in reasonLabels" :key="key" :value="key">{{label}}（{{list.reasons?.[key]||0}}）</option>
+            </select>
             <button class="primary" @click="reloadList()">查询</button>
             <button class="secondary" @click="reloadList(1,true)">导出</button>
+            <button v-if="tab==='pending'" class="secondary" :disabled="saving||listLoading" @click="rematch">重新自动匹配</button>
           </div>
           <p class="finance-footnote reconciliation-help">
             对账范围涵盖本公司全部店铺，不限下单日期。<br>
@@ -660,9 +673,19 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
         </template>
         <template v-if="main==='check' && tab!=='history'">
           <div class="finance-table-scroll"><table class="finance-table">
-            <thead><tr><th>订单编号</th><th>店铺</th><th>待处理内容</th><th>操作</th></tr></thead>
+            <thead><tr><th>订单编号</th><th>{{tab==='pending'?'TK 矩阵店铺':'店铺'}}</th>
+              <th v-if="tab==='pending'">待匹配原因</th><th v-else-if="tab==='missing_bill'">归属来源</th>
+              <th>待处理内容</th><th>操作</th></tr></thead>
             <tbody><tr v-for="r in list.items" :key="r.state+r.id">
-              <td>{{r.order_number}}</td><td>{{r.shop_name}}</td>
+              <td>{{r.order_number}}</td><td>{{r.matrix_names?.join('、')||r.shop_name}}
+                <template v-if="r.state==='conflict'">
+                  <small v-for="(ids,key) in r.evidence" :key="key"><template v-if="ids.length">{{sourceLabels[key]}} · {{ids.join('、')}}</template></small>
+                </template>
+              </td>
+              <td v-if="tab==='pending'">{{reasonLabels[r.reason]}}
+                <button v-if="['unlinked','invalid'].includes(r.reason)" @click="switchMain('shops')">{{r.reason==='invalid'?'检查关联':'去关联'}} →</button>
+              </td>
+              <td v-else-if="tab==='missing_bill'">{{sourceLabels[r.source]}}</td>
               <td v-if="r.options" class="wrap">现有账单 · {{linesText(r.options.current)}}
                 <div v-for="(lines,k) in r.options.choices" :key="k">矩阵 {{String(k)==='0'?'':'账号 '+k}} · {{linesText(lines as any[][])}}</div>
               </td>
@@ -856,7 +879,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
           <p v-if="shopDialog==='import' && batchError" class="finance-invalid" role="alert">{{batchError}}</p>
           <p v-if="shopFormError" role="alert" class="finance-invalid">{{shopFormError}}</p>
           <div class="modal-actions">
-            <span>关联后自动同步历史及后续结算。</span>
+            <span>关联后自动匹配历史及新增订单，并同步结算。</span>
             <button :disabled="saving" @click="closeShopDialog">取消</button>
             <button v-if="editingShop" class="primary" :disabled="!selectedChoice||saving||matrixFailed" @click="matrixAction('link',editingShop)">{{saving?'正在关联…':'关联并同步'}}</button>
             <button v-else class="primary" :disabled="!matrixBatch.length||saving||matrixFailed||!!batchError" @click="importMatrixShops">{{saving?'正在导入…':'导入并同步'+(matrixBatch.length?'（'+matrixBatch.length+'）':'')}}</button>

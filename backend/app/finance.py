@@ -22,7 +22,8 @@ from .models import (Company, FinanceAdCost, FinanceBill, FinanceErpItem, Financ
 from .security import require_roles
 from . import finance_sync as sync
 from .hub_v5.models import MatrixEnvironment, MatrixShop
-from .finance_match import write_items, confirm_specified, route_orders, record
+from .finance_match import (candidates, chunks, evidence, matches, matrix_evidence, pending_status,
+                            recheck_link, write_items, confirm_specified, route_orders, record)
 from .models import FinanceMatch, FinanceLink, FinanceExpense, FinanceDispute, FinanceSyncJob
 
 router = APIRouter(prefix='/finance', tags=['finance'])
@@ -706,7 +707,7 @@ def _calculate(db, user, shops, start, end):
         FinanceShopSkuCost.company_id == user.company_id, FinanceShopSkuCost.shop_id.in_(shop_names)))}
     rates = CompanyRates(db, user.company_id)
     summaries = {s.id: {'shop_id': s.id, 'shop_name': s.name, 'order_count': 0, 'converted_count': 0,
-        'calculated_count': 0, 'erp_only_count': 0, 'sales': Decimal(0), 'settlement': Decimal(0),
+        'calculated_count': 0, 'erp_only_count': 0, 'unit_count': 0, 'sales': Decimal(0), 'settlement': Decimal(0),
         'cost': Decimal(0), 'profit': Decimal(0)} for s in shops}
     rows, sku_rows = [], {}
     for order in orders:
@@ -755,6 +756,7 @@ def _calculate(db, user, shops, start, end):
         cost = cost if cost_known else None
         profit = settlement - cost if ready else None
         summary = summaries[order.shop_id]
+        summary['unit_count'] += sum(item.quantity for item in items[order.id])
         if currencies:
             summary['order_count'] += 1
             if converted:
@@ -777,7 +779,7 @@ def _calculate(db, user, shops, start, end):
                       'settlement': str(b.settlement), 'revenue': str(b.revenue),
                       'source_details': b.source_details or []} for b in bills[order.id]]})
     total = {'shop_id': None, 'shop_name': '合计', **{key: sum(s[key] for s in summaries.values()) for key in (
-        'order_count', 'converted_count', 'calculated_count', 'erp_only_count', 'sales', 'settlement', 'cost', 'profit')}}
+        'order_count', 'converted_count', 'calculated_count', 'erp_only_count', 'unit_count', 'sales', 'settlement', 'cost', 'profit')}}
     output_summaries = []
     daily = defaultdict(lambda: defaultdict(Decimal))
     advertising = cost_summaries(db, user, shops, start, end, rates, FinanceAdCost, daily)
@@ -873,12 +875,21 @@ def results(scope=Depends(query_scope), order_page: int = Query(1, ge=1), sku_pa
                     '、'.join(row['statuses'])) for row in rows]
         return export_workbook('订单明细.xlsx', [('订单明细', ['店铺', '订单编号', '下单时间（北京时间）',
             '销售额', '结算金额', '商品成本', '订单利润', '核算状态'], records)])
+    orders = {'items': rows[(order_page - 1) * page_size:order_page * page_size], 'total': len(rows)}
+    if order_status == 'pending':
+        # 按筛选后的全部订单汇总，与弹窗商品成本列一致，缺成本的整单不计入。
+        missing = sum(row['cost'] is None for row in rows)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            cost = sum((Decimal(row['cost']) for row in rows if row['cost'] is not None), Decimal(0))
+        orders['cost_total'] = None if rows and missing == len(rows) else money(cost)
+        orders['missing_cost_count'] = missing
     skus = [s for s in skus if s['base_sku'].startswith(sku_search.strip())]
     if sku_cost_status != 'all':
         skus = [s for s in skus if (s['unit_cost'] is not None) == (sku_cost_status == 'set')]
     return {'query': {'shop_ids': [s.id for s in shops], 'paid_from': timestamp(start), 'paid_to': timestamp(end)},
         'summaries': summaries[:-1], 'total': summaries[-1],
-        'orders': {'items': rows[(order_page - 1) * page_size:order_page * page_size], 'total': len(rows)},
+        'orders': orders,
         'skus': {'items': skus[(sku_page - 1) * sku_page_size:sku_page * sku_page_size], 'total': len(skus)}}
 
 
@@ -1023,9 +1034,9 @@ def export_profit(scope=Depends(query_scope), user: User = Depends(admin), db: S
     rows = [(s['shop_name'], s['order_count'], *[Decimal(s[k]) if s[k] is not None else None
              for k in ('sales', 'settlement', 'cost', 'ad_cost', 'other_cost', 'net_profit')],
              '部分核算' if s['partial'] else '已核算', s['order_count'] + s['erp_only_count'], s['erp_only_count'],
-             s['calculated_count'], s['pending_count'] + s['erp_only_count']) for s in summaries]
+             s['calculated_count'], s['pending_count'] + s['erp_only_count'], s['unit_count']) for s in summaries]
     return export_workbook('店铺利润.xlsx', [('店铺利润', ['店铺', '已结算', '销售额', '结算金额',
-        '商品成本', '广告成本', '其他成本', '核算利润', '状态', '总订单', '未结算', '已核算', '待核算'], rows)])
+        '商品成本', '广告成本', '其他成本', '核算利润', '状态', '总订单', '未结算', '已核算', '待核算', '总销量'], rows)])
 
 
 @router.get('/matrix')
@@ -1095,6 +1106,8 @@ def unlink_matrix(shop_id: int, user: User = Depends(admin), db: Session = Depen
         db.execute(delete(FinanceDispute).where(FinanceDispute.shop_id == shop_id))
         record(db, user.company_id, user.id, shop_id, 'link', dict(summary=f'解除关联 #{link.matrix_shop_id}'))
         db.delete(link)
+        db.flush()
+        recheck_link(db, user.company_id, shop_id)
         commit(db)
     return {'linked': False}
 
@@ -1113,47 +1126,87 @@ def resync(shop_id: int, user: User = Depends(admin), db: Session = Depends(get_
     return {'queued': True}
 
 
+@router.post('/rematch')
+def rematch(user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    numbers = list(db.scalars(select(FinanceMatch.order_number).where(
+        FinanceMatch.company_id == user.company_id, FinanceMatch.state == 'pending')))
+    result = route_orders(db, user.company_id, numbers)
+    sources = result['sources']
+    result['summary'] = (f"检查 {len(numbers)} 单，TK 矩阵匹配 {sources['matrix']} 单，"
+                         f"账单匹配 {sources['bill']} 单，指定导入 {sources['specified']} 单，"
+                         f"冲突 {result['conflict']} 单，仍待匹配 {result['pending']} 单")
+    record(db, user.company_id, user.id, None, 'match', result)
+    commit(db)
+    return result
+
+
 @router.get('/reconciliation')
 def reconciliation(kind: Literal['pending', 'conflict', 'missing_erp', 'missing_bill'], q: str = '',
+                   reason: Literal['', 'ready', 'invalid', 'unlinked', 'missing'] = '',
                    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=1000),
                    download: bool = False,
                    user: User = Depends(admin), db: Session = Depends(get_db)):
     names = dict(db.execute(select(FinanceShop.id, FinanceShop.name).where(
         FinanceShop.company_id == user.company_id)).all())
-    if kind in ('pending', 'conflict'):
-        query = select(FinanceMatch.id, FinanceMatch.order_number, FinanceMatch.shop_id,
-                       FinanceMatch.state).where(FinanceMatch.company_id == user.company_id,
-                       FinanceMatch.state == kind, FinanceMatch.order_number.contains(q, autoescape=True))
+    reasons = {}
+    if kind == 'pending':
+        status = pending_status(db, user.company_id, q)
+        reasons = dict(db.execute(select(status.c.reason, func.count()).group_by(status.c.reason)).all())
+        total = reasons.get(reason, 0) if reason else sum(reasons.values())
+        query = select(status).order_by(status.c.order_number, status.c.id)
+        if reason:
+            query = query.where(status.c.reason == reason)
+    else:
         if kind == 'conflict':
+            query = select(FinanceMatch.id, FinanceMatch.order_number, FinanceMatch.shop_id,
+                FinanceMatch.state).where(FinanceMatch.company_id == user.company_id,
+                FinanceMatch.state == kind, FinanceMatch.order_number.contains(q, autoescape=True))
             query = query.union_all(select(FinanceDispute.id, FinanceDispute.order_number, FinanceDispute.shop_id,
                 literal('bill')).where(FinanceDispute.company_id == user.company_id, FinanceDispute.decision.is_(None),
                 FinanceDispute.order_number.contains(q, autoescape=True)))
-    else:
-        billed = exists().where(FinanceBill.order_id == FinanceOrder.id)
-        query = select(FinanceOrder.id, FinanceOrder.order_number, FinanceOrder.shop_id, literal(kind)).where(
-            FinanceOrder.company_id == user.company_id, FinanceOrder.order_number.contains(q, autoescape=True),
-            (FinanceOrder.paid_at.is_(None) & billed) if kind == 'missing_erp' else
-            (FinanceOrder.paid_at.is_not(None) & ~billed))
-    sub = query.subquery()
-    total = db.scalar(select(func.count()).select_from(sub))
-    query = select(sub).order_by(sub.c.order_number, sub.c.id)
+        else:
+            billed = exists().where(FinanceBill.order_id == FinanceOrder.id)
+            query = select(FinanceOrder.id, FinanceOrder.order_number, FinanceOrder.shop_id, literal(kind)).where(
+                FinanceOrder.company_id == user.company_id, FinanceOrder.order_number.contains(q, autoescape=True),
+                (FinanceOrder.paid_at.is_(None) & billed) if kind == 'missing_erp' else
+                (FinanceOrder.paid_at.is_not(None) & ~billed))
+        sub = query.subquery()
+        total = db.scalar(select(func.count()).select_from(sub))
+        query = select(sub).order_by(sub.c.order_number, sub.c.id)
     if not download:
         query = query.offset((page - 1) * page_size).limit(page_size)
-    rows = [dict(id=i, order_number=n, shop_id=s, shop_name=names.get(s, '未分配'), state=k)
-            for i, n, s, k in db.execute(query)]
+    if kind == 'pending':
+        rows = [dict(id=i, order_number=n, shop_id=None, shop_name='未分配', state=kind, reason=key)
+                for i, n, key in db.execute(query)]
+    else:
+        rows = [dict(id=i, order_number=n, shop_id=s, shop_name=names.get(s, '未分配'), state=k)
+                for i, n, s, k in db.execute(query)]
     labels = dict(pending='ERP 待匹配', conflict='跨店冲突', bill='账单冲突', missing_erp='待补 ERP', missing_bill='缺少结算')
     if download:
         return export_workbook('对账.xlsx', [('对账', ['订单编号', '店铺', '状态'], [
             (r['order_number'], r['shop_name'], labels[r['state']]) for r in rows])])
-    for r in rows:
-        if r['state'] == 'bill':
-            r['options'] = db.get(FinanceDispute, r['id']).options
-        elif r['state'] in ('pending', 'conflict'):
-            r['payload'] = db.get(FinanceMatch, r['id']).payload
-            r['candidates'] = list(db.scalars(select(FinanceOrder.shop_id).where(
-                FinanceOrder.company_id == user.company_id, FinanceOrder.order_number == r['order_number'],
-                (FinanceOrder.paid_at.is_not(None) | exists().where(FinanceBill.order_id == FinanceOrder.id)))))
-    return dict(items=rows, total=total)
+    for batch in chunks(rows):
+        numbers = [r['order_number'] for r in batch]
+        tracked = matches(db, user.company_id, numbers)
+        if kind in ('pending', 'conflict'):
+            matrix = matrix_evidence(db, user.company_id, numbers)
+            _, details = evidence(db, user.company_id, numbers, tracked, matrix)
+        for r in batch:
+            n = r['order_number']
+            row = tracked.get(n)
+            if r['state'] == 'bill':
+                r['options'] = db.get(FinanceDispute, r['id']).options
+            elif r['state'] in ('pending', 'conflict'):
+                if kind == 'pending':
+                    r['matrix_names'] = sorted(matrix[n]['names'])
+                r['payload'] = row.payload
+                r['candidates'] = sorted(candidates(details[n]))
+                r['evidence'] = {key: [names.get(i, str(i)) for i in ids] for key, ids in details[n].items()}
+            elif kind == 'missing_bill':
+                r['source'] = (row.match_source or ('manual' if row.manual else 'legacy')) if (
+                    row and row.shop_id == r['shop_id']) else 'specified'
+    return dict(items=rows, total=total, reasons=reasons)
 
 
 @router.post('/matches/{key}/{shop_id}')
@@ -1163,10 +1216,10 @@ def assign_order(key: int, shop_id: int, user: User = Depends(admin), db: Sessio
     row = db.get(FinanceMatch, key)
     if not row or row.company_id != user.company_id or row.state == 'matched':
         raise HTTPException(409, '待匹配记录已变化，请刷新')
-    if row.state == 'conflict' and not db.scalar(select(FinanceOrder.id).where(
-            FinanceOrder.shop_id == shop_id, FinanceOrder.order_number == row.order_number,
-            (FinanceOrder.paid_at.is_not(None) | exists().where(FinanceBill.order_id == FinanceOrder.id)))):
-        raise HTTPException(409, '请选择候选店铺')
+    if row.state == 'conflict':
+        _, details = evidence(db, user.company_id, [row.order_number], {row.order_number: row})
+        if shop_id not in candidates(details[row.order_number]):
+            raise HTTPException(409, '候选店铺已变化，请刷新')
     route_orders(db, user.company_id, [row.order_number], forced=shop_id)
     record(db, user.company_id, user.id, shop_id, 'match', dict(summary=f'指定订单 {row.order_number} 归属'))
     commit(db)

@@ -1167,6 +1167,9 @@ class FinanceMatch(Base):
     order_number: Mapped[str] = mapped_column(String(120))
     shop_id: Mapped[int | None] = mapped_column(index=True)
     manual: Mapped[bool] = mapped_column(default=False)
+    match_source: Mapped[str | None] = mapped_column(String(20))
+    matched_at: Mapped[datetime | None]
+    match_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     state: Mapped[str] = mapped_column(String(20))
     payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 

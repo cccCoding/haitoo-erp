@@ -76,6 +76,7 @@ class MatrixSettlementOrder(TenantRow, Base):
     __tablename__ = "matrix_settlement_orders"
     __table_args__ = (
         UniqueConstraint("company_id", "owner_id", "environment_id", "shop_type", "order_number", name="uq_matrix_settlement_order"),
+        Index("ix_matrix_company_order", "company_id", "order_number"),
         Index("ix_matrix_order_created", "company_id", "owner_id", "environment_id", "shop_type", "order_created_at", "id"),
     )
     owner_id: Mapped[int] = mapped_column(Integer)

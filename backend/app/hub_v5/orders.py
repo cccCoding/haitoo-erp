@@ -90,6 +90,7 @@ def order_item_values(items, previous):
 def save_orders(db, company, owner, env, orders):
     counts = {"created": 0, "updated": 0, "unchanged": 0}
     numbers = sorted(orders)
+    changed = []
     scope = settlements.scope(MatrixSettlementOrder, company, owner, env)
     for offset in range(0, len(numbers), 400):
         batch = numbers[offset:offset + 400]
@@ -110,7 +111,10 @@ def save_orders(db, company, owner, env, orders):
             else:
                 counts["updated"] += 1
             row.order_created_at, row.order_status, row.order_items = values
+            changed.append(number)
         db.flush()
+    from ..finance_sync import enqueue
+    enqueue(db, company, env.id, changed)
     return counts
 
 

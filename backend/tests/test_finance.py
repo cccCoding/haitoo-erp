@@ -10,7 +10,7 @@ from alembic import command
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import MetaData, Table, create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -1269,6 +1269,36 @@ class FinanceTests(TestCase):
             self.assertIsNone(db.scalar(select(FinanceSyncJob)))
             self.assertEqual(len(list(db.scalars(select(FinanceBill)))),1)
 
+    def test_unit_count_includes_unsettled_and_counts_each_item_once(self):
+        other = self.ok(self.request('POST', '/finance/shops', json={'name': 'B'}))['id']
+        self.ok(self.upload('erp', [erp(quantity=2), erp(sku='Y1AA001-M', quantity=3),
+                                    erp('unsettled', quantity=4)]))
+        self.ok(self.upload('platform', [bill(), bill(settlement='s2')]))
+        self.ok(self.upload('erp', [erp('other', quantity=6)], shop=other))
+        result = self.ok(self.query([self.shop, other]))
+        self.assertEqual({s['shop_id']: s['unit_count'] for s in result['summaries']},
+                         {self.shop: 9, other: 6})
+        self.assertEqual(result['total']['unit_count'], 15)
+
+    def test_pending_order_cost_total_across_pages_and_filters(self):
+        self.ok(self.upload('erp', [erp(quantity=2), erp('waiting', quantity=3),
+                                    erp('unknown', sku='UNKNOWN-S'), erp('done')]))
+        self.ok(self.upload('platform', [bill('done', currency='CNY')]))
+        self.settings(cost='5.25')
+
+        def pending(**filters):
+            return self.ok(self.query(order_status='pending', page_size=1, **filters))['orders']
+
+        for page in (1, 2, 3):
+            result = pending(order_page=page)
+            self.assertEqual(len(result['items']), 1)
+            self.assertEqual(result['total'], 3)
+            self.assertEqual(result['cost_total'], '26.25')
+            self.assertEqual(result['missing_cost_count'], 1)
+        self.assertEqual(pending(order_search='waiting')['cost_total'], '15.75')
+        self.assertIsNone(pending(reason='缺成本')['cost_total'])
+        self.assertEqual(pending(order_search='done')['cost_total'], '0.00')
+
     def test_profit_export_trend_and_cost_history(self):
         self.ok(self.upload('platform',[bill(currency='CNY')]))
         self.ok(self.multi(erp()))
@@ -1286,8 +1316,98 @@ class FinanceTests(TestCase):
         workbook=load_workbook(BytesIO(response.content))
         self.assertEqual(workbook.active['H3'].value,12)
         self.assertEqual(workbook.active['I1'].value, '状态')
-        self.assertEqual(workbook.active.max_column, 13)
+        self.assertEqual(workbook.active.max_column, 14)
+        self.assertEqual(workbook.active['N1'].value, '总销量')
+        self.assertEqual(workbook.active['N3'].value, 1)
+        self.assertEqual(workbook.active['E1'].value, '商品成本')
         workbook.close()
+
+    def collect_orders(self, *numbers, owner=2):
+        from app.hub_v5.models import MatrixEnvironment
+        from app.hub_v5.orders import save_orders
+        with self.sessions() as db:
+            save_orders(db, 1, owner, db.get(MatrixEnvironment, 3), {
+                n: (datetime(2026, 10, 19), 'Completed', {('TK-ONLY', '1'): 20}) for n in numbers})
+            db.commit()
+
+    def test_matrix_first_rematch_and_unlink(self):
+        self.matrix_setup()
+        self.collect_orders('101', '102')
+        self.collect_orders('101', owner=1)
+        self.ok(self.multi(erp('101'), erp('103')))
+        url = '/finance/reconciliation?kind=pending'
+        page = self.ok(self.request('GET', url+'&reason=unlinked'))
+        self.assertEqual(page['reasons'], {'missing': 1, 'unlinked': 1})
+        self.assertEqual(page['items'][0]['matrix_names'], ['MY'])
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        self.assertEqual(self.request('POST', '/finance/rematch', uid=2).status_code, 403)
+        self.assertEqual(self.ok(self.request('POST', '/finance/rematch'))['sources']['matrix'], 1)
+        self.assertEqual(self.ok(self.request('POST', '/finance/rematch'))['matched'], 0)
+        self.assertEqual(self.ok(self.multi(erp('102')))['matched'], 1)
+        self.assertEqual(self.ok(self.multi(erp('102'), uid=4))['pending'], 1)
+        self.ok(self.request('DELETE', self.link_url))
+        rows = self.ok(self.request('GET', url+'&reason=unlinked'))['items']
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['payload']['items']['Y1AA001-S'][1], 1)
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        self.assertEqual(self.ok(self.request('POST','/finance/rematch'))['matched'], 2)
+
+    def test_new_order_job_late_bill_and_manual_pin(self):
+        from app.finance_sync import run_jobs
+        self.matrix_setup('local')
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        run_jobs(self.sessions)
+        self.ok(self.multi(erp('123', quantity=3)))
+        self.collect_orders('123')
+        run_jobs(self.sessions)
+        url = '/finance/reconciliation?kind='
+        self.assertEqual(self.ok(self.request('GET', url+'missing_bill'))['items'][0]['source'], 'matrix')
+        other = self.ok(self.request('POST', '/finance/shops', json={'name':'B'}))['id']
+        self.ok(self.upload('platform', [bill('123')], shop=other))
+        row = self.ok(self.request('GET', url+'conflict'))['items'][0]
+        self.assertEqual(set(row['candidates']), {self.shop, other})
+        self.assertEqual(row['payload']['items']['Y1AA001-S'][1], 3)
+        self.assertEqual(self.ok(self.request('GET', url+'missing_bill'))['total'], 0)
+        self.ok(self.request('POST', f"/finance/matches/{row['id']}/{self.shop}"))
+        self.ok(self.multi(erp('123')))
+        self.ok(self.request('DELETE', self.link_url))
+        self.assertEqual(self.ok(self.request('GET', url+'missing_bill'))['items'][0]['source'], 'manual')
+
+    def test_two_linked_matrix_shops_require_confirmation(self):
+        from app.hub_v5.models import MatrixEnvironment, MatrixShop
+        from app.hub_v5.orders import save_orders
+        self.matrix_setup()
+        self.collect_orders('101')
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        other = self.ok(self.request('POST', '/finance/shops', json={'name':'B'}))['id']
+        with self.sessions() as db:
+            env = MatrixEnvironment(id=4, company_id=1, hub_identity='h', container_code='b',
+                                    name='B', shop_id=5, observed_site='MY', shop_type='cross_border')
+            db.add(env)
+            db.add(MatrixShop(id=5, company_id=1, environment_id=4, name='B', site='MY', shop_type='cross_border'))
+            save_orders(db, 1, 2, env, {'101': (datetime(2026, 10, 19), 'Completed', {('B', '2'): 1})})
+            db.commit()
+        self.ok(self.request('PUT', f'/finance/shops/{other}/matrix', json=dict(environment_id=4, matrix_id=5)))
+        self.assertEqual(self.ok(self.multi(erp('101')))['conflict'], 1)
+        row = self.ok(self.request('GET', '/finance/reconciliation?kind=conflict'))['items'][0]
+        self.assertEqual(set(row['candidates']), {self.shop, other})
+        self.ok(self.request('DELETE', self.link_url))
+        missing = self.ok(self.request('GET', '/finance/reconciliation?kind=missing_bill'))['items']
+        self.assertEqual([(r['shop_id'], r['source']) for r in missing], [(other, 'matrix')])
+
+    def test_ignore_placeholder_and_stale_identity(self):
+        from app.hub_v5.models import MatrixEnvironment
+        self.matrix_setup()
+        self.matrix_write()
+        self.ok(self.request('PUT', self.link_url, json=self.link_data))
+        self.assertEqual(self.ok(self.multi(erp()))['pending'], 1)
+        self.collect_orders('104')
+        with self.sessions() as db:
+            db.get(MatrixEnvironment, 3).container_code = 'changed'
+            db.commit()
+        self.assertEqual(self.ok(self.multi(erp('104')))['pending'], 1)
+        result = self.ok(self.request('GET', '/finance/reconciliation?kind=pending'))
+        self.assertEqual(result['reasons'], {'invalid': 1, 'missing': 1})
 
     def test_worker_backfill_update_and_dispute(self):
         from app.finance_sync import run_jobs
@@ -1304,7 +1424,9 @@ class FinanceTests(TestCase):
         self.ok(self.request('PUT',self.link_url,json=self.link_data))
         run_jobs(self.sessions)
         self.assertEqual(self.ok(self.query())['total']['settlement'],'10.00')
-        self.assertEqual(self.ok(self.request('GET','/finance/reconciliation?kind=pending'))['total'],1)
+        self.assertEqual(self.ok(self.request('GET','/finance/reconciliation?kind=pending'))['total'],0)
+        missing = self.ok(self.request('GET','/finance/reconciliation?kind=missing_bill'))['items']
+        self.assertEqual([(r['order_number'], r['source']) for r in missing], [('only', 'matrix')])
         self.matrix_write(amount=15)
         self.matrix_write(owner=1, amount=15)
         run_jobs(self.sessions)
@@ -1540,7 +1662,7 @@ class FinanceMigrationTests(TestCase):
         with engine.begin() as connection:
             config=alembic_config(connection)
             command.upgrade(config,'20261025_44')
-            connection.execute(Company.__table__.insert().values(id=1,name='已有公司',is_active=True,created_at=datetime.utcnow()))
+            connection.execute(Table('companies', MetaData(), autoload_with=connection).insert().values(id=1,name='已有公司',is_active=True,created_at=datetime.utcnow()))
             command.upgrade(config,'head')
             finance_tables={t.name for t in Base.metadata.tables.values() if t.name.startswith('finance_')}
             self.assertEqual(len(finance_tables),17)
@@ -1555,7 +1677,9 @@ class FinanceMigrationTests(TestCase):
         with engine.begin() as connection:
             config=alembic_config(connection)
             command.upgrade(config,'20261025_45')
-            connection.execute(Company.__table__.insert(),[{'id':1,'name':'甲'},{'id':2,'name':'乙'}])
+            connection.execute(Table('companies', MetaData(), autoload_with=connection).insert(), [
+                dict(id=i, name=name, created_at=datetime.utcnow(), is_active=True)
+                for i, name in enumerate(('甲', '乙'), 1)])
             connection.execute(ProductTemplate.__table__.insert(),[{'id':1,'company_id':1,'name':'OLD'},{'id':2,'company_id':2,'name':'OTHER'}])
             connection.execute(FinanceShop.__table__.insert(),[{'id':1,'company_id':1,'name':'甲店'},{'id':2,'company_id':2,'name':'乙店'}])
             connection.execute(FinanceOrder.__table__.insert(),[{'id':1,'company_id':1,'shop_id':1,'order_number':'o1'},{'id':2,'company_id':2,'shop_id':2,'order_number':'o2'}])
