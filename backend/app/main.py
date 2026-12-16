@@ -322,6 +322,9 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Haitoro POD API", version="0.1.0", lifespan=lifespan)
 from .cross_company_collection import router as cross_company_collection_router
 app.include_router(cross_company_collection_router)
+from .models import TkItem
+from .tk_collection import ensure as ensure_tk_collection, router as tk_collection_router
+app.include_router(tk_collection_router)
 from .supply_catalog import router as supply_catalog_router
 app.include_router(supply_catalog_router)
 from .hub_v5.api import router as matrix_router
@@ -2420,7 +2423,7 @@ def query_material_assets(*, db, user, page, page_size, creator_id=None, templat
                           created_to=None, extra_filters=(), style_id=None, sku_query=None):
     if usage_status not in {"all", "unused", "used"}:
         raise HTTPException(422, "不支持的素材状态")
-    if source_type not in {"", "ai_created", "local_upload", "imported", "cross_company"}:
+    if source_type not in {"", "ai_created", "local_upload", "imported", "cross_company", "tk_collection"}:
         raise HTTPException(422, "不支持的素材类型")
     created_from = created_from.astimezone(timezone.utc).replace(tzinfo=None) if created_from and created_from.tzinfo else created_from
     created_to = created_to.astimezone(timezone.utc).replace(tzinfo=None) if created_to and created_to.tzinfo else created_to
@@ -2658,6 +2661,7 @@ def list_admin_companies(user: User = Depends(require_roles(Role.SUPER_ADMIN)), 
             "id": company.id,
             "name": company.name,
             "is_active": company.is_active,
+            "tk_collection_enabled": company.tk_collection_enabled,
             "cross_company_collect_enabled": company.cross_company_collect_enabled,
             "tk_matrix_enabled": bool(matrix_enabled.get(company.id)),
             "cross_company_collect_updated_at": timestamp_ms(permission_log.created_at) if permission_log else None,
@@ -2803,7 +2807,7 @@ def admin_data_materials(
     company_id: int = Query(ge=1), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=1000),
     creator_id: int | None = Query(None, ge=1), template_id: int | None = Query(None, ge=1),
     usage_status: Literal["all", "unused", "used"] = "unused",
-    source_type: Literal["", "ai_created", "local_upload", "imported", "cross_company"] = "",
+    source_type: Literal["", "ai_created", "local_upload", "imported", "cross_company", "tk_collection"] = "",
     user: User = Depends(require_roles(Role.SUPER_ADMIN)), db: Session = Depends(get_db),
 ):
     return list_material_assets(page=page, page_size=page_size, creator_id=creator_id,
@@ -4616,6 +4620,8 @@ def list_drafts(
     work_status: str = "all",
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
+    draft_id: int | None = None,
+    source_type: Literal["", "tk_collection", "other"] = "",
 ):
     if tab not in DRAFT_TABS or (work_status != "all" and work_status not in DRAFT_WORK_PRIORITIES) or page < 1 or not 1 <= page_size <= 1000:
         raise HTTPException(400, "无效的草稿 Tab")
@@ -4641,6 +4647,14 @@ def list_drafts(
     if template_id:
         stmt = stmt.where(ProductDraft.template_id == template_id)
 
+    if source_type:
+        ensure_tk_collection(db, user)
+        collected = select(TkItem.id).where(
+            TkItem.company_id == user.company_id, TkItem.draft_id == ProductDraft.id,
+        ).exists()
+        stmt = stmt.where(collected if source_type == "tk_collection" else ~collected)
+    if draft_id is not None:
+        stmt = stmt.where(ProductDraft.id == draft_id)
     visible = stmt.subquery()
     tab_counts = dict.fromkeys(DRAFT_TABS, 0)
     tab_counts.update(db.execute(select(visible.c.display_tab, func.count()).group_by(visible.c.display_tab)).all())

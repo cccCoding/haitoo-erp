@@ -36,6 +36,7 @@ class Company(Base):
     name: Mapped[str] = mapped_column(String(120), unique=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     grsai_storage_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    tk_collection_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     cross_company_collect_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     miaoshou_app_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     miaoshou_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -1179,3 +1180,55 @@ class FinanceDispute(Base):
     order_number: Mapped[str] = mapped_column(String(120))
     options: Mapped[dict] = mapped_column(JSON)
     decision: Mapped[str | None] = mapped_column(String(60))
+
+
+class TkCollectionLog(Base):
+    __tablename__ = "tk_collection_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    changed_by: Mapped[int]
+    enabled: Mapped[bool]
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+
+
+class TkGrant(Base):
+    __tablename__ = "tk_collection_grants"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    user_id: Mapped[int] = mapped_column(index=True)
+    token_version: Mapped[int]
+    secret_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    paired: Mapped[bool] = mapped_column(default=False)
+    expires_at: Mapped[datetime]
+
+
+class TkItem(Base):
+    __tablename__ = "tk_collection_items"
+    __table_args__ = (
+        UniqueConstraint("company_id", "product_id", name="uq_tk_company_product"),
+        Index("ix_tk_owner", "company_id", "owner_id", "id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int]
+    owner_id: Mapped[int]
+    product_id: Mapped[str] = mapped_column(String(32))
+    original_title: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    version: Mapped[int] = mapped_column(default=1)
+    template_id: Mapped[int | None]
+    draft_id: Mapped[int | None] = mapped_column(unique=True)
+    move_by: Mapped[int | None]
+    move_due: Mapped[datetime | None] = mapped_column(index=True)
+    move_error: Mapped[str | None] = mapped_column(Text)
+
+
+class TkPicture(Base):
+    __tablename__ = "tk_collection_pictures"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("tk_collection_items.id"), index=True)
+    file_id: Mapped[int | None] = mapped_column(ForeignKey("image_files.id"))
+    source_url: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(10))
+    label: Mapped[str] = mapped_column(String(255))
+    position: Mapped[int | None]

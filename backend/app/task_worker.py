@@ -13,6 +13,15 @@ from .product_library_rankings import cleanup_expired_snapshots, recover_interru
 
 
 async def run_forever(kind: str) -> None:
+    if kind == "tk-collection":
+        from .tk_collection_worker import process_next
+        while True:
+            try:
+                if await asyncio.to_thread(process_next):
+                    continue
+            except Exception:
+                logging.getLogger(__name__).exception("商品采集队列异常")
+            await asyncio.sleep(2)
     if kind in {"image-prepare", "image-convert", "result"}:
         if kind == "image-prepare":
             from .image_prepare_worker import run_worker
@@ -47,7 +56,7 @@ async def run_forever(kind: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Haitoro 印花任务数据库 Worker")
-    parser.add_argument("kind", choices=("submit", "result", "product-library-rankings", "image-prepare", "image-convert"))
+    parser.add_argument("kind", choices=("tk-collection", "submit", "result", "product-library-rankings", "image-prepare", "image-convert"))
     args = parser.parse_args()
     configure_logging()
     assert_schema_current(engine)

@@ -28,22 +28,25 @@ const dataManagement = ref<InstanceType<typeof DataManagement> | null>(null)
 const showCompanyForm = ref(false)
 // 采集与 TK 矩阵使用行内开关直接保存；保存成功后才更新界面状态，失败保持原值。
 const featureSaving = ref<Record<string, boolean>>({})
-function featureBusy(company: any, feature: 'collection' | 'matrix') { return Boolean(featureSaving.value[`${company.id}:${feature}`]) }
-async function toggleCompanyFeature(company: any, feature: 'collection' | 'matrix') {
-  const key = feature === 'collection' ? 'cross_company_collect_enabled' : 'tk_matrix_enabled'
+function featureBusy(company: any, feature: 'collection' | 'matrix' | 'tk-collection') { return Boolean(featureSaving.value[`${company.id}:${feature}`]) }
+async function toggleCompanyFeature(company: any, feature: 'collection' | 'matrix' | 'tk-collection') {
+  const key = feature === 'tk-collection' ? 'tk_collection_enabled' : feature === 'collection' ? 'cross_company_collect_enabled' : 'tk_matrix_enabled'
   const busyKey = `${company.id}:${feature}`
   if (featureSaving.value[busyKey]) return
   featureSaving.value = { ...featureSaving.value, [busyKey]: true }
   const next = !company[key]
   try {
-    if (feature === 'collection') {
+    if (feature === 'tk-collection') {
+      await api.put(`/admin/companies/${company.id}/tk-collection`, { enabled: next }, { headers: headers.value })
+      company.tk_collection_enabled = next
+    } else if (feature === 'collection') {
       await api.put(`/admin/companies/${company.id}/cross-company-collection`, { enabled: next }, { headers: headers.value })
       company.cross_company_collect_enabled = next
     } else {
       const { data } = await api.put(`/admin/companies/${company.id}/tk-matrix`, { enabled: next }, { headers: headers.value })
       company.tk_matrix_enabled = Boolean(data.enabled)
     }
-    showToast(feature === 'collection' ? (next ? '已开启采集权限' : '已关闭采集权限') : (next ? '已启用 TK 矩阵' : '已停用 TK 矩阵'))
+    showToast(feature === 'tk-collection' ? (next ? '已开启 TK 商品采集' : '已关闭 TK 商品采集') : feature === 'collection' ? (next ? '已开启采集权限' : '已关闭采集权限') : (next ? '已启用 TK 矩阵' : '已停用 TK 矩阵'))
   } catch (e: any) {
     showToast(e.response?.data?.detail || '配置保存失败，请重试', 'error')
   } finally {
@@ -197,7 +200,7 @@ onMounted(() => token.value && loadAdmin().catch((e: any) => {
           <section class="panel companies">
             <div class="heading heading-actions"><div></div><button class="primary compact" @click="showCompanyForm=true">开通公司</button></div>
             <div class="company-table">
-              <div class="company-head"><span>公司</span><span>管理员账号</span><span>邮箱</span><span>开通时间</span><span>采集</span><span>TK 矩阵</span><span>操作</span></div>
+              <div class="company-head"><span>公司</span><span>管理员账号</span><span>邮箱</span><span>开通时间</span><span>采集</span><span>TK 商品采集</span><span>TK 矩阵</span><span>操作</span></div>
               <div v-for="company in companies" :key="company.id" class="company-row">
                 <span class="company-name"><b>{{ company.name }}</b></span>
                 <div class="company-admin-cell" data-label="管理员账号">
@@ -210,6 +213,9 @@ onMounted(() => token.value && loadAdmin().catch((e: any) => {
                 <span class="company-created" data-label="开通时间">{{ new Date(company.created_at).toLocaleDateString() }}</span>
                 <div class="company-feature" data-label="采集">
                   <button type="button" class="switch" role="switch" :aria-checked="Boolean(company.cross_company_collect_enabled)" :aria-busy="featureBusy(company,'collection')" :aria-label="`${company.name}的采集权限，当前${company.cross_company_collect_enabled ? '已开启' : '未开启'}`" :title="company.cross_company_collect_enabled ? '点击关闭采集权限' : '点击开启采集权限'" :disabled="featureBusy(company,'collection')" @click="toggleCompanyFeature(company,'collection')"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span></button>
+                </div>
+                <div class="company-feature" data-label="TK 商品采集">
+                  <button type="button" class="switch" role="switch" :aria-checked="Boolean(company.tk_collection_enabled)" :aria-busy="featureBusy(company,'tk-collection')" :aria-label="`${company.name}的 TK 商品采集开关，当前${company.tk_collection_enabled ? '已启用' : '未启用'}`" :title="company.tk_collection_enabled ? '点击停用 TK 商品采集' : '点击启用 TK 商品采集'" :disabled="featureBusy(company,'tk-collection')" @click="toggleCompanyFeature(company,'tk-collection')"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span></button>
                 </div>
                 <div class="company-feature" data-label="TK 矩阵">
                   <button type="button" class="switch" role="switch" :aria-checked="Boolean(company.tk_matrix_enabled)" :aria-busy="featureBusy(company,'matrix')" :aria-label="`${company.name}的 TK 矩阵开关，当前${company.tk_matrix_enabled ? '已启用' : '未启用'}`" :title="company.tk_matrix_enabled ? '点击停用 TK 矩阵' : '点击启用 TK 矩阵'" :disabled="featureBusy(company,'matrix')" @click="toggleCompanyFeature(company,'matrix')"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span></button>

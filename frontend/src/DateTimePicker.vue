@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { financeMonth, financeMonthGrid, shiftFinanceDate } from './finance'
 import { dateTimeInstant, hongKongDateTime } from './date-time'
 
-const props = defineProps<{ modelValue: string; label: string; disabled?: boolean; dateOnly?: boolean }>()
+const props = defineProps<{ modelValue: string; label: string; disabled?: boolean; dateOnly?: boolean; hideShortcuts?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [string] }>()
 const trigger = ref<HTMLButtonElement | null>(null), panel = ref<HTMLElement | null>(null)
 const open = ref(false), day = ref(''), hour = ref('00'), minute = ref('00'), focusedDay = ref('')
@@ -120,8 +120,10 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', outside); wi
       </div>
       <div v-if="!dateOnly" class="datetime-clock"><span>{{day}}</span><template v-for="part in timeParts" :key="part.key"><b v-if="part.key==='minute'">:</b><div class="datetime-time-picker"><button type="button" class="datetime-time-trigger" :data-time-trigger="part.key" :aria-label="part.label" aria-haspopup="listbox" :aria-expanded="activeTime===part.key" @click="openTime(part.key)" @keydown.down.prevent="openTime(part.key)">{{part.key==='hour'?hour:minute}} <span aria-hidden="true">⌄</span></button><div v-if="activeTime===part.key" class="datetime-time-options" role="listbox" :aria-label="part.label"><button v-for="n in part.count" :key="n" type="button" role="option" tabindex="-1" :data-value="pad(n-1)" :aria-selected="pad(n-1)===(part.key==='hour'?hour:minute)" @click="chooseTime(part.key,pad(n-1))" @keydown="timeKey($event,n-1,part.count)">{{pad(n-1)}}</button></div></div></template></div>
       <footer v-if="dateOnly" class="datetime-footer">
-        <button type="button" @click="chooseDay(shiftFinanceDate(today,-1))">昨天</button>
-        <button type="button" @click="chooseDay(today)">今天</button>
+        <template v-if="!hideShortcuts">
+          <button type="button" @click="chooseDay(shiftFinanceDate(today,-1))">昨天</button>
+          <button type="button" @click="chooseDay(today)">今天</button>
+        </template>
         <span></span>
         <button type="button" @click="close">取消</button>
       </footer>

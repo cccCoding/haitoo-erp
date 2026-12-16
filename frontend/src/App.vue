@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
+import TkCollection from './TkCollection.vue'
 import TemplateSelect from './TemplateSelect.vue'
 import DateTimePicker from './DateTimePicker.vue'
 import { dateTimeInstant } from './date-time'
@@ -232,7 +233,7 @@ function openMemberStorage(member:any) { storageMember.value=member }
 
 const route = useRoute()
 const router = useRouter()
-const workspaceRouteNames = new Set(['collection', 'collection-history', 'operation-statistics', 'templates', 'pod', 'creative-resources', 'tasks', 'materials', 'drafts', 'product-library', 'title-library', 'supply', 'miaoshou', 'members', 'finance', 'shops', 'tiktok-catalogs'])
+const workspaceRouteNames = new Set(['tk-collection', 'collection', 'collection-history', 'operation-statistics', 'templates', 'pod', 'creative-resources', 'tasks', 'materials', 'drafts', 'product-library', 'title-library', 'supply', 'miaoshou', 'members', 'finance', 'shops', 'tiktok-catalogs'])
 const page = computed<string>({
   get: () => workspaceRouteNames.has(String(route.name)) ? String(route.name) : 'templates',
   set: value => { if (workspaceRouteNames.has(value) && value !== route.name) void router.push({ name: value }) },
@@ -244,6 +245,7 @@ const canEditMyAccount = computed(() => user.value?.role === 'company_admin')
 watch(()=>user.value ? `${user.value.company_id}:${user.value.id}` : '',()=>{ stopImagePreparation(); aiReviewContext.value=null; if(user.value) void restoreImagePreparation() })
 const loading = ref(false), error = ref('')
 const toast = ref('')
+const tkCollectionEnabled = ref(false)
 const crossCompanyCollectionEnabled = ref(false)
 const materialCollectionDetail = ref<any>(null)
 const templateQuery = ref(''), activeGroupId = ref<number | null>(null), selectedTemplateId = ref<number | null>(null)
@@ -303,7 +305,7 @@ const materialImportFileInput = ref<HTMLInputElement | null>(null), showMaterial
 const materialImportItems = ref<{url:string; exists:boolean; selected:boolean; is_infringing:boolean; style_id:number | null; failed?:boolean}[]>([])
 const materialImportTemplateId = ref<number | null>(null), materialImportError = ref('')
 const materialImportSelectedCount = computed(() => materialImportItems.value.filter(item => item.selected).length)
-function materialSourceLabel(source:string) { return ({ai_created:'AI创作',local_upload:'本地上传',imported:'导入',cross_company:'采集'} as Record<string,string>)[source] || '本地上传' }
+function materialSourceLabel(source:string) { return ({ai_created:'AI创作',local_upload:'本地上传',imported:'导入',cross_company:'采集',tk_collection:'TK 采集'} as Record<string,string>)[source] || '本地上传' }
 
 const selectedMaterialAssetIds = ref<number[]>([]), materialTemplateFilterId = ref<number | null>(null), showMaterialDraftDialog = ref(false), materialDraftTemplateId = ref<number | null>(null), materialDraftTitle = ref(''), materialDraftProductDescription = ref(''), materialDraftSizeChartPreview = ref(''), materialDraftTitleGenerating = ref(false), materialDraftSaving = ref(false)
 const materialDraftAdditionalRequirements = ref(''), showDraftAdditionalRequirements = ref(false), showDraftTitleHelp = ref(false)
@@ -393,6 +395,7 @@ const MAX_DRAFT_BATCH_SIZE = 100
 const tiktokExportCatalogId = ref<number | null>(null), tiktokExportCategory = ref(''), tiktokExportDefaultPrice = ref<number | null>(null), tiktokExportDefaultQuantity = ref<number>(999), tiktokExportCod = ref<'Y' | 'N'>('Y'), tiktokExportAttributes = ref<Record<string, string>>({}), tiktokExportOverrides = ref<Record<number, {price:number | null; quantity:number | null}>>({})
 const TIKTOK_EXPORT_ATTRIBUTE_PRESETS_VERSION = 'v1'
 const shopeeExportCatalogId = ref<number | null>(null), shopeeExportCategoryId = ref(''), shopeeExportDefaultPrice = ref<number | null>(null), shopeeExportDefaultQuantity = ref<number>(999), shopeeExportChannels = ref<string[]>([]), shopeeExportOverrides = ref<Record<number,{price:number|null;quantity:number|null}>>({})
+const draftSourceFilter = ref<'' | 'tk_collection' | 'other'>('')
 const draftPageSize = ref(20), currentDraftPage = ref(1), draftTemplateFilterId = ref<number | null>(null), draftCreatorFilterId = ref<number | null>(null), draftListRefreshing = ref(false)
 const productLibraryItems = ref<any[]>([]), productLibraryTotal = ref(0), productLibraryPage = ref(1), productLibraryPageSize = ref(20), productLibraryLoading = ref(false), productLibraryImporting = ref(false), productLibraryDownloading = ref(false)
 const productLibraryStatisticsSubmitting = ref(false)
@@ -496,11 +499,24 @@ const batchClaimHoverPreview = ref<ImageHoverPreview | null>(null)
 const materialHoverPreview = ref<ImageHoverPreview | null>(null)
 const selectedTaskIds = ref<number[]>([]), showBatchClaimDialog = ref(false), batchClaimItems = ref<{taskId:number; taskLabel:string; url:string}[]>([]), batchClaimLoading = ref(false), batchClaiming = ref(false), batchClaimCompleted = ref(0), batchClaimTotal = ref(0), batchClaimFailed = ref(0)
 const materialPageSize = ref(20), currentMaterialPage = ref(1), materialTotal = ref(0), materialCreatorFilterId = ref<number | null>(null), materialListRefreshing = ref(false)
-type MaterialSourceType = '' | 'ai_created' | 'local_upload' | 'imported' | 'cross_company'
+type MaterialSourceType = '' | 'ai_created' | 'local_upload' | 'imported' | 'cross_company' | 'tk_collection'
 const materialStyleFilterId = ref<number | null>(null)
 const materialSourceTypeFilter = ref<MaterialSourceType>('')
 const materialCreatedFrom = ref(''), materialCreatedTo = ref(''), materialSkuQuery = ref('')
 const appliedMaterialFilters = ref<{template_id:number | null; creator_id:number | null; style_id:number | null; source_type:MaterialSourceType; created_from:string; created_to:string; sku_query:string}>({template_id:null, creator_id:null, style_id:null, source_type:'', created_from:'', created_to:'', sku_query:''})
+watch(tkCollectionEnabled, enabled => {
+  if (enabled) return
+  if (draftSourceFilter.value) {
+    draftSourceFilter.value = ''
+    currentDraftPage.value = 1
+    selectedDraftIds.value = []
+  }
+  if (materialSourceTypeFilter.value === 'tk_collection') materialSourceTypeFilter.value = ''
+  if (appliedMaterialFilters.value.source_type === 'tk_collection') {
+    appliedMaterialFilters.value.source_type = ''
+    currentMaterialPage.value = 1
+  }
+}, { flush: 'sync' })
 function materialQueryParams() { return {page:currentMaterialPage.value, page_size:materialPageSize.value, ...appliedMaterialFilters.value, sku_query:appliedMaterialFilters.value.sku_query.trim() || undefined, created_from:appliedMaterialFilters.value.created_from || undefined, created_to:appliedMaterialFilters.value.created_to || undefined, usage_status:activeMaterialUsageTab.value} }
 const creatorFiltersInitialized = ref(false)
 const previewImageUrl = ref(''), previewImageAlt = ref('')
@@ -607,7 +623,7 @@ const resourceEditorTitle = computed(() => resourceEditorType.value==='white-ima
   ? (editingWhiteImage.value ? '编辑白底图' : '新增白底图')
   : `${editingPersonalPrompt.value ? '编辑' : '新增'}${promptEditorLabel.value}`)
 const matrixAuthorized=ref(false)
-const nav = [{key:'templates', icon:'▦', label:'产品模板'}, {key:'pod', icon:'✦', label:'AI创作'}, {key:'creative-resources', icon:'▧', label:'创作资源'}, {key:'tasks', icon:'◌', label:'任务中心'}, {key:'materials', icon:'◈', label:'素材库'}, {key:'drafts', icon:'▤', label:'商品草稿'}, {key:'title-library', icon:'▤', label:'标题词库'}, {key:'supply', icon:'▦', label:'公开货盘'}, {key:'miaoshou', icon:'▤', label:'妙手店铺', adminOnly:true}, {key:'shops', icon:'▣', label:'TK 矩阵'}, {key:'tiktok-catalogs', icon:'▧', label:'类目管理', adminOnly:true}, {key:'members', icon:'♙', label:'成员管理', adminOnly:true}, {key:'operation-statistics', icon:'▥', label:'运营统计', adminOnly:true, hidden:false}, {key:'finance', icon:'¥', label:'财务统计', adminOnly:true}, {key:'product-library', icon:'▤', label:'产品统计'}]
+const nav = [{key:'templates', icon:'▦', label:'产品模板'}, {key:'pod', icon:'✦', label:'AI创作'}, {key:'creative-resources', icon:'▧', label:'创作资源'}, {key:'tasks', icon:'◌', label:'任务中心'}, {key:'materials', icon:'◈', label:'素材库'}, {key:'tk-collection', icon:'⇩', label:'商品采集箱'}, {key:'drafts', icon:'▤', label:'商品草稿'}, {key:'title-library', icon:'▤', label:'标题词库'}, {key:'supply', icon:'▦', label:'公开货盘'}, {key:'miaoshou', icon:'▤', label:'妙手店铺', adminOnly:true}, {key:'shops', icon:'▣', label:'TK 矩阵'}, {key:'tiktok-catalogs', icon:'▧', label:'类目管理', adminOnly:true}, {key:'members', icon:'♙', label:'成员管理', adminOnly:true}, {key:'operation-statistics', icon:'▥', label:'运营统计', adminOnly:true, hidden:false}, {key:'finance', icon:'¥', label:'财务统计', adminOnly:true}, {key:'product-library', icon:'▤', label:'产品统计'}]
 const navGroups = [
   { key:'statistics', label:'数据统计', icon:'▥', pages:['product-library', 'finance'] },
   { key:'enterprise', label:'企业管理', icon:'⚙', pages:['members', 'operation-statistics', 'tiktok-catalogs', 'miaoshou'] },
@@ -772,7 +788,7 @@ watch([page, creativeFolderId, token, creativeTaskOptionsRetry], async ([nextPag
 const canViewProductStatistics = computed(() => ['company_admin', 'member', 'team_leader'].includes(user.value?.role))
 const isDesignRole = computed(() => ['designer','design_leader'].includes(user.value?.role))
 const designPages = new Set(['templates','pod','creative-resources','tasks'])
-const visibleNav = computed(() => nav.filter(item => !item.hidden && (item.key!=='shops'||matrixAuthorized.value) && (user.value?.role === 'supply_user' ? ['supply','shops'].includes(item.key) : isDesignRole.value ? designPages.has(item.key) : !item.adminOnly || user.value?.role === 'company_admin')))
+const visibleNav = computed(() => nav.filter(item => !item.hidden && (item.key!=='tk-collection'||tkCollectionEnabled.value) && (item.key!=='shops'||matrixAuthorized.value) && (user.value?.role === 'supply_user' ? ['supply','shops'].includes(item.key) : isDesignRole.value ? designPages.has(item.key) : !item.adminOnly || user.value?.role === 'company_admin')))
 const designGroups = ref<any[]>([]), editingDesignGroup = ref<any>(null), showDesignGroupDialog = ref(false)
 const designGroupForm = ref({name:'',leader_user_id:null as number | null}), designGroupBusy = ref(false), designGroupError = ref('')
 const templateVisibilityBusy = ref<number | null>(null), downloadingTasks = ref(false)
@@ -979,12 +995,23 @@ function togglePagedDrafts() {
     showToast(`一次最多选择 ${MAX_DRAFT_BATCH_SIZE} 条商品草稿`)
   }
 }
-async function changeDraftTemplateFilter() { if (draftListRefreshing.value) return; currentDraftPage.value = 1; selectedDraftIds.value = []; await refreshDraftList() }
-async function changeDraftCreatorFilter() { if (draftListRefreshing.value) return; currentDraftPage.value = 1; selectedDraftIds.value = []; await refreshDraftList() }
+function draftQueryParams() {
+  return {
+    creator_id: draftCreatorFilterId.value, template_id: draftTemplateFilterId.value,
+    source_type: tkCollectionEnabled.value && draftSourceFilter.value || undefined,
+    tab: activeDraftTab.value, work_status: activeDraftWorkStatus.value,
+    page: currentDraftPage.value, page_size: draftPageSize.value,
+  }
+}
+async function changeDraftFilter() {
+  currentDraftPage.value = 1
+  selectedDraftIds.value = []
+  await refreshDraftList()
+}
 async function refreshDraftList() {
   try {
     draftListRefreshing.value = true
-    const { data } = await api.get('/drafts', { headers: headers.value, params: { creator_id: draftCreatorFilterId.value, template_id:draftTemplateFilterId.value, tab:activeDraftTab.value, work_status:activeDraftWorkStatus.value, page:currentDraftPage.value, page_size:draftPageSize.value } })
+    const { data } = await api.get('/drafts', { headers: headers.value, params: draftQueryParams() })
     drafts.value = data.items
     draftTotal.value = data.total
     draftTabCounts.value = data.tab_counts
@@ -1729,6 +1756,8 @@ async function refresh() {
     if(page.value==='creative-resources') await enterCreativeResources()
     return
   }
+  tkCollectionEnabled.value = (await api.get('/tk-collection/capability',h)).data.enabled
+  if (page.value==='tk-collection' && !tkCollectionEnabled.value) await router.replace({name:'templates'})
   crossCompanyCollectionEnabled.value = (await api.get('/cross-company-collection/capability',h)).data.enabled
   if (route.meta.requiresCompanyAdmin && user.value.role !== 'company_admin') {
     await router.replace({ name: 'templates' })
@@ -1743,7 +1772,7 @@ async function refresh() {
     creatorFiltersInitialized.value = true
   }
   const initialMaterialRequestId = materialListRequestId
-  const [s, t, g, , material, d, providers, catalogs] = await Promise.all([api.get('/shops',h), api.get('/templates',h), api.get('/template-groups',h), refreshTaskList(), api.get('/material-assets',{...h,params:materialQueryParams()}), api.get('/drafts',{...h,params:{creator_id:draftCreatorFilterId.value,template_id:draftTemplateFilterId.value,tab:activeDraftTab.value,work_status:activeDraftWorkStatus.value,page:currentDraftPage.value,page_size:draftPageSize.value}}), api.get('/ai-providers',h), api.get('/category-catalogs',h)])
+  const [s, t, g, , material, d, providers, catalogs] = await Promise.all([api.get('/shops',h), api.get('/templates',h), api.get('/template-groups',h), refreshTaskList(), api.get('/material-assets',{...h,params:materialQueryParams()}), api.get('/drafts',{...h,params: draftQueryParams()}), api.get('/ai-providers',h), api.get('/category-catalogs',h)])
   shops.value=s.data; templates.value=t.data; templateGroups.value=g.data; if (initialMaterialRequestId === materialListRequestId) applyMaterialPage(material.data); drafts.value=d.data.items; draftTotal.value=d.data.total; draftTabCounts.value=d.data.tab_counts; draftWorkStatusCounts.value=d.data.work_status_counts; aiProviders.value=providers.data; tiktokCatalogs.value=catalogs.data
   // 后台停用当前所选模型后，刷新时立即切换到仍启用的默认模型，避免提交已停用的值。
   if (!availableAiProviders.value.some(item => item.provider === creativeProvider.value)) {
@@ -2443,6 +2472,15 @@ async function createMaterialBatchDrafts() {
   } catch (e:any) { showToast(e.response?.data?.detail || '批量创建商品草稿失败，请稍后重试') }
   finally { materialBatchSaving.value = false }
 }
+async function openCollectedDraft(id:number) {
+  try {
+    const {data}=await api.get('/drafts',{headers:headers.value,params:{draft_id:id}})
+    if (!data.items.length) return showToast('关联草稿不存在或无权查看')
+    page.value='drafts'
+    openDraftEditDialog(data.items[0])
+    await refreshDraftList()
+  } catch { showToast('读取关联草稿失败') }
+}
 function openDraftEditDialog(draft: any) { editingDraft.value = draft; draftEditTitle.value = draft.title; draftEditProductDescription.value = draft.product_description || ''; draftEditError.value = ''; showDraftEditDialog.value = true }
 // 商品图片已被 AI 生成图覆盖时，回退到轮播图记录里取来源 SKU。
 function draftSkuForImage(draft: any, imageUrl: string) {
@@ -2561,7 +2599,7 @@ function stageCarouselTaskResult(task:any,url:string) {
   const sku=String(task.parameters?.source_sku || '')
   if(!sku){showToast('该任务缺少来源 SKU');return}
   const generated={sku,image_url:url,task_id:task.id,source_type:'carousel'}
-  const existing=[...(imageDraft.value.carousel_items || [])]
+  const existing=[...draftFinalImageItems.value]
   const fallbackIndex=existing.findIndex((item:any)=>item.source_type==='sku' && item.sku===sku)
   if(fallbackIndex >= 0) existing.splice(fallbackIndex,1,generated)
   else {
@@ -2578,7 +2616,7 @@ function stageCarouselTaskResult(task:any,url:string) {
 function stageMainTaskResult(task:any,url:string,removeSku?:string) {
   if(!candidateSelectable(url)) { showToast(candidateStatusText(url)); return }
   if(!imageDraft.value) return
-  const existing=(imageDraft.value.carousel_items || []).filter((item:any)=>item.source_type!=='main_image')
+  const existing=draftFinalImageItems.value.filter((item:any)=>item.source_type!=='main_image')
   if(!removeSku && existing.length===9){
     pendingMainApply.value={task,url}
     mainRemoveSku.value=existing[8]?.image_url || ''
@@ -3407,7 +3445,7 @@ function openShopManagersDialog(shop:any) { managingShop.value=shop; selectedMan
 async function saveShopManagers() { if (!managingShop.value) return; try { shopManagersSaving.value=true; await api.put(`/shops/${managingShop.value.id}/managers`, {member_ids:selectedManagerIds.value}, {headers:headers.value}); showShopManagersDialog.value=false; await refresh() } catch(e:any) { shopError.value=e.response?.data?.detail || '保存店铺管理人员失败' } finally { shopManagersSaving.value=false } }
 let toastTimer: ReturnType<typeof setTimeout> | undefined
 function showToast(message: string) { toast.value = message; if (toastTimer) clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.value = '' }, 3000) }
-function logout(){ editingTemplateNote.value=null; templateNoteText.value=''; templateNoteError.value=''; templates.value=[]; resourceEditorType.value=null; resourceEditorError.value=''; resourceEditorUserId.value=null; managedResourcesRequestId++; managedResourcesLoading.value=false; managedWhiteImages.value=[]; managedPrompts.value=[]; managedResourceUserId.value=null; showMaterialUploadDialog.value=false; showMaterialTransferResults.value=false; crossCompanyCollectionEnabled.value=false; materialCollectionDetail.value=null; localStorage.removeItem('haitoro_token'); token.value=''; user.value=null; taskCreatorFilterId.value=null; materialCreatorFilterId.value=null; materialTemplateFilterId.value=null; materialSourceTypeFilter.value=''; materialCreatedFrom.value=''; materialCreatedTo.value=''; materialSkuQuery.value=''; materialStylesRequestId++; materialStyles.value=[]; materialStylesLoading.value=false; materialStyleFilterId.value=null; appliedMaterialFilters.value={template_id:null,creator_id:null,style_id:null,source_type:'',created_from:'',created_to:'',sku_query:''}; draftCreatorFilterId.value=null; creatorFiltersInitialized.value=false; productLibraryItems.value=[]; productLibraryTotal.value=0; productLibraryPage.value=1; productLibraryRankingRequestId++; productLibraryRankingItems.value=[]; productLibraryRankingTotal.value=0; productLibraryRankingDate.value=null; productLibraryRankingThroughDate.value=null; productLibraryShops.value=[]; rankingShopFilters.value={}; rankingCreatorFilters.value={}; productLibraryCreatorId.value=null; stagnantRequestId++; stagnantMaterials.value=[]; stagnantTotal.value=0; stagnantPage.value=1; stagnantCreatorId.value=null; stagnantError.value=''; stagnantLoading.value=false; newImagesRequestId++; newImages.value=[]; newImagesTotal.value=0; newImagesPage.value=1; newImagesCreatorId.value=null; newImagesUsageStatus.value='all'; newImagesError.value=''; newImagesLoading.value=false; productLibraryStatisticsTask.value=null; activeProductLibraryTab.value='products'; productLibrarySelectedShopIds.value=[]; productLibraryShopSearch.value=''; productLibraryTemplateFilter.value=''; productLibrarySku.value=''; appliedProductLibraryFilters.value={sourceIds:[],template:'',sku:'',creatorId:null}; selectedProductLibraryIds.value=[]; productLibraryFilters.value={shops:[]} }
+function logout(){ tkCollectionEnabled.value=false; editingTemplateNote.value=null; templateNoteText.value=''; templateNoteError.value=''; templates.value=[]; resourceEditorType.value=null; resourceEditorError.value=''; resourceEditorUserId.value=null; managedResourcesRequestId++; managedResourcesLoading.value=false; managedWhiteImages.value=[]; managedPrompts.value=[]; managedResourceUserId.value=null; showMaterialUploadDialog.value=false; showMaterialTransferResults.value=false; crossCompanyCollectionEnabled.value=false; materialCollectionDetail.value=null; localStorage.removeItem('haitoro_token'); token.value=''; user.value=null; taskCreatorFilterId.value=null; materialCreatorFilterId.value=null; materialTemplateFilterId.value=null; materialSourceTypeFilter.value=''; materialCreatedFrom.value=''; materialCreatedTo.value=''; materialSkuQuery.value=''; materialStylesRequestId++; materialStyles.value=[]; materialStylesLoading.value=false; materialStyleFilterId.value=null; appliedMaterialFilters.value={template_id:null,creator_id:null,style_id:null,source_type:'',created_from:'',created_to:'',sku_query:''}; draftCreatorFilterId.value=null; creatorFiltersInitialized.value=false; productLibraryItems.value=[]; productLibraryTotal.value=0; productLibraryPage.value=1; productLibraryRankingRequestId++; productLibraryRankingItems.value=[]; productLibraryRankingTotal.value=0; productLibraryRankingDate.value=null; productLibraryRankingThroughDate.value=null; productLibraryShops.value=[]; rankingShopFilters.value={}; rankingCreatorFilters.value={}; productLibraryCreatorId.value=null; stagnantRequestId++; stagnantMaterials.value=[]; stagnantTotal.value=0; stagnantPage.value=1; stagnantCreatorId.value=null; stagnantError.value=''; stagnantLoading.value=false; newImagesRequestId++; newImages.value=[]; newImagesTotal.value=0; newImagesPage.value=1; newImagesCreatorId.value=null; newImagesUsageStatus.value='all'; newImagesError.value=''; newImagesLoading.value=false; productLibraryStatisticsTask.value=null; activeProductLibraryTab.value='products'; productLibrarySelectedShopIds.value=[]; productLibraryShopSearch.value=''; productLibraryTemplateFilter.value=''; productLibrarySku.value=''; appliedProductLibraryFilters.value={sourceIds:[],template:'',sku:'',creatorId:null}; selectedProductLibraryIds.value=[]; productLibraryFilters.value={shops:[]} }
 api.interceptors.response.use(
   response => response,
   requestError => {
@@ -3732,10 +3770,12 @@ onUnmounted(() => {
         :page-count="resourcePageCount" :busy="resourcePaginationBusy" aria-label="创作资源分页" @change-page="changeResourcePage" />
       </template>
       </section>
+      <TkCollection v-else-if="page==='tk-collection' && tkCollectionEnabled" :token="token" :templates="templates" :admin="user.role==='company_admin'"
+        @preview="openImagePreview" @draft="openCollectedDraft" @changed="refresh" @revoked="tkCollectionEnabled=false;page='templates'" @unauthorized="logout" />
       <CrossCompanyCollection v-else-if="page==='collection' || page==='collection-history'" :key="page" :token="token" :templates="templates" :user="user" :history-only="page==='collection-history'" @back="page='materials';refresh()" @revoked="crossCompanyCollectionEnabled=false" @unauthorized="logout" @account="openMyAccountDialog" />
       <section v-else-if="page==='materials'" class="page">
         <div class="section-heading material-heading"><div><span>素材入库后将永久绑定产品模板和 SKU；请选择同一模板的素材创建商品草稿。</span><div class="material-usage-tabs"><button v-for="tab in materialUsageTabs" :key="tab.key" :class="{active:activeMaterialUsageTab===tab.key}" @click="changeMaterialUsageTab(tab.key)">{{tab.label}}</button></div></div><div class="material-import-actions"><button v-if="crossCompanyCollectionEnabled && user?.role==='company_admin'" class="secondary" @click="page='collection'">采集</button><button class="secondary" :disabled="materialTemplateDownloading" @click="downloadMaterialImportTemplate">{{materialTemplateDownloading ? '下载中…' : '下载模版'}}</button><button class="secondary" :disabled="materialImportPreviewing || materialImportSaving" @click="materialImportFileInput?.click()">{{materialImportPreviewing ? '解析中…' : '导入模版'}}</button><input ref="materialImportFileInput" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden @change="previewMaterialImport"/><label class="secondary material-upload-button" :class="{disabled: materialUploading}"><input type="file" multiple accept="image/png,image/jpeg,image/webp" :disabled="materialUploading" @change="chooseMaterialUploadFiles"/>{{materialUploading ? '上传中…' : '上传本地素材'}}</label></div></div>
-        <div class="material-filter-row material-search-filters"><label class="material-sku-search">SKU 批量查询<textarea v-model="materialSkuQuery" rows="3" maxlength="10000" placeholder="每行输入一个SKU"></textarea></label><label class="material-template-filter">产品模板<TemplateSelect v-model="materialTemplateFilterId" :templates="templates" all-label="全部模板"/></label><label class="material-template-filter material-style-filter">效果图分类<SearchableSelect v-model="materialStyleFilterId" :options="materialStyleFilterOptions" :disabled="materialStylesLoading" search-placeholder="搜索效果图分类或创建人"/></label><label v-if="user?.role==='company_admin'" class="material-template-filter">创作人<select v-model="materialCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label><label class="material-template-filter">类型<select v-model="materialSourceTypeFilter"><option value="">全部类型</option><option value="ai_created">AI创作</option><option value="local_upload">本地上传</option><option value="imported">导入</option><option v-if="crossCompanyCollectionEnabled" value="cross_company">采集</option></select></label><label class="material-template-filter material-time-filter">创建开始时间<DateTimePicker v-model="materialCreatedFrom" label="创建开始时间"/></label><label class="material-template-filter material-time-filter">创建结束时间<DateTimePicker v-model="materialCreatedTo" label="创建结束时间"/></label><button class="primary material-search-button" :disabled="materialListRefreshing" @click="searchMaterials">{{materialListRefreshing ? '搜索中…' : '搜索'}}</button></div>
+        <div class="material-filter-row material-search-filters"><label class="material-sku-search">SKU 批量查询<textarea v-model="materialSkuQuery" rows="3" maxlength="10000" placeholder="每行输入一个SKU"></textarea></label><label class="material-template-filter">产品模板<TemplateSelect v-model="materialTemplateFilterId" :templates="templates" all-label="全部模板"/></label><label class="material-template-filter material-style-filter">效果图分类<SearchableSelect v-model="materialStyleFilterId" :options="materialStyleFilterOptions" :disabled="materialStylesLoading" search-placeholder="搜索效果图分类或创建人"/></label><label v-if="user?.role==='company_admin'" class="material-template-filter">创作人<select v-model="materialCreatorFilterId"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label><label class="material-template-filter">类型<select v-model="materialSourceTypeFilter"><option value="">全部类型</option><option value="ai_created">AI创作</option><option value="local_upload">本地上传</option><option value="imported">导入</option><option v-if="tkCollectionEnabled" value="tk_collection">TK 采集</option><option v-if="crossCompanyCollectionEnabled" value="cross_company">采集</option></select></label><label class="material-template-filter material-time-filter">创建开始时间<DateTimePicker v-model="materialCreatedFrom" label="创建开始时间"/></label><label class="material-template-filter material-time-filter">创建结束时间<DateTimePicker v-model="materialCreatedTo" label="创建结束时间"/></label><button class="primary material-search-button" :disabled="materialListRefreshing" @click="searchMaterials">{{materialListRefreshing ? '搜索中…' : '搜索'}}</button></div>
         <p v-if="!materialListRefreshing && appliedMaterialFilters.style_id" role="status">共 {{ materialTotal }} 张素材</p>
         <p v-if="materialUploadError" class="error material-upload-error">{{materialUploadError}}</p>
         <section v-if="selectedMaterialAssetIds.length" class="material-draft-bar"><strong>已选 {{selectedMaterialAssetIds.length}} 张素材</strong><button class="primary" @click="openMaterialDraftDialog">创建商品草稿</button><button class="primary" @click="openMaterialBatchDraftDialog">组合创建草稿</button><button class="secondary" :disabled="materialSettingSaving" @click="openMaterialSetting('infringement')">设置侵权状态</button><button class="secondary" :disabled="materialSettingSaving || materialStylesLoading" @click="openMaterialSetting('style')">设置效果图分类</button><button class="negative" :disabled="materialSettingSaving" @click="deleteSelectedMaterialAssets">删除选中素材</button><button class="ghost" @click="selectedMaterialAssetIds=[]">取消选择</button></section>
@@ -3747,7 +3787,11 @@ onUnmounted(() => {
         </section>
       </section>
       <section v-else-if="page==='drafts'" class="page">
-        <div class="section-heading draft-heading"><div><span>本地草稿可批量导出 TikTok 或 Shopee 表格，也可手动发布至妙手后认领到 TikTok 采集箱。</span><div class="material-filter-row"><label class="draft-template-filter">产品模板<TemplateSelect v-model="draftTemplateFilterId" @change="changeDraftTemplateFilter" :templates="templates" all-label="全部模板"/></label><label v-if="user?.role==='company_admin'" class="draft-template-filter">创作人<select v-model="draftCreatorFilterId" @change="changeDraftCreatorFilter"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label></div></div><div class="draft-heading-actions"><button class="primary" @click="page='materials'">新建商品草稿</button></div></div>
+        <div class="section-heading draft-heading"><div><span>本地草稿可批量导出 TikTok 或 Shopee 表格，也可手动发布至妙手后认领到 TikTok 采集箱。</span><div class="material-filter-row"><label class="draft-template-filter">产品模板<TemplateSelect v-model="draftTemplateFilterId" :disabled="draftListRefreshing" @change="changeDraftFilter" :templates="templates" all-label="全部模板"/></label><label v-if="user?.role==='company_admin'" class="draft-template-filter">创作人<select v-model="draftCreatorFilterId" :disabled="draftListRefreshing" @change="changeDraftFilter"><option :value="null">全部创作人</option><option v-for="member in members" :key="member.id" :value="member.id">{{member.name}}</option></select></label>
+          <label v-if="tkCollectionEnabled" class="draft-template-filter">类型<select v-model="draftSourceFilter" :disabled="draftListRefreshing" @change="changeDraftFilter">
+            <option value="">全部类型</option><option value="tk_collection">TK 采集</option><option value="other">非 TK 采集</option>
+          </select></label>
+        </div></div><div class="draft-heading-actions"><button class="primary" @click="page='materials'">新建商品草稿</button></div></div>
         <nav class="draft-tabs" aria-label="商品草稿流程"><button v-for="item in draftTabs" :key="item.key" :class="{active:activeDraftTab===item.key}" @click="changeDraftTab(item.key)">{{item.label}} <b>({{draftTabCounts[item.key] || 0}})</b></button></nav>
         <nav v-if="activeDraftTab==='carousel_pending' || activeDraftTab==='main_image_pending'" class="draft-work-status-tabs" aria-label="制作状态"><button v-for="item in draftWorkStatusTabs" :key="item.key" :class="{active:activeDraftWorkStatus===item.key}" @click="changeDraftWorkStatus(item.key)">{{item.label}} <b>({{draftWorkStatusCounts[item.key] || 0}})</b></button></nav>
         <section v-if="selectedDraftIds.length" class="draft-export-bar"><strong>已选择 {{selectedDraftIds.length}} / {{MAX_DRAFT_BATCH_SIZE}} 条商品草稿</strong><template v-if="batchDispatchEligible"><button class="primary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('carousel_pending')">{{dispatchingDraftStage==='carousel_pending' ? '分发中…' : '去做轮播图'}}</button><button class="secondary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('main_image_pending')">{{dispatchingDraftStage==='main_image_pending' ? '分发中…' : '去做主图'}}</button><button class="secondary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('ready_to_publish')">{{dispatchingDraftStage==='ready_to_publish' ? '分发中…' : '直接到待发布'}}</button></template><button v-if="batchCarouselEligible" class="primary" @click="openBatchCarouselDialog">批量制作轮播图</button><button v-if="batchCarouselSkipEligible" class="secondary" :disabled="batchCarouselSkipping" @click="batchSkipDraftCarousel">{{batchCarouselSkipping ? '跳过中…' : '批量跳过轮播图制作'}}</button><button v-if="batchCarouselReviewEligible" class="primary" @click="openBatchImageReview('carousel')">批量审核轮播图</button><button v-if="batchMainImageEligible" class="primary" @click="openBatchMainImageDialog">批量制作主图</button><button v-if="batchMainImageSkipEligible" class="secondary" :disabled="batchMainImageSkipping" @click="batchSkipDraftMainImage">{{batchMainImageSkipping ? '跳过中…' : '批量跳过首图制作'}}</button><button v-if="batchMainImageReviewEligible" class="primary" @click="openBatchImageReview('main_image')">批量审核首图</button><button v-if="batchMiaoshouPublishEligible" class="primary" @click="openBatchMiaoshouPublishDialog">批量发布至妙手</button><button v-if="tiktokExportEligible" class="primary" @click="openTiktokExportDialog">导出 TikTok 表格</button><button v-if="tiktokExportEligible" class="primary" @click="openShopeeExportDialog">导出 Shopee 表格</button><button class="ghost" @click="selectedDraftIds=[]">取消选择</button></section>

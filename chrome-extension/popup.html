@@ -1,0 +1,12 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<style>
+body{width:285px;margin:18px;color:#14293f;font:14px/1.6 system-ui}
+input,button{width:100%;box-sizing:border-box;padding:10px;border:1px solid #d5dfec;border-radius:8px}
+button{background:#1766e7;color:white;cursor:pointer;border:0;margin-top:10px}
+p{color:#556579;overflow-wrap:anywhere}#error{color:#b23b31}
+</style>
+<h3>海拓 · 商品采集助手</h3>
+<section id="bind"><p>登录 ERP，进入「商品采集箱」，点击「插件授权」，粘贴 5 分钟内生成的授权码。</p>
+<input type="password" autocomplete="off" placeholder="粘贴 ERP 授权码"><button>绑定账号</button></section>
+<section id="bound" hidden><p></p><button>退出授权</button></section>
+<p id="error" role="alert"></p><script type="module" src="popup.js"></script></html>
