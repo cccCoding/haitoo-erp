@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {forEachLimit,transferImages,validatePicture} from '../src/tkTransfer.ts'
+import {forEachLimit,TK_PRODUCT_CONCURRENCY,transferImages,validatePicture} from '../src/tkTransfer.ts'
 
 const png=Uint8Array.from([137,80,78,71,13,10,26,10,0])
 const checksum=createHash('sha256').update(png).digest('base64')
@@ -48,7 +48,7 @@ test('已保存图片跳过，重复内容只直传一次，授权按图片分�
   assert.equal(committed.length,2)
   assert.equal(committed[1].file_token,'existing')
 })
-test('处理 3 件商品，每件同时最多传 2 张，异常时等待在途请求结束',async()=>{
+test('并发异常时等待在途请求结束',async()=>{
   let active=0,peak=0
   const values=[1,2,3,4,5]
   await assert.rejects(forEachLimit(values,3,async id=>forEachLimit(values,2,async pic=>{
@@ -59,4 +59,29 @@ test('处理 3 件商品，每件同时最多传 2 张，异常时等待在途�
   })),/failed/)
   assert.equal(peak,6)
   assert.equal(active,0)
+})
+
+test('批量转存最多同时处理 6 件商品、每件 3 张图片',async t=>{
+  bitmap(t)
+  const old=globalThis.fetch
+  t.after(()=>{globalThis.fetch=old})
+  const active=new Map()
+  let products=0,perItem=0,total=0
+  globalThis.fetch=async url=>{
+    const id=new URL(url).pathname.split('/')[1]
+    active.set(id,(active.get(id)??0)+1)
+    products=Math.max(products,active.size)
+    perItem=Math.max(perItem,active.get(id))
+    total=Math.max(total,[...active.values()].reduce((a,b)=>a+b,0))
+    await new Promise(resolve=>setImmediate(resolve))
+    if(active.get(id)===1)active.delete(id)
+    else active.set(id,active.get(id)-1)
+    return new Response(png)
+  }
+  const client={post:async()=>({data:{file_token:'existing'}})}
+  await forEachLimit([1,2,3,4,5,6,7],TK_PRODUCT_CONCURRENCY,async id=>{
+    const photos=[1,2,3,4].map(pic=>({id:pic,url:'https://img.ibyteimg.com/'+id+'/'+pic,stored:false}))
+    await transferImages(client,{id,version:1},photos,()=>{})
+  })
+  assert.deepEqual([products,perItem,total],[6,3,18])
 })

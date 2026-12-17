@@ -2,7 +2,7 @@
 import {inject, computed, onMounted, onUnmounted, reactive, ref} from 'vue'
 import {routerKey} from 'vue-router'
 import axios from 'axios'
-import {forEachLimit,transferImages} from './tkTransfer'
+import {forEachLimit,TK_PRODUCT_CONCURRENCY,transferImages} from './tkTransfer'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import TkCapture from './TkCapture.vue'
 import TemplateSelect from './TemplateSelect.vue'
@@ -182,7 +182,7 @@ function submitBatch(){
       const failures:string[]=[],failed:Item[]=[]
       progress.value={done:0,total:batch.value.length,images:0,imageTotal:0,active:{}}
       try{
-        await forEachLimit(batch.value,3,async row=>{
+        await forEachLimit(batch.value,TK_PRODUCT_CONCURRENCY,async row=>{
           try{
             if(action==='template'||!row.prepared){
               row=await prepare(row,action==='template'?templateId.value!:row.template_id!)

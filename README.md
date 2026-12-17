@@ -583,7 +583,7 @@ SKU 图任务支持批量审核：弹窗默认选中全部结果图，可全选�
 
 | 场景 | 入口 | 并发 |
 | --- | --- | --- |
-| TK 采集箱设置模板 | `POST /tk-collection/presign` → PUT → `POST /tk-collection/finish-image` | 3 件商品，每件 2 张 |
+| TK 采集箱设置模板 | `POST /tk-collection/presign` → PUT → `POST /tk-collection/finish-image` | 6 件商品，每件 3 张，合计最多 18 张 |
 | 素材库批量上传 | `POST /material-assets/presign` → PUT → `POST /material-assets/commit` | 8 路 |
 | 新增模板的模板图 + 尺码图 | `POST /uploads/presign`（category 为 `template` / `template-size-chart`）→ PUT → 随模板提交 | 两张并行 |
 | 产品白底图 | `POST /uploads/presign`（category 为 `template-white`）→ PUT → 随白底图提交 | 单张 |

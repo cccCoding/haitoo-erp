@@ -1,5 +1,8 @@
 import type {AxiosInstance} from 'axios'
 
+export const TK_PRODUCT_CONCURRENCY = 6
+const IMAGES_PER_PRODUCT = 3
+
 function extensionBytes(url:string):Promise<Uint8Array> {
   return new Promise((resolve,reject)=>{
     if(!document.documentElement.hasAttribute('data-tk-transfer')){
@@ -93,8 +96,7 @@ export async function transferImages(client:AxiosInstance, item:{id:number,versi
   const unique=new Map(pictures.filter(p=>!p.stored).map(p=>[p.url,p.id]))
   let done=0
   progress(0,unique.size)
-  // 3 件商品同时处理，每件最多 2 张图片。
-  await forEachLimit([...unique],2,async ([url,picture_id])=>{
+  await forEachLimit([...unique],IMAGES_PER_PRODUCT,async ([url,picture_id])=>{
     const pic={id:item.id,version:item.version,picture_id}
     const bytes=(await download(url)).slice()
     const {mime,sha256,checksum}=await validatePicture(bytes)
