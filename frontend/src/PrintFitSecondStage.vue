@@ -6,7 +6,7 @@ import CreativeFolderPicker from './CreativeFolderPicker.vue'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 import {
-  folderPath, printFitReferenceLibraries, type CreativeFolder, type CreativeMaterialImage, type CreativePromptPreset,
+  folderPath, printFitReferenceLibraries, secondStagePromptLimit, type CreativeFolder, type CreativeMaterialImage, type CreativePromptPreset,
   type PrintFitLibrary, type PrintFitSelection,
 } from './creative-materials'
 
@@ -263,7 +263,7 @@ watch([library, () => props.token, folderId, page, pageSize, imagesRetry], async
       <div v-if="referenceCount" class="print-fit-field print-fit-prompt">
         <label for="print-fit-second-prompt">第二段提示词 <b class="error" aria-hidden="true">*</b></label>
         <div class="creative-requirement-editor print-fit-prompt-editor" :class="{ 'has-error': promptError }">
-          <textarea id="print-fit-second-prompt" ref="promptField" v-model="prompt" rows="5" maxlength="1000" required :disabled="disabled" :aria-invalid="!!promptError"
+          <textarea id="print-fit-second-prompt" ref="promptField" v-model="prompt" rows="5" :maxlength="secondStagePromptLimit" required :disabled="disabled" :aria-invalid="!!promptError"
             :aria-describedby="promptError ? 'print-fit-prompt-error' : undefined"
             placeholder="「商品图」指第一段生成的印花贴合图。请结合已选参考图描述想要的效果。&#10;例如：让人模参考图中的模特穿上商品图中的衣服，在背景参考图的场景中摆出姿势参考图中的动作，保持胸前印花清晰可见。"></textarea>
           <div class="creative-requirement-tools">

@@ -25,7 +25,7 @@ export function strategyForm(data:Strategy['settings']):Settings {
 }
 
 export function defaults(catalogId:number|null):Settings {
-  return {count:10, categoryCatalogId:catalogId, category:'', defaultPrice:null, defaultQuantity:999,
+  return {count:50, categoryCatalogId:catalogId, category:'', defaultPrice:null, defaultQuantity:999,
     cod:'Y', shippingInsurance:null, attributes:{}, shippingChannels:[]}
 }
 

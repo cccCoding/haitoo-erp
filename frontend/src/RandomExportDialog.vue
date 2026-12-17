@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { AxiosInstance } from 'axios'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 import ExportFields from './ExportFields.vue'
@@ -37,6 +37,13 @@ const catalogOf=(row:Strategy)=>(platformOf(row)==='tiktok'?props.tiktokCatalogs
   .find(c=>c.id===row.settings.category_catalog_id)
 const visible=computed(()=>rows.value.filter(row=>(!filter.value||platformOf(row)===filter.value)
   && (!templateFilter.value||templateFilter.value===row.settings.template_id)))
+const nameInput=ref<HTMLInputElement>()
+const canGenerate=computed(()=>!!summary.value && form.value.count<=summary.value.available)
+watch([filter,templateFilter],()=>{notice.value=''}, {flush:'sync'})
+function resetFilters(){
+  filter.value=''
+  templateFilter.value=null
+}
 let revision=0, countRevision=0
 let retryOptions=()=>loadOptions(false)
 onBeforeUnmount(()=>{revision++;countRevision++})
@@ -44,7 +51,10 @@ onBeforeUnmount(()=>{revision++;countRevision++})
 async function load(){
   busy.value=true
   error.value=''
-  try{rows.value=(await props.api.get<Strategy[]>(path,{headers:props.headers})).data}
+  try{
+    rows.value=(await props.api.get<Strategy[]>(path,{headers:props.headers})).data
+    if(!rows.value.length)edit()
+  }
   catch(e){error.value=message(e)}
   finally{busy.value=false}
 }
@@ -117,6 +127,12 @@ async function loadOptions(saved:boolean){
   await refreshCount()
 }
 
+function changePlatform(next:Platform){
+  if(next===platform.value)return
+  const {count,defaultPrice,defaultQuantity}=form.value
+  select(templateId.value,next)
+  Object.assign(form.value,{count,defaultPrice,defaultQuantity})
+}
 function select(id:number|null, next:Platform, row?:Strategy){
   revision++
   countRevision++
@@ -143,6 +159,7 @@ function edit(row?:Strategy, copy=false){
   editId.value=copy?null:row?.id??null
   select(row?templateOf(row)?.id??null:templateFilter.value??props.initialTemplate,
     row?platformOf(row):filter.value||'tiktok',row)
+  void nextTick(()=>nameInput.value?.focus())
   if(row&&!templateId.value)error.value='产品模板已失效，请重新选择。'
 }
 function back(){
@@ -177,7 +194,7 @@ function validate(){
   if(!tk.value)return f.shippingChannels.length?'':'请至少选择一个物流渠道'
   return shippingInsuranceError(f.shippingInsurance,options.value)
 }
-async function save(){
+async function save(download=false){
   if(disabled.value)return
   notice.value=''
   error.value=validate()
@@ -196,15 +213,18 @@ async function save(){
     const {data}=editId.value?await props.api.put<Strategy>(path+'/'+editId.value,body,config)
       :await props.api.post<Strategy>(path,body,config)
     rows.value=[data,...rows.value.filter(r=>r.id!==data.id)]
-    filter.value=''
-    templateFilter.value=null
+    if(!visible.value.some(row=>row.id===data.id))resetFilters()
     back()
     notice.value='策略已保存。'
+    if(download){
+      busy.value=false
+      await generate(data,true)
+    }
   }catch(e){error.value=message(e)}
   finally{busy.value=false}
 }
 
-async function generate(row:Strategy){
+async function generate(row:Strategy, saved=false){
   if(busy.value)return
   busy.value=true
   generating.value=row.id
@@ -227,7 +247,7 @@ async function generate(row:Strategy){
       try{e.response.data=JSON.parse(await e.response.data.text())}catch{/* 保留通用错误 */}
     }
     if(current!==revision)return
-    error.value=message(e)
+    error.value=(saved?'策略已保存，导出失败。':'')+message(e)
   }finally{busy.value=false;generating.value=null}
 }
 </script>
@@ -236,24 +256,33 @@ async function generate(row:Strategy){
   <div class="modal-backdrop" @click.self="!busy && emit('close')">
     <section class="modal-card tiktok-export-dialog random" v-dialog-focus="{close:()=>emit('close'),busy:busy}" role="dialog" aria-modal="true" aria-label="随机导出商品">
       <button class="modal-close" aria-label="关闭" :disabled="busy" @click="emit('close')">×</button>
-      <h2>{{editing?(editId?'编辑策略':'新增策略'):'随机导出策略'}}</h2>
+      <h2>{{editing?(editId?'编辑策略':'新建随机导出策略'):'随机导出策略'}}</h2>
+      <p class="intro">从模板下全部可用商品中随机抽取，不受商品列表筛选影响。同批不重复，跨批可重复。</p>
       <div v-if="!editing" class="body">
-        <div class="filters">
-          <select v-model="filter" aria-label="筛选平台"><option value="">全部平台</option><option value="tiktok">TikTok</option><option value="shopee">Shopee</option></select>
-          <TemplateSelect v-model="templateFilter" :templates="templates" all-label="全部模板"/>
-          <button class="primary" :disabled="busy" @click="edit()">新增策略</button>
+        <div v-if="rows.length" class="filters">
+          <div class="switch" role="group" aria-label="筛选平台">
+            <button v-for="p in (['','tiktok','shopee'] as const)" :key="p" :aria-pressed="filter===p"
+              @click="filter=p">{{p==='tiktok'?'TikTok':p?'Shopee':'全部平台'}}</button>
+          </div>
+          <TemplateSelect v-model="templateFilter" :templates="templates" all-label="全部模板" aria-label="筛选产品模板"/>
+          <button class="secondary" :disabled="busy" @click="edit()">＋ 新增策略</button>
         </div>
-        <p>每次从模板下的可用商品中重新抽取。同批不重复，跨批可重复。</p>
-        <p v-if="!rows.length && !error" class="empty">{{busy?'正在加载…':'暂无策略，请先新增并保存策略，再生成表格。'}}</p>
-        <p v-else-if="rows.length && !visible.length" class="empty">没有符合筛选条件的策略。</p>
+        <div v-if="!rows.length && !error" class="empty">
+          <span v-if="busy" role="status">正在加载策略…</span>
+          <button v-else class="primary" @click="edit()">新建策略</button>
+        </div>
+        <div v-else-if="rows.length && !visible.length" class="empty">
+          没有符合条件的策略
+          <button class="ghost" @click="resetFilters">清除筛选</button>
+        </div>
         <article v-for="row in visible" :key="row.id">
           <div class="info">
             <strong>{{row.name}}</strong>
             <p>{{platformOf(row)==='tiktok'?'TikTok':'Shopee'}} · {{templateOf(row)?.name || '模板已失效'}} · {{catalogOf(row)?.name || '类目库已失效'}}<template v-if="catalogOf(row)?.site"> · {{categorySiteLabel(catalogOf(row).site)}}</template></p>
-            <small>{{row.settings.category ?? row.settings.category_id}} · 售价 {{row.settings.default_price}} · 库存 {{row.settings.default_quantity}} · 抽取 {{row.settings.count}} 条</small>
+            <small>{{row.settings.category ?? row.settings.category_id}} · 售价 {{row.settings.default_price}} · 库存 {{row.settings.default_quantity}}</small>
           </div>
           <div class="buttons">
-            <button class="primary" :disabled="busy || !templateOf(row) || !catalogOf(row)" @click="generate(row)">{{generating===row.id?'生成中…':'生成表格'}}</button>
+            <button class="primary" :disabled="busy || !templateOf(row) || !catalogOf(row)" @click="generate(row)">{{generating===row.id?'生成中…':'导出 '+row.settings.count+' 条'}}</button>
             <button class="secondary" :disabled="busy" @click="edit(row)">编辑</button>
             <button class="secondary" :disabled="busy" @click="edit(row,true)">复制</button>
             <button class="ghost error" :disabled="busy" @click="remove(row)">删除</button>
@@ -261,38 +290,47 @@ async function generate(row:Strategy){
         </article>
       </div>
       <div v-else class="body">
-        <label>策略名称 <b class="required">*</b><input v-model="name" :disabled="busy" maxlength="100" placeholder="例如 马来女装日常铺货"/></label>
-        <div class="platforms">
-          <button v-for="p in (['tiktok','shopee'] as const)" :key="p" :class="platform===p?'primary':'secondary'"
-            :aria-pressed="platform===p" :disabled="busy" @click="p!==platform && select(templateId,p)">{{p==='tiktok'?'TikTok':'Shopee'}}</button>
+        <div class="fields">
+          <label>策略名称 <b class="required">*</b>
+            <input ref="nameInput" v-model="name" :disabled="busy" required maxlength="100" placeholder="例如 马来女装日常铺货"/>
+          </label>
+          <div>导出平台
+            <div class="switch" role="group" aria-label="导出平台">
+              <button v-for="p in (['tiktok','shopee'] as const)" :key="p"
+                :aria-pressed="platform===p" :disabled="busy" @click="changePlatform(p)">{{p==='tiktok'?'TikTok':'Shopee'}}</button>
+            </div>
+          </div>
         </div>
-        <strong>产品模板 <b class="required">*</b></strong>
-        <TemplateSelect :model-value="templateId" :templates="templates" :disabled="busy" @change="changeTemplate"/>
-        <p>从所选模板下全部可用商品中随机抽取，不受列表筛选条件影响。</p>
+        <div class="fields">
+          <div>产品模板 <b class="required">*</b>
+            <TemplateSelect :model-value="templateId" :templates="templates" :disabled="busy" @change="changeTemplate"/>
+          </div>
+          <div>每批抽取数量
+            <div class="counts">
+              <input v-model.number="form.count" :disabled="busy" aria-label="每批抽取数量" type="number" min="1" max="100"/>
+              <button v-for="n in [10,20,50,100]" :key="n" :disabled="busy" :aria-pressed="form.count===n"
+                @click="form.count=n">{{n}}</button>
+            </div>
+          </div>
+        </div>
+        <p v-if="!Number.isInteger(form.count) || form.count<1 || form.count>100" class="error">抽取数量须为 1–100 的整数。</p>
+        <p v-if="!templateId" class="hint">{{templates.length?'选择产品模板后，可查看可用商品数量并设置导出参数。':'暂无可用的产品模板，请先创建模板。'}}</p>
         <template v-if="templateId">
           <div v-if="summary" class="stats">
-            <span>模板商品总数<strong>{{summary.total}}</strong></span>
-            <span>可随机抽取<strong>{{summary.available}}</strong></span>
-            <span>暂不可用<strong>{{summary.total-summary.available}}</strong></span>
+            <span>可抽取 <strong>{{summary.available}}</strong> / {{summary.total}} 条</span>
+            <details v-if="summary.total>summary.available">
+              <summary>{{summary.total-summary.available}} 条不可用</summary>
+              <template v-for="(n,key) in summary.excluded" :key="key">
+                <p v-if="n">{{reasons[key]}} · {{n}} 条</p>
+              </template>
+            </details>
           </div>
-          <details v-if="summary && summary.total>summary.available">
-            <summary>查看不可用原因</summary>
-            <template v-for="(n,key) in summary.excluded" :key="key">
-              <p v-if="n">{{reasons[key]}} · {{n}} 条</p>
-            </template>
-          </details>
+          <p v-if="summary && form.count>summary.available" class="hint">可用商品不足，可减少抽取数量或先保存策略。</p>
           <p v-if="restoring || counting" role="status">{{restoring?'正在读取导出参数…':'正在统计可用商品…'}}</p>
           <p v-if="countError || loadError" class="error">{{countError||loadError}}
             <button class="ghost" @click="loadError?retryOptions():refreshCount()">重试</button>
           </p>
           <fieldset :disabled="busy || restoring || !!loadError">
-            <div class="counts">
-              <label>随机抽取数量 <input v-model.number="form.count" type="number" min="1" max="100"/> 条</label>
-              <button v-for="n in [10,20,50,100]" :key="n" class="secondary"
-                @click="form.count=n">{{n}}</button>
-            </div>
-            <p v-if="!Number.isInteger(form.count) || form.count<1 || form.count>100" class="error">抽取数量须为 1–100 的整数。</p>
-            <p v-else-if="summary && form.count>summary.available">当前只有 {{summary.available}} 条可用商品，可先保存策略，数量充足后再生成。</p>
             <div class="heading"><strong>导出参数</strong></div>
             <p v-if="warning" role="status">{{warning}}</p>
             <p v-if="catalogs.length && !form.categoryCatalogId">请选择类目库。</p>
@@ -308,10 +346,11 @@ async function generate(row:Strategy){
       </div>
       <p v-if="error" role="alert" class="error">{{error}}</p>
       <p v-if="notice" role="status" class="success">{{notice}}</p>
-      <div class="modal-actions">
+      <div v-if="editing || error" class="modal-actions">
         <template v-if="editing">
-          <button class="ghost" :disabled="busy" @click="back">取消</button>
-          <button class="primary" :disabled="disabled" @click="save">{{busy?'保存中…':'保存策略'}}</button>
+          <button class="ghost" :disabled="busy" @click="rows.length?back():emit('close')">取消</button>
+          <button class="secondary" :disabled="disabled" @click="save()">{{busy?'保存中…':'保存策略'}}</button>
+          <button class="primary" :disabled="disabled || !canGenerate" @click="save(true)">保存并导出</button>
         </template>
         <template v-else>
           <button v-if="error" class="secondary" :disabled="busy" @click="load">刷新列表</button>
@@ -324,28 +363,56 @@ async function generate(row:Strategy){
 
 <style scoped>
 .random{position:relative;display:flex;flex-direction:column;overflow:hidden;width:min(780px,calc(100vw - 24px))}
-.body{overflow:auto;padding:4px 6px 12px;min-height:min(350px,45vh);font-size:13px}
-.platforms,.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:12px 0 18px}
-.stats{grid-template-columns:repeat(3,1fr);text-align:center;background:var(--erp-primary-soft);padding:14px 6px;border-radius:12px;color:var(--erp-text-secondary)}
-.stats strong{display:block;margin-top:5px;font-size:22px;color:var(--erp-text)}
-.stats span:nth-child(2) strong,summary{color:var(--erp-primary)}
+.random h2{font-size:20px;margin:0 36px 6px 0}
+.random p{margin:0;line-height:1.6}
+.random .intro{margin-bottom:16px}
+.body{overflow:auto;padding:4px;min-height:0;font-size:13px}
+.body:has(.template-select.is-open){min-height:min(420px,45vh)}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px;font-weight:700;color:var(--erp-text-secondary)}
+.fields label{margin:0;font-weight:inherit}
+.fields input{display:block;width:100%;height:38px;border:1px solid var(--erp-control-border);border-radius:8px;padding:0 11px;background:white;font:inherit;font-weight:400}
+.switch,.counts{display:flex;align-items:center;gap:4px}
+.fields .switch,.counts{margin-top:7px}
+.switch{background:var(--erp-surface-subtle);border:1px solid var(--erp-border);padding:3px;border-radius:9px}
+.switch button,.counts button{flex:1;padding:0 12px;height:30px;border-radius:6px;color:var(--erp-text-secondary);white-space:nowrap;font-weight:600;font-size:13px}
+.switch button[aria-pressed=true]{color:var(--erp-primary);background:white;box-shadow:0 1px 4px #15275426}
+.counts input{width:25%;min-width:66px;margin-right:4px}
+.counts button{height:38px;padding:0 6px;border:1px solid var(--erp-border)}
+.counts button[aria-pressed=true],.counts button:hover{background:var(--erp-primary-soft);border-color:var(--erp-primary-border);color:var(--erp-primary)}
+.stats,.hint{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;background:var(--erp-primary-soft);padding:10px 14px;border-radius:9px;color:var(--erp-text-secondary)}
+.stats strong{font-size:16px;color:var(--erp-primary)}
+.stats summary{color:var(--erp-primary)}
 summary{cursor:pointer}
 fieldset{border:0;padding:0;margin:0;min-width:0}
-.counts,.heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:18px}
-.counts input{display:inline-block;width:92px;margin:0 4px;padding:9px;border:1px solid var(--erp-control-border);border-radius:8px}
-.counts button{padding:7px 12px}
-.heading{justify-content:space-between;border-top:1px solid var(--erp-control-border);padding-top:16px;font-size:16px}
+.heading{margin-top:18px;font-size:16px}
 p,small{color:var(--erp-muted);font-size:13px}
-.error,.required{color:#b42318}
-.success{color:#067647}
-.modal-actions{flex-shrink:0;border-top:1px solid var(--erp-control-border);padding-top:14px;margin-top:0}
+.random .error,.required{color:#b42318}
+.random .success{color:#067647}
+.modal-actions{flex-shrink:0;border-top:1px solid var(--erp-control-border);padding-top:14px;margin-top:14px}
 .filters,article,.buttons{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.filters>:nth-child(2),.info{flex:1;min-width:180px}
-.filters select,.body>label input{padding:10px;border:1px solid var(--erp-control-border);border-radius:8px;background:white}
-.body>label input{display:block;width:100%;margin-top:8px}
+.filters{margin-bottom:14px}
+.filters .template-select{margin:0;flex:1;min-width:150px}
+.filters .secondary{height:38px;padding:0 14px;font-size:13px}
+.info{flex:1;min-width:200px}
+.random .modal-actions button{padding:9px 14px;font-size:13px}
 article{padding:16px 0;border-top:1px solid var(--erp-control-border)}
 .info{overflow-wrap:anywhere}
-.info p{margin:6px 0}
+.random .info p{margin:6px 0}
 .buttons button{padding:8px 10px;font-size:13px}
-.empty{text-align:center;padding:50px 0}
+.empty{text-align:center;padding:28px 0;color:var(--erp-muted)}
+@media(min-width:701px) and (max-height:820px){
+  .random{padding:18px 24px;max-height:95vh}
+  .random .intro,.fields{margin-bottom:10px}
+  .heading{margin-top:12px}
+  .random :deep(.tiktok-export-grid){margin:10px 0 0;gap:10px 14px}
+  .random :deep(.tiktok-export-grid input),.random :deep(.tiktok-export-grid select){height:38px;padding:6px 10px}
+}
+@media(max-width:700px){
+  .random{padding:18px 14px}
+  .fields{grid-template-columns:1fr}
+  .filters .switch{width:100%}
+  .random .modal-actions button{padding:9px}
+  .buttons{gap:4px}
+  .buttons button{padding:8px}
+}
 </style>

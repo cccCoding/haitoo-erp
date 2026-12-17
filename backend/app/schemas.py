@@ -141,10 +141,13 @@ class TemplateGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+SECOND_STAGE_PROMPT_LIMIT = 2000
+
+
 class PrintFitSecondStage(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    prompt: str = Field(min_length=1, max_length=1000)
+    prompt: str = Field(min_length=1, max_length=SECOND_STAGE_PROMPT_LIMIT)
     model_image_id: PositiveInt | None = None
     background_image_id: PositiveInt | None = None
     pose_image_id: PositiveInt | None = None
@@ -205,7 +208,7 @@ class UserTemplatePromptCreate(BaseModel):
     user_id: int | None = None
     stage: Literal["first", "second"] = "first"
     name: str = Field(min_length=1, max_length=80)
-    content: str = Field(min_length=1, max_length=1000)
+    content: str = Field(min_length=1, max_length=SECOND_STAGE_PROMPT_LIMIT)
 
     @field_validator("name", "content")
     @classmethod
@@ -219,7 +222,7 @@ class UserTemplatePromptCreate(BaseModel):
 class UserTemplatePromptUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    content: str | None = Field(default=None, min_length=1, max_length=1000)
+    content: str | None = Field(default=None, min_length=1, max_length=SECOND_STAGE_PROMPT_LIMIT)
 
     @field_validator("name", "content")
     @classmethod

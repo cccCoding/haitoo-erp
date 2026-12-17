@@ -1830,6 +1830,11 @@ def delete_user_template_white_image(item_id: int, user: User = Depends(creative
     return {"deleted": True}
 
 
+def validate_prompt_length(stage: str, content: str | None) -> None:
+    if stage == "first" and content and len(content) > 1000:
+        raise HTTPException(422, "一段创作要求不能超过 1000 个字符")
+
+
 @app.post("/user-template-prompts")
 def create_user_template_prompt(
     payload: UserTemplatePromptCreate,
@@ -1839,6 +1844,7 @@ def create_user_template_prompt(
     owner = get_resource_owner(db, user, payload.user_id)
     from .supply_common import lock_company
     lock_company(db, user.company_id)
+    validate_prompt_length(payload.stage, payload.content)
     label = "二段提示词" if payload.stage == "second" else "创作要求"
     count = db.scalar(select(func.count()).select_from(UserTemplatePrompt).where(
         UserTemplatePrompt.user_id == owner.id,
@@ -1872,6 +1878,7 @@ def update_user_template_prompt(
     user: User = Depends(creative_user), db: Session = Depends(get_db),
 ):
     item = get_managed_template_prompt(db, user, item_id)
+    validate_prompt_length(item.stage, payload.content)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(item, field, value)
     item.updated_at = datetime.utcnow()

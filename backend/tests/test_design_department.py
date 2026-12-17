@@ -268,6 +268,19 @@ class DesignDepartmentTests(unittest.TestCase):
         self.assertEqual(self.request('GET','/user-template-resources',11,
             params={'scope':'company'}).status_code,403)
 
+    def test_prompt_limits_by_stage(self):
+        prompts = '/user-template-prompts'
+        for stage, limit in [('first', 1000), ('second', 2000)]:
+            payload = {'template_id': 1, 'stage': stage, 'name': '街景', 'content': '光' * limit}
+            overflow = {'content': '光' * (limit + 1)}
+            self.assertEqual(self.request('POST', prompts, 5, json=payload | overflow).status_code, 422)
+            item = self.ok(self.request('POST', prompts, 5, json=payload))
+            self.assertEqual(item['content'], payload['content'])
+            url = f"{prompts}/{item['id']}"
+            self.assertEqual(self.request('PUT', url, 5, json=overflow).status_code, 422)
+            updated = self.ok(self.request('PUT', url, 5, json={'content': '景' * limit}))
+            self.assertEqual(updated['content'], '景' * limit)
+
     def test_second_stage_prompt_presets_are_template_scoped_and_follow_creative_permissions(self):
         prompts = '/user-template-prompts'
         resources = '/user-template-resources'

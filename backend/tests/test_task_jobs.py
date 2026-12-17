@@ -139,7 +139,10 @@ class TaskJobTests(unittest.TestCase):
                 images.append(image)
             model, background, pose, foreign = images
             payload = dict(template_id=1, white_image_id=1, creative_requirement="贴合印花", print_urls=prints)
-            for invalid in ({"prompt": "  ", "model_image_id": model.id}, {"prompt": "无参考图"}):
+            stage = PodTaskCreate(**payload, second_stage={"prompt": "景" * 2000, "model_image_id": model.id})
+            self.assertEqual(stage.second_stage.prompt, "景" * 2000)
+            for invalid in ({"prompt": "  ", "model_image_id": model.id}, {"prompt": "无参考图"},
+                            {"prompt": "景" * 2001, "model_image_id": model.id}):
                 with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
                     PodTaskCreate(**payload, second_stage=invalid)
             for invalid_id in (background.id, foreign.id, 99999):

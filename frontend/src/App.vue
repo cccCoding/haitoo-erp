@@ -19,7 +19,7 @@ import CreativeMaterials from './CreativeMaterials.vue'
 import CreativeTasks from './CreativeTasks.vue'
 import CreativeResourceOptions from './CreativeResourceOptions.vue'
 import PrintFitSecondStage from './PrintFitSecondStage.vue'
-import { printFitReferenceLibraries, printFitSecondStage, type CreativeMaterialImage, type CreativePromptPreset, type CreativePromptStage, type PrintFitSecondStageInput, type PrintFitSelection } from './creative-materials'
+import { secondStagePromptLimit, printFitReferenceLibraries, printFitSecondStage, type CreativeMaterialImage, type CreativePromptPreset, type CreativePromptStage, type PrintFitSecondStageInput, type PrintFitSelection } from './creative-materials'
 import { creativeSourceFolder, creativeTaskLabel, type CreativeTaskOption } from './creative-tasks'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import TaskResultGallery from './TaskResultGallery.vue'
@@ -4220,7 +4220,7 @@ onUnmounted(() => {
           <template v-else>
             <label>产品模板 <b>*</b><TemplateSelect v-model="personalPromptForm.template_id" :disabled="Boolean(editingPersonalPrompt)" :templates="templates"/></label>
             <label>名称 <b>*</b><input v-model="personalPromptForm.name" maxlength="80" :placeholder="personalPromptForm.stage==='second' ? '例如：街景自然光' : '例如：自然布料贴合'"/></label>
-            <label>{{promptEditorLabel}} <b>*</b><textarea v-model="personalPromptForm.content" maxlength="1000" rows="6" :placeholder="personalPromptForm.stage==='second' ? '描述场景、光线及需要保留的商品细节' : '描述印花贴合方式、细节和光影'"></textarea></label>
+            <label>{{promptEditorLabel}} <b>*</b><textarea v-model="personalPromptForm.content" :maxlength="personalPromptForm.stage === 'second' ? secondStagePromptLimit : 1000" rows="6" :placeholder="personalPromptForm.stage==='second' ? '描述场景、光线及需要保留的商品细节' : '描述印花贴合方式、细节和光影'"></textarea></label>
           </template>
           <p v-if="resourceEditorError" class="error" role="alert">{{resourceEditorError}}</p>
           <div class="modal-actions"><button type="button" class="ghost" @click="closeResourceEditor">取消</button><button type="submit" class="primary">{{personalResourceSaving ? '保存中…' : '保存'}}</button></div>

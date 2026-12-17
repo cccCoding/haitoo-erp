@@ -25,6 +25,7 @@ export interface CreativePromptPreset {
   content: string
 }
 
+export const secondStagePromptLimit = 2000
 export const printFitReferenceLibraries = [
   { library: 'models', label: '人模库', referenceLabel: '人模参考图', field: 'model_image_id' },
   { library: 'backgrounds', label: '背景库', referenceLabel: '背景参考图', field: 'background_image_id' },
