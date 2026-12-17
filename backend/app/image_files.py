@@ -275,12 +275,7 @@ def product_library_image_urls(db, company_id: int, urls: list[str]) -> set[str]
     return found
 
 
-def resolve_export_images(db, company_id: int, products: list[dict]) -> None:
-    """只读取数据库映射；不在导出路径下载、复制或探测图片。"""
-    urls = list(dict.fromkeys(url for product in products for url in [
-        *(product.get("image_urls") or []),
-        *(item.get("image_url") for item in product.get("sku_images") or []),
-        product.get("size_chart_url")] if url))
+def export_image_mappings(db, company_id: int, urls: list[str]) -> dict[str, str]:
     mappings = {}
     from .ai_images import require_prepared
     from .ai_image_storage import is_pending_url
@@ -295,10 +290,20 @@ def resolve_export_images(db, company_id: int, products: list[dict]) -> None:
     missing = [url for url in urls if url not in mappings]
     # 订单导入只存原链接；允许这些已登记业务来源直接导出，不触发图片转存。
     mappings.update({url: url for url in product_library_image_urls(db, company_id, missing)})
+    return mappings
+
+
+def resolve_export_images(db, company_id: int, products: list[dict]) -> None:
+    """只读取数据库映射；不在导出路径下载、复制或探测图片。"""
+    urls = list(dict.fromkeys(url for product in products for url in [
+        *(product.get("image_urls") or []),
+        *(item.get("image_url") for item in product.get("sku_images") or []),
+        product.get("size_chart_url")] if url))
+    mappings = export_image_mappings(db, company_id, urls)
     # 草稿保留创建时的订单图片快照，后续重新导入换图不影响已有草稿。
     original_urls = {url for product in products for url in product.pop("original_image_urls", [])}
-    mappings.update({url: url for url in missing if url in original_urls})
-    missing = [url for url in missing if url not in mappings]
+    mappings.update({url: url for url in urls if url not in mappings and url in original_urls})
+    missing = [url for url in urls if url not in mappings]
     if missing:
         raise HTTPException(400, "以下图片尚未保存到图片存储，请重新上传或导入：\n" + "\n".join(missing))
     for product in products:

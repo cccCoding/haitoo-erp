@@ -1,3 +1,4 @@
+import {request} from './api.js'
 // 只在扩展后台修改队列。弹窗关闭、Service Worker 休眠后仍可继续。
 const save = batch => chrome.storage.session.set({batch})
 const alarmName = 'tk-batch'
@@ -30,17 +31,27 @@ function links(text) {
   return [...unique.values()]
 }
 
+async function report(batch,status,error='',product_id) {
+  const {session}=await chrome.storage.local.get('session')
+  if (!session) throw Error('请先绑定 ERP')
+  await request(session,'batches/'+batch.batchId+'/report','POST',{
+    index:batch.index,status,error:error.slice(0,300),product_id
+  })
+}
+
 async function stop(batch, status) {
   batch.status = status
   batch.tab = null
   await save(batch)
   await chrome.alarms.clear(alarmName)
+  if(batch.index<batch.items.length && batch.batchId)
+    await report(batch,'stopped',status).catch(()=>{}) // 离线或授权失效时 ERP 按最后回报时间标记中断
 }
 
-async function advance(batch, result, error) {
+async function advance(batch, result, error, productId) {
   if (result) {
-    if (error) batch.errors.push({url:batch.items[batch.index].url,error})
-    else batch[result]++
+    try {await report(batch,result,error,productId)}
+    catch {return stop(batch,'结果同步失败，已停止')}
     batch.index++
   }
   if (batch.index===batch.items.length) return stop(batch,'已完成')
@@ -64,17 +75,31 @@ function owns(batch, sender, key) {
 export function batchMessage(message,sender) {
   const {type,key,product_id} = message
   return update(async batch=>{
-    if (sender.url===chrome.runtime.getURL('popup.html')) {
-      if (type==='start') {
-        if (batch?.tab!=null) throw Error('已有任务正在运行')
-        if (!(await chrome.storage.local.get('session')).session) throw Error('请先绑定 ERP')
-        const items = links(message.text)
-        const tab = await chrome.tabs.create({url:'about:blank'})
-        await advance({items,tab:tab.id,index:0,saved:0,skipped:0,errors:[],status:'采集中'})
-      } else if (type==='stop' && batch?.tab!=null) await stop(batch,'已停止')
-      else if (type==='clear') {
-        await chrome.storage.session.remove('batch')
-        await chrome.alarms.clear(alarmName)
+    if (type==='clear' && sender.url===chrome.runtime.getURL('popup.html')) {
+      if (batch?.tab!=null) await stop(batch,'已退出授权')
+      await chrome.storage.session.remove('batch')
+      return {}
+    }
+    if (['start','stop','clear'].includes(type)) {
+      const {session}=await chrome.storage.local.get('session')
+      const {batchId}=message
+      if (!session?.web || typeof batchId!=='string' || sender.frameId!==0 || sender.origin!==session.web ||
+          new URL(sender.url).origin!==session.web || !/^[a-f0-9]{32}$/.test(batchId) || type==='clear')
+        throw Error('请先在插件中绑定当前 ERP')
+      if (type==='stop') {
+        if(batch?.tab==null || batch.batchId!==batchId) throw Error('请在发起采集的浏览器中停止')
+        await stop(batch,'已手动停止')
+        return {}
+      }
+      if (batch?.tab!=null) throw Error('已有任务正在运行')
+      const {urls}=await request(session,'batches/'+batchId+'/start','POST')
+      try {
+        const items=links(urls.join('\n'))
+        const tab=await chrome.tabs.create({url:'about:blank',active:false})
+        await advance({batchId,items,tab:tab.id,index:0,status:'采集中'})
+      } catch(e) {
+        await report({batchId,index:0},'stopped',e.message).catch(()=>{})
+        throw e
       }
       return {}
     }
@@ -95,8 +120,8 @@ export function batchMessage(message,sender) {
     if (!owns(batch,sender,key)) throw Error('该条采集任务已结束')
     if (type==='finish') {
       if (message.authError) await stop(batch,'授权异常，已停止')
-      else if (message.error) await advance(batch,'failed',message.error)
-      else await advance(batch,message.exists?'skipped':'saved')
+      else if (message.error) await advance(batch,'failed',message.error,product_id)
+      else await advance(batch,message.exists?'skipped':'saved',undefined,product_id)
     }
     return {}
   })

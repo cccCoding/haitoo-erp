@@ -1,18 +1,14 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <style>
 body{width:330px;margin:18px;color:#14293f;font:14px/1.6 system-ui}
-input,textarea,button{width:100%;box-sizing:border-box;padding:10px;border:1px solid #d5dfec;border-radius:8px}
+input,button{width:100%;box-sizing:border-box;padding:10px;border:1px solid #d5dfec;border-radius:8px}
 button{background:#1766e7;color:white;cursor:pointer;border:0;margin-top:10px}
 p{color:#556579;overflow-wrap:anywhere}#error{color:#b23b31}
-textarea{resize:vertical;font:13px/1.5 system-ui}button:disabled{opacity:.6}#logout{background:none;color:#556579}#stop{background:#ae352b}#progress{white-space:pre-line}#errors{max-height:140px;overflow:auto;white-space:pre-wrap}
+#logout{background:none;color:#556579}
 </style>
 <h3>海拓 · 商品采集助手</h3>
 <section id="bind"><p>登录 ERP，进入「商品采集箱」，点击「插件授权」，粘贴 5 分钟内生成的授权码。</p>
 <input type="password" autocomplete="off" placeholder="粘贴 ERP 授权码"><button>绑定账号</button></section>
-<section id="bound" hidden><p></p><h4>批量采集</h4>
-<textarea rows="6" placeholder="每行一个 TK 商品链接或分享短链" aria-label="商品链接"></textarea>
-<button id="start">开始采集</button><button id="stop" hidden>停止采集</button>
-<p id="progress" role="status"></p><p id="errors"></p>
-<button id="retry" hidden>填入失败和未处理的链接</button>
+<section id="bound" hidden><p></p><p>请刷新 ERP 页面，在「商品采集箱」中发起采集或查看记录。</p>
 <button id="logout">退出授权</button></section>
 <p id="error" role="alert"></p><script type="module" src="popup.js"></script></html>

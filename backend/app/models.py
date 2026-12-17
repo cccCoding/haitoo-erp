@@ -553,7 +553,7 @@ class SupplyJob(Base):
 
 
 class ImageFile(Base):
-    """只登记永久保存的图片；AI 来源仅检查元数据，其他来源完整解码。"""
+    """只登记永久保存的图片；校验方式由 validation_method 记录。"""
     __tablename__ = "image_files"
     __table_args__ = (
         UniqueConstraint("company_id", "sha256", name="uq_image_file_content"),
@@ -1224,6 +1224,7 @@ class TkItem(Base):
     move_by: Mapped[int | None]
     move_due: Mapped[datetime | None] = mapped_column(index=True)
     move_error: Mapped[str | None] = mapped_column(Text)
+    prepared: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class TkPicture(Base):
@@ -1235,3 +1236,26 @@ class TkPicture(Base):
     kind: Mapped[str] = mapped_column(String(10))
     label: Mapped[str] = mapped_column(String(255))
     position: Mapped[int | None]
+
+
+class TkCaptureBatch(Base):
+    __tablename__ = "tk_capture_batches"
+    __table_args__ = (Index("ix_tk_capture_owner", "company_id", "owner_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[int]
+    owner_id: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(DateTime().with_variant(MYSQL_DATETIME(fsp=6), "mysql"), default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, onupdate=datetime.utcnow)
+    state: Mapped[str] = mapped_column(String(16), default="waiting")
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    items: Mapped[list] = mapped_column(JSON)
+
+
+class TkRandomStrategy(Base):
+    __tablename__ = "tk_random_strategies"
+    __table_args__ = (Index("ix_tk_random_owner", "company_id", "owner_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"))
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(100))
+    settings: Mapped[dict] = mapped_column(JSON)

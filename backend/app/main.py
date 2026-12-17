@@ -322,6 +322,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Haitoro POD API", version="0.1.0", lifespan=lifespan)
 from .cross_company_collection import router as cross_company_collection_router
 app.include_router(cross_company_collection_router)
+from .schemas import ShopeeCollectionExportInput, TiktokCollectionExportInput
 from .models import TkItem
 from .tk_collection import ensure as ensure_tk_collection, router as tk_collection_router
 app.include_router(tk_collection_router)
@@ -4320,25 +4321,114 @@ def get_tiktok_export_options(
     return {**options, "category_catalog": serialize_tiktok_catalog(catalog)}
 
 
-@app.post("/drafts/export-tiktok")
-def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """将同一产品模板下的商品草稿导出为 TikTok Seller Center 批量上传表格。"""
-    if len(set(payload.draft_ids)) != len(payload.draft_ids):
-        raise HTTPException(400, "商品草稿不能重复选择")
-    if len({item.draft_id for item in payload.product_overrides}) != len(payload.product_overrides):
-        raise HTTPException(400, "同一商品草稿只能设置一组售价和库存覆盖值")
+def export_title(draft, *, shopee):
+    title = (draft.title or "").strip()
+    if shopee and not 20 <= len(title) <= 120:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 的 Shopee 标题长度须为 20-120 个字符")
+    if not shopee and not 25 <= len(title) <= 255:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 的标题长度须为 25-255 个字符")
+    return title
 
+
+def export_product_fields(draft, template, *, shopee=False, requires_chart=False):
+    description = (draft.product_description or template.product_description or "").strip()
+    if shopee and not 20 <= len(description) <= 3000:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 的 Shopee 商品描述长度须为 20-3000 个字符")
+    if not description:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 缺少产品描述")
+    image_urls = draft_confirmed_images(draft)
+    if not image_urls:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 没有商品图片")
+    if len(image_urls) > 9:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 的商品图片超过 9 张，请先调整")
+    if any(not url.lower().startswith(("http://", "https://")) for url in image_urls):
+        raise HTTPException(400, f"商品草稿 #{draft.id} 包含非公网 HTTP(S) 图片地址")
+    base_sku_by_image = {}
+    for item in draft.sku_items or []:
+        image_url = str(item.get("image_url") or "").strip()
+        sku = str(item.get("sku") or "").strip()
+        if image_url and sku:
+            base_sku_by_image.setdefault(image_url, sku)
+    if not base_sku_by_image:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 缺少基础 SKU")
+    size_chart_url = (draft.size_chart_url or template.size_chart_url or "").strip()
+    if requires_chart and not size_chart_url:
+        raise HTTPException(400, f"商品草稿 #{draft.id} 在所选类目下必须提供尺码图")
+    if size_chart_url and not size_chart_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(400, f"商品草稿 #{draft.id} 的尺码图必须是公网 HTTP(S) 地址")
+    return description, image_urls, base_sku_by_image, size_chart_url
+
+
+def number_random_titles(products, *, shopee):
+    """仅修改采集导出的临时对象。预留所有原标题，避免新编号占用后续商品的名称。"""
+    limit = 120 if shopee else 255
+    used = {normalized_tiktok_product_name(product.title) for product in products}
+    next_numbers = {}
+    for product in products:
+        title = product.title.strip()
+        key = normalized_tiktok_product_name(title)
+        if key not in next_numbers:
+            next_numbers[key] = 2
+            continue
+        while True:
+            suffix = f" - {next_numbers[key]:02d}"
+            next_numbers[key] += 1
+            candidate = title[:limit - len(suffix)].rstrip() + suffix
+            normalized = normalized_tiktok_product_name(candidate)
+            if normalized not in used:
+                used.add(normalized)
+                product.title = candidate
+                break
+
+
+def export_source(db, user, payload):
+    if isinstance(payload, (TiktokCollectionExportInput, ShopeeCollectionExportInput)):
+        from .tk_collection import export_collection
+        return export_collection(db, user, payload.draft_ids, payload.collection_versions)
     drafts = db.scalars(select(ProductDraft).where(ProductDraft.id.in_(payload.draft_ids))).all()
     drafts_by_id = {draft.id: draft for draft in drafts}
     if len(drafts_by_id) != len(payload.draft_ids) or any(not can_access_draft(drafts_by_id.get(draft_id), user) for draft_id in payload.draft_ids):
         raise HTTPException(404, "包含不存在或无权导出的商品草稿")
     drafts = [drafts_by_id[draft_id] for draft_id in payload.draft_ids]
 
+    return drafts, None
+
+
+def record_draft_export(db, user, payload):
+    if isinstance(payload, (TiktokCollectionExportInput, ShopeeCollectionExportInput)):
+        return
+    db.execute(update(ProductDraft).where(ProductDraft.id.in_(payload.draft_ids)).values(
+        export_count=ProductDraft.export_count + 1, status="published", workflow_stage="published",
+        updated_by=user.id))
+    db.commit()
+
+
+@app.post("/tk-collection/export-tiktok")
+def export_collection_to_tiktok(payload: TiktokCollectionExportInput, user: User = Depends(current_user),
+                                db: Session = Depends(get_db)):
+    return export_drafts_to_tiktok(payload, user, db)
+
+
+@app.post("/drafts/export-tiktok")
+def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """将同一产品模板下的商品草稿导出为 TikTok Seller Center 批量上传表格。"""
+    return generate_tiktok_export(payload, user, db)
+
+
+def generate_tiktok_export(payload, user, db, *, random_selection=False):
+    if len(set(payload.draft_ids)) != len(payload.draft_ids):
+        raise HTTPException(400, "商品草稿不能重复选择")
+    if len({item.draft_id for item in payload.product_overrides}) != len(payload.product_overrides):
+        raise HTTPException(400, "同一商品草稿只能设置一组售价和库存覆盖值")
+
+    drafts, snapshot = export_source(db, user, payload)
+
+    if random_selection and snapshot is not None:
+        number_random_titles(drafts, shopee=False)
+
     title_groups: dict[str, list[ProductDraft]] = {}
     for draft in drafts:
-        title = (draft.title or "").strip()
-        if not 25 <= len(title) <= 255:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的标题长度须为 25-255 个字符")
+        title = export_title(draft, shopee=False)
         title_groups.setdefault(normalized_tiktok_product_name(title), []).append(draft)
     duplicate_title_groups = [group for group in title_groups.values() if len(group) > 1]
     if duplicate_title_groups:
@@ -4351,7 +4441,7 @@ def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depend
     template_ids = {draft.template_id for draft in drafts}
     if None in template_ids or len(template_ids) != 1:
         raise HTTPException(400, "一次只能导出属于同一产品模板的商品草稿")
-    template = db.get(ProductTemplate, next(iter(template_ids)))
+    template = snapshot or db.get(ProductTemplate, next(iter(template_ids)))
     if not template:
         raise HTTPException(400, "商品草稿关联的产品模板不存在")
     missing_logistics = [
@@ -4384,29 +4474,8 @@ def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depend
     products = []
     for draft in drafts:
         title = (draft.title or "").strip()
-        description = (draft.product_description or template.product_description or "").strip()
-        if not description:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 缺少产品描述")
-        image_urls = draft_confirmed_images(draft)
-        if not image_urls:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 没有商品图片")
-        if len(image_urls) > 9:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的商品图片超过 9 张，请先调整")
-        if any(not url.lower().startswith(("http://", "https://")) for url in image_urls):
-            raise HTTPException(400, f"商品草稿 #{draft.id} 包含非公网 HTTP(S) 图片地址")
-        base_sku_by_image = {}
-        for item in draft.sku_items or []:
-            image_url = str(item.get("image_url") or "").strip()
-            sku = str(item.get("sku") or "").strip()
-            if image_url and sku:
-                base_sku_by_image.setdefault(image_url, sku)
-        if not base_sku_by_image:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 缺少基础 SKU")
-        size_chart_url = (draft.size_chart_url or template.size_chart_url or "").strip()
-        if base_requirements.get("size_chart") == "Mandatory" and not size_chart_url:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 在所选类目下必须提供尺码图")
-        if size_chart_url and not size_chart_url.lower().startswith(("http://", "https://")):
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的尺码图必须是公网 HTTP(S) 地址")
+        description, image_urls, base_sku_by_image, size_chart_url = export_product_fields(
+            draft, template, requires_chart=base_requirements.get("size_chart") == "Mandatory")
         override = overrides.get(draft.id)
         products.append({
             "title": title,
@@ -4434,16 +4503,7 @@ def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depend
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    db.execute(
-        update(ProductDraft)
-        .where(ProductDraft.id.in_(payload.draft_ids))
-        .values(
-            export_count=ProductDraft.export_count + 1,
-            status="published", workflow_stage="published",
-            updated_by=user.id,
-        )
-    )
-    db.commit()
+    record_draft_export(db, user, payload)
     filename = f"TikTok批量上传_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
     return Response(
         content=workbook_bytes,
@@ -4452,25 +4512,32 @@ def export_drafts_to_tiktok(payload: TiktokDraftExportInput, user: User = Depend
     )
 
 
+@app.post("/tk-collection/export-shopee")
+def export_collection_to_shopee(payload: ShopeeCollectionExportInput, user: User = Depends(current_user),
+                                db: Session = Depends(get_db)):
+    return export_drafts_to_shopee(payload, user, db)
+
+
 @app.post("/drafts/export-shopee")
 def export_drafts_to_shopee(payload: ShopeeDraftExportInput, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """将同一产品模板下的商品草稿导出为 Shopee basic 批量上传表格。"""
+    return generate_shopee_export(payload, user, db)
+
+
+def generate_shopee_export(payload, user, db, *, random_selection=False):
     if len(set(payload.draft_ids)) != len(payload.draft_ids):
         raise HTTPException(400, "商品草稿不能重复选择")
     if len({item.draft_id for item in payload.product_overrides}) != len(payload.product_overrides):
         raise HTTPException(400, "同一商品草稿只能设置一组售价和库存覆盖值")
 
-    drafts = db.scalars(select(ProductDraft).where(ProductDraft.id.in_(payload.draft_ids))).all()
-    drafts_by_id = {draft.id: draft for draft in drafts}
-    if len(drafts_by_id) != len(payload.draft_ids) or any(not can_access_draft(drafts_by_id.get(draft_id), user) for draft_id in payload.draft_ids):
-        raise HTTPException(404, "包含不存在或无权导出的商品草稿")
-    drafts = [drafts_by_id[draft_id] for draft_id in payload.draft_ids]
+    drafts, snapshot = export_source(db, user, payload)
+
+    if random_selection and snapshot is not None:
+        number_random_titles(drafts, shopee=True)
 
     title_groups: dict[str, list[ProductDraft]] = {}
     for draft in drafts:
-        title = (draft.title or "").strip()
-        if not 20 <= len(title) <= 120:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的 Shopee 标题长度须为 20-120 个字符")
+        title = export_title(draft, shopee=True)
         title_groups.setdefault(normalized_tiktok_product_name(title), []).append(draft)
     duplicate_title_groups = [group for group in title_groups.values() if len(group) > 1]
     if duplicate_title_groups:
@@ -4483,7 +4550,7 @@ def export_drafts_to_shopee(payload: ShopeeDraftExportInput, user: User = Depend
     template_ids = {draft.template_id for draft in drafts}
     if None in template_ids or len(template_ids) != 1:
         raise HTTPException(400, "一次只能导出属于同一产品模板的商品草稿")
-    template = db.get(ProductTemplate, next(iter(template_ids)))
+    template = snapshot or db.get(ProductTemplate, next(iter(template_ids)))
     if not template:
         raise HTTPException(400, "商品草稿关联的产品模板不存在")
     if template.package_weight is None or float(template.package_weight) <= 0:
@@ -4502,30 +4569,11 @@ def export_drafts_to_shopee(payload: ShopeeDraftExportInput, user: User = Depend
 
     products = []
     for draft in drafts:
-        description = (draft.product_description or template.product_description or "").strip()
-        if not 20 <= len(description) <= 3000:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的 Shopee 商品描述长度须为 20-3000 个字符")
-        image_urls = draft_confirmed_images(draft)
-        if not image_urls:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 没有商品图片")
-        if len(image_urls) > 9:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的商品图片超过 Shopee 9 张限制")
-        if any(not url.lower().startswith(("http://", "https://")) for url in image_urls):
-            raise HTTPException(400, f"商品草稿 #{draft.id} 包含非公网 HTTP(S) 图片地址")
-        base_sku_by_image = {}
-        for item in draft.sku_items or []:
-            image_url = str(item.get("image_url") or "").strip()
-            sku = str(item.get("sku") or "").strip()
-            if image_url and sku:
-                base_sku_by_image.setdefault(image_url, sku)
-        if not base_sku_by_image:
-            raise HTTPException(400, f"商品草稿 #{draft.id} 缺少基础 SKU")
-        size_chart_url = (draft.size_chart_url or template.size_chart_url or "").strip()
-        if size_chart_url and not size_chart_url.lower().startswith(("http://", "https://")):
-            raise HTTPException(400, f"商品草稿 #{draft.id} 的尺码图必须是公网 HTTP(S) 地址")
+        description, image_urls, base_sku_by_image, size_chart_url = export_product_fields(
+            draft, template, shopee=True)
         override = overrides.get(draft.id)
         products.append({
-            "draft_id": draft.id,
+            "draft_id": f"TK{draft.id}" if snapshot else draft.id,
             "original_image_urls": [item["product_library_image_url"] for item in draft.sku_items or []
                 if item.get("product_library_image_url")],
             "title": draft.title.strip(),
@@ -4549,17 +4597,7 @@ def export_drafts_to_shopee(payload: ShopeeDraftExportInput, user: User = Depend
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    db.execute(
-        update(ProductDraft)
-        .where(ProductDraft.id.in_(payload.draft_ids))
-        .values(
-            export_count=ProductDraft.export_count + 1,
-            status="published",
-            workflow_stage="published",
-            updated_by=user.id,
-        )
-    )
-    db.commit()
+    record_draft_export(db, user, payload)
     filename = f"Shopee批量上传_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
     return Response(
         content=workbook_bytes,

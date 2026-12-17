@@ -579,14 +579,21 @@ SKU 图任务支持批量审核：弹窗默认选中全部结果图，可全选�
 
 批量任务在后端逐组处理并持久化记录。运营端关闭弹窗会请求取消任务，保留已生成结果；刷新或断开页面本身不会删除后端任务，可在“标题词库 → 使用统计”查看。手动编辑后如需 AI 重写，先点击“允许 AI 重写”。标题通过校验后由用户确认创建草稿，不自动发布。前端测试在 `frontend` 目录运行 `npm test`，需要 Node.js 22.6 或更新版本，不调用真实 AI。
 
-直传分两步：前端先换取预签名地址，再并发 PUT 到 R2，最后提交保存。三个入口：
+前端先换取预签名地址，再并发 PUT 到 R2，最后提交保存。
 
 | 场景 | 入口 | 并发 |
 | --- | --- | --- |
+| TK 采集箱设置模板 | `POST /tk-collection/presign` → PUT → `POST /tk-collection/finish-image` | 3 件商品，每件 2 张 |
 | 素材库批量上传 | `POST /material-assets/presign` → PUT → `POST /material-assets/commit` | 8 路 |
 | 新增模板的模板图 + 尺码图 | `POST /uploads/presign`（category 为 `template` / `template-size-chart`）→ PUT → 随模板提交 | 两张并行 |
 | 产品白底图 | `POST /uploads/presign`（category 为 `template-white`）→ PUT → 随白底图提交 | 单张 |
 | AI 创作页印花图 | `POST /uploads/creative-asset/presign` → PUT | 4 路 |
+
+TK 采集箱设置模板期间须保持页面打开。浏览器下载并解码图片、检查大小和像素数、计算 SHA-256，直传时携带签名绑定的 `x-amz-checksum-sha256`。API 核对临时对象信息后，通过 R2 桶内复制保存正式文件，不回读文件正文。需为 API 配置对应桶的读写和复制权限，临时目录 `image-upload-tmp/` 可配置过期规则。失败后重试会复用已登记图片。跨域下载受限时由已绑定的插件协助下载。
+
+按[采集插件说明](chrome-extension/README.md)绑定账号并刷新页面，在商品采集箱点击「采集」可批量提交 TikTok 商品链接和分享短链。插件在本机浏览器执行采集，ERP「采集记录」保存本人各批次进度和结果，支持重试失败项及继续未处理项。
+
+在商品采集箱的「随机导出」中，先新增并保存个人策略，再点击策略旁的「生成表格」下载 Excel。策略按账号保存，可编辑、复制或删除。每次从所选产品模板下的全部可用商品中随机抽取 1–100 条，不受采集箱列表筛选影响，同批不重复，跨批可重复。商品不足时仍可保存策略，生成前需补足商品或编辑策略调整数量。
 
 单张失败只重试该张，素材库已成功的地址会保留，重新提交时不会重复上传。
 
@@ -610,7 +617,7 @@ SKU 图任务支持批量审核：弹窗默认选中全部结果图，可全选�
       "http://localhost:5173"
     ],
     "AllowedMethods": ["PUT"],
-    "AllowedHeaders": ["Content-Type", "Content-Length"],
+    "AllowedHeaders": ["Content-Type", "Content-Length", "x-amz-checksum-sha256"],
     "ExposeHeaders": ["ETag"],
     "MaxAgeSeconds": 3600
   }

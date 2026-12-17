@@ -7,6 +7,9 @@ import TemplateSelect from './TemplateSelect.vue'
 import DateTimePicker from './DateTimePicker.vue'
 import { dateTimeInstant } from './date-time'
 import { candidateUnavailable, createImagePreparer, type AICandidate, type AIPreparation } from './ai-image-preparation'
+import ExportFields from './ExportFields.vue'
+import RandomExportDialog from './RandomExportDialog.vue'
+import { loadExportOptions, tiktokAttributeMode, tiktokCatalogTypeLabel } from './exportOptions'
 import SearchableSelect from './SearchableSelect.vue'
 import ShopDataHeading from './ShopDataHeading.vue'
 import CrossCompanyCollection from './CrossCompanyCollection.vue'
@@ -246,6 +249,8 @@ watch(()=>user.value ? `${user.value.company_id}:${user.value.id}` : '',()=>{ st
 const loading = ref(false), error = ref('')
 const toast = ref('')
 const tkCollectionEnabled = ref(false)
+const randomExport = ref<{templateId:number|null} | null>(null)
+watch([() => user.value?.id, page, tkCollectionEnabled], () => { randomExport.value = null })
 const crossCompanyCollectionEnabled = ref(false)
 const materialCollectionDetail = ref<any>(null)
 const templateQuery = ref(''), activeGroupId = ref<number | null>(null), selectedTemplateId = ref<number | null>(null)
@@ -965,7 +970,7 @@ const managingTiktokCategoryAttributes = computed(() => managingTiktokCatalogOpt
 const activeTiktokCatalogs = computed(() => tiktokCatalogs.value.filter(catalog => (catalog.template_type || 'tiktok_local') === tiktokCatalogTypeTab.value && (!tiktokCatalogSiteFilter.value || catalog.site === tiktokCatalogSiteFilter.value)))
 const tiktokExportCatalogs = computed(() => tiktokCatalogs.value.filter(catalog => ['tiktok_local', 'tiktok_cross_border'].includes(catalog.template_type || 'tiktok_local')))
 const shopeeCatalogs = computed(() => tiktokCatalogs.value.filter(catalog => catalog.template_type === 'shopee_basic'))
-function tiktokCatalogTypeLabel(type: string) { return type === 'shopee_basic' ? 'Shopee' : type === 'tiktok_cross_border' ? 'tk跨境店' : 'tk本土店' }
+
 async function changeDraftPageSize() { if (draftListRefreshing.value) return; currentDraftPage.value = 1; selectedDraftIds.value=[]; await refreshDraftList() }
 async function changeDraftTab(tab:DraftTab) { if (draftListRefreshing.value) return; activeDraftTab.value=tab; activeDraftWorkStatus.value='all'; currentDraftPage.value=1; selectedDraftIds.value=[]; await refreshDraftList() }
 async function changeDraftWorkStatus(status:DraftWorkStatus) { if (draftListRefreshing.value) return; activeDraftWorkStatus.value=status; currentDraftPage.value=1; selectedDraftIds.value=[]; await refreshDraftList() }
@@ -2739,12 +2744,31 @@ async function confirmMiaoshouPublish() {
     miaoshouPublishing.value = false
   }
 }
+type CollectionExportRow = {id:number,version:number,title:string,template_id:number|null}
+const collectionExport = ref<CollectionExportRow[] | null>(null)
+const exportRows = computed(()=>collectionExport.value ?? selectedDrafts.value)
+function openCollectionExport(platform:string, rows:CollectionExportRow[]){
+  const names = rows.map(row=>row.title.trim().replace(/\s+/g,' ').toLowerCase())
+  if (new Set(names).size!==rows.length){showToast('同批导出的商品名称必须不同');return}
+  collectionExport.value = rows.slice()
+  if(platform==='tiktok')openTiktokExportDialog()
+  else openShopeeExportDialog()
+}
+watch([showTiktokExportDialog,showShopeeExportDialog],([tk,shopee])=>{
+  if(!tk && !shopee)collectionExport.value=null
+})
+watch(page,()=>{
+  if(!collectionExport.value)return
+  collectionExport.value=null
+  showTiktokExportDialog.value=false
+  showShopeeExportDialog.value=false
+})
 async function openTiktokExportDialog() {
-  if (!selectedDrafts.value.length) return
-  const templateIds = new Set(selectedDrafts.value.map(draft => draft.template_id))
+  if (!exportRows.value.length) return
+  const templateIds = new Set(exportRows.value.map(draft => draft.template_id))
   if (templateIds.size !== 1 || templateIds.has(null)) { showToast('一次只能导出属于同一产品模板的商品草稿'); return }
   const titleGroups = new Map<string, any[]>()
-  for (const draft of selectedDrafts.value) {
+  for (const draft of exportRows.value) {
     const titleKey = String(draft.title || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase()
     const group = titleGroups.get(titleKey) || []
     group.push(draft)
@@ -2766,10 +2790,10 @@ async function openTiktokExportDialog() {
   tiktokExportShippingInsurance.value = null
   tiktokExportAttributes.value = {}
   tiktokExportOptions.value = null
-  tiktokExportOverrides.value = Object.fromEntries(selectedDrafts.value.map(draft => [draft.id, { price: null, quantity: null }]))
+  tiktokExportOverrides.value = Object.fromEntries(exportRows.value.map(draft => [draft.id, { price: null, quantity: null }]))
   try {
     if (!tiktokExportCatalogId.value) throw new Error('请先由管理员新增 TK 类目库')
-    tiktokExportOptions.value = (await api.get('/category-export/options', { headers: headers.value, params: { category_catalog_id: tiktokExportCatalogId.value } })).data
+    tiktokExportOptions.value = await loadExportOptions(api, headers.value, tiktokExportCatalogId.value)
     tiktokExportShippingInsurance.value = shippingInsuranceSelection(tiktokExportOptions.value)
   } catch (e:any) {
     tiktokExportError.value = e.response?.data?.detail || e.message || '加载 TikTok 模板选项失败'
@@ -2778,11 +2802,11 @@ async function openTiktokExportDialog() {
   }
 }
 async function openShopeeExportDialog() {
-  if (!selectedDrafts.value.length) return
-  const templateIds = new Set(selectedDrafts.value.map(draft => draft.template_id))
+  if (!exportRows.value.length) return
+  const templateIds = new Set(exportRows.value.map(draft => draft.template_id))
   if (templateIds.size !== 1 || templateIds.has(null)) { showToast('一次只能导出属于同一产品模板的商品草稿'); return }
   const titleGroups = new Map<string, any[]>()
-  for (const draft of selectedDrafts.value) {
+  for (const draft of exportRows.value) {
     const titleKey = String(draft.title || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase()
     const group = titleGroups.get(titleKey) || []
     group.push(draft)
@@ -2802,10 +2826,10 @@ async function openShopeeExportDialog() {
   shopeeExportDefaultQuantity.value = 999
   shopeeExportChannels.value = []
   shopeeExportOptions.value = null
-  shopeeExportOverrides.value = Object.fromEntries(selectedDrafts.value.map(draft => [draft.id, { price: null, quantity: null }]))
+  shopeeExportOverrides.value = Object.fromEntries(exportRows.value.map(draft => [draft.id, { price: null, quantity: null }]))
   try {
     if (!shopeeExportCatalogId.value) throw new Error('请先由管理员新增 Shopee 类目库')
-    shopeeExportOptions.value = (await api.get('/category-export/options', { headers: headers.value, params: { category_catalog_id: shopeeExportCatalogId.value } })).data
+    shopeeExportOptions.value = await loadExportOptions(api, headers.value, shopeeExportCatalogId.value)
     shopeeExportChannels.value = shopeeExportOptions.value.shipping_channels?.[0]?.field ? [shopeeExportOptions.value.shipping_channels[0].field] : []
   } catch (e:any) {
     shopeeExportError.value = e.response?.data?.detail || e.message || '加载 Shopee 模板选项失败'
@@ -2819,7 +2843,7 @@ async function changeShopeeExportCatalog() {
   try {
     shopeeExportLoading.value = true
     shopeeExportError.value = ''
-    shopeeExportOptions.value = (await api.get('/category-export/options', { headers: headers.value, params: { category_catalog_id: shopeeExportCatalogId.value } })).data
+    shopeeExportOptions.value = await loadExportOptions(api, headers.value, shopeeExportCatalogId.value)
     shopeeExportChannels.value = shopeeExportOptions.value.shipping_channels?.[0]?.field ? [shopeeExportOptions.value.shipping_channels[0].field] : []
   } catch (e:any) { shopeeExportError.value = e.response?.data?.detail || '加载 Shopee 类目库失败' }
   finally { shopeeExportLoading.value = false }
@@ -2833,7 +2857,7 @@ async function exportSelectedDraftsToShopee() {
   if (!Number.isInteger(defaultQuantity) || defaultQuantity < 0 || defaultQuantity > 10000000) { shopeeExportError.value = '默认库存须为 0–10000000 的整数'; return }
   if (!shopeeExportChannels.value.length) { shopeeExportError.value = '请至少选择一个物流渠道'; return }
   const productOverrides:any[] = []
-  for (const draft of selectedDrafts.value) {
+  for (const draft of exportRows.value) {
     const value:any = shopeeExportOverrides.value[draft.id] || {}
     const item:any = { draft_id: draft.id }
     if (value.price !== null && value.price !== '') {
@@ -2851,8 +2875,9 @@ async function exportSelectedDraftsToShopee() {
   try {
     shopeeExportLoading.value = true
     shopeeExportError.value = ''
-    const response = await api.post('/drafts/export-shopee', {
-      draft_ids: selectedDraftIds.value,
+    const response = await api.post((collectionExport.value?'/tk-collection':'/drafts')+'/export-shopee', {
+      draft_ids: exportRows.value.map(row=>row.id),
+      collection_versions: collectionExport.value?.map(row=>row.version),
       category_catalog_id: shopeeExportCatalogId.value,
       category_id: shopeeExportCategoryId.value,
       default_price: defaultPrice,
@@ -2868,6 +2893,10 @@ async function exportSelectedDraftsToShopee() {
     link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
     showShopeeExportDialog.value = false
+    if (collectionExport.value) {
+      showToast('批量上传表格已生成')
+      return
+    }
     selectedDraftIds.value = []
     await refreshDraftList()
     showToast('Shopee 批量上传表格已生成，商品草稿已标记为已发布')
@@ -2938,23 +2967,12 @@ async function changeTiktokExportCatalog() {
   try {
     tiktokExportLoading.value = true
     tiktokExportError.value = ''
-    tiktokExportOptions.value = (await api.get('/category-export/options', { headers: headers.value, params: { category_catalog_id: tiktokExportCatalogId.value } })).data
+    tiktokExportOptions.value = await loadExportOptions(api, headers.value, tiktokExportCatalogId.value)
     tiktokExportShippingInsurance.value = shippingInsuranceSelection(tiktokExportOptions.value)
   } catch (e:any) { tiktokExportError.value = e.response?.data?.detail || '加载 TK 类目库失败' }
   finally { tiktokExportLoading.value = false }
 }
 function hasTiktokAttributeValue(value: string) { return Boolean(value?.trim()) }
-function tiktokAttributeMode(field:any) {
-  const mode = ['single', 'multiple'].includes(field.input_mode) ? 'select' : field.input_mode || (!field.options?.length ? 'text' : field.allow_custom ? 'select_or_text' : 'select')
-  return ({ text: '手动填写', select: '选择', select_or_text: '选择或手动填写' } as Record<string,string>)[mode] || '手动填写'
-}
-function tiktokAttributePlaceholder(field:any) {
-  if (field.input_type === 'url') return '请输入 http:// 或 https:// 开头的 URL'
-  const mode = ['single', 'multiple'].includes(field.input_mode) ? 'select' : field.input_mode || (!field.options?.length ? 'text' : field.allow_custom ? 'select_or_text' : 'select')
-  if (mode === 'select') return '输入模板支持的属性值；'
-  if (mode === 'select_or_text') return '输入支持的属性值，或手动填写其他值'
-  return '请输入属性值'
-}
 async function exportSelectedDrafts() {
   const insuranceError = shippingInsuranceError(tiktokExportShippingInsurance.value, tiktokExportOptions.value)
   if (insuranceError) { tiktokExportError.value = insuranceError; return }
@@ -2965,7 +2983,7 @@ async function exportSelectedDrafts() {
   if (!Number.isFinite(defaultPrice) || defaultPrice < 0.01 || defaultPrice > 999999) { tiktokExportError.value = '默认售价须为 0.01–999999'; return }
   if (!Number.isInteger(defaultQuantity) || defaultQuantity < 0 || defaultQuantity > 999999) { tiktokExportError.value = '默认库存须为 0–999999 的整数'; return }
   const productOverrides:any[] = []
-  for (const draft of selectedDrafts.value) {
+  for (const draft of exportRows.value) {
     const value:any = tiktokExportOverrides.value[draft.id] || {}
     const item:any = { draft_id: draft.id }
     if (value.price !== null && value.price !== '') {
@@ -2983,8 +3001,9 @@ async function exportSelectedDrafts() {
   try {
     tiktokExportLoading.value = true
     tiktokExportError.value = ''
-    const response = await api.post('/drafts/export-tiktok', {
-      draft_ids: selectedDraftIds.value,
+    const response = await api.post((collectionExport.value?'/tk-collection':'/drafts')+'/export-tiktok', {
+      draft_ids: exportRows.value.map(row=>row.id),
+      collection_versions: collectionExport.value?.map(row=>row.version),
       category_catalog_id: tiktokExportCatalogId.value,
       category: tiktokExportCategory.value,
       default_price: defaultPrice,
@@ -3002,6 +3021,10 @@ async function exportSelectedDrafts() {
     link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
     showTiktokExportDialog.value = false
+    if (collectionExport.value) {
+      showToast('批量上传表格已生成')
+      return
+    }
     selectedDraftIds.value = []
     await refreshDraftList()
     showToast('TikTok 批量上传表格已生成，商品草稿已标记为已发布')
@@ -3771,7 +3794,7 @@ onUnmounted(() => {
       </template>
       </section>
       <TkCollection v-else-if="page==='tk-collection' && tkCollectionEnabled" :token="token" :templates="templates" :admin="user.role==='company_admin'"
-        @preview="openImagePreview" @draft="openCollectedDraft" @changed="refresh" @revoked="tkCollectionEnabled=false;page='templates'" @unauthorized="logout" />
+        @random-export="randomExport={templateId:$event}" @export="openCollectionExport" @preview="openImagePreview" @draft="openCollectedDraft" @changed="refresh" @revoked="tkCollectionEnabled=false;page='templates'" @unauthorized="logout" />
       <CrossCompanyCollection v-else-if="page==='collection' || page==='collection-history'" :key="page" :token="token" :templates="templates" :user="user" :history-only="page==='collection-history'" @back="page='materials';refresh()" @revoked="crossCompanyCollectionEnabled=false" @unauthorized="logout" @account="openMyAccountDialog" />
       <section v-else-if="page==='materials'" class="page">
         <div class="section-heading material-heading"><div><span>素材入库后将永久绑定产品模板和 SKU；请选择同一模板的素材创建商品草稿。</span><div class="material-usage-tabs"><button v-for="tab in materialUsageTabs" :key="tab.key" :class="{active:activeMaterialUsageTab===tab.key}" @click="changeMaterialUsageTab(tab.key)">{{tab.label}}</button></div></div><div class="material-import-actions"><button v-if="crossCompanyCollectionEnabled && user?.role==='company_admin'" class="secondary" @click="page='collection'">采集</button><button class="secondary" :disabled="materialTemplateDownloading" @click="downloadMaterialImportTemplate">{{materialTemplateDownloading ? '下载中…' : '下载模版'}}</button><button class="secondary" :disabled="materialImportPreviewing || materialImportSaving" @click="materialImportFileInput?.click()">{{materialImportPreviewing ? '解析中…' : '导入模版'}}</button><input ref="materialImportFileInput" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden @change="previewMaterialImport"/><label class="secondary material-upload-button" :class="{disabled: materialUploading}"><input type="file" multiple accept="image/png,image/jpeg,image/webp" :disabled="materialUploading" @change="chooseMaterialUploadFiles"/>{{materialUploading ? '上传中…' : '上传本地素材'}}</label></div></div>
@@ -4313,8 +4336,17 @@ onUnmounted(() => {
     </section>
   </div>
   <div v-if="showBatchCarouselDialog" class="modal-backdrop" @click.self="!batchCarouselSaving && (showBatchCarouselDialog=false)"><section class="modal-card batch-carousel-dialog"><button class="modal-close" :disabled="batchCarouselSaving" @click="showBatchCarouselDialog=false">×</button><h2>批量制作轮播图</h2><p>已选择 {{selectedDrafts.length}} 条草稿；每个草稿至少保留一张 SKU 图。</p><section class="batch-carousel-list"><article v-for="draft in selectedDrafts" :key="draft.id" class="batch-carousel-draft"><header><b>#{{draft.id}}</b><span :title="draft.title">{{draft.title}}</span><small>{{(batchCarouselSelections[draft.id] || []).length}} / {{draft.sku_items?.length || 0}} 已选</small></header><div class="batch-carousel-skus"><button v-for="item in draft.sku_items || []" :key="item.sku" type="button" :class="{selected:(batchCarouselSelections[draft.id] || []).includes(item.sku)}" @click="toggleBatchCarouselSku(draft.id,item.sku)"><img :src="imageUrl(item.image_url)" :alt="item.sku"/><i>{{item.sku}}</i><span class="batch-carousel-hover"><img :src="imageUrl(item.image_url)" :alt="`${item.sku} 放大图`"/></span></button></div></article></section><section class="batch-carousel-params"><label>创作要求<textarea v-model="batchCarouselParams.prompt" rows="2" maxlength="1000" placeholder="请输入轮播图创作要求"/></label><div><label>AI 模型<select v-model="batchCarouselParams.provider"><option v-for="provider in availableAiProviders" :key="provider.provider" :value="provider.provider">{{provider.display_name}} · {{provider.model}}</option></select></label><label>比例<select v-model="batchCarouselParams.ratio" :disabled="providerUsesFixedSquare(batchCarouselParams.provider)"><option>1:1</option><option>3:4</option></select></label><label>清晰度<select v-model="batchCarouselParams.quality"><option>1K</option></select></label></div></section><div class="modal-actions"><button class="ghost" :disabled="batchCarouselSaving" @click="showBatchCarouselDialog=false">取消</button><button class="primary" :disabled="batchCarouselSaving" @click="createBatchCarouselTasks">{{batchCarouselSaving?'创建中…':'开始创作轮播图'}}</button></div></section></div>
-  <div v-if="showTiktokExportDialog" class="modal-backdrop" @click.self="!tiktokExportLoading && (showTiktokExportDialog=false)"><section class="modal-card tiktok-export-dialog"><button class="modal-close" :disabled="tiktokExportLoading" @click="showTiktokExportDialog=false">×</button><h2>导出 TikTok 批量上传表格</h2><p>已选择 {{selectedDrafts.length}} 条同一产品模板的商品草稿。下列设置仅用于本次导出。</p><div v-if="tiktokExportLoading && !tiktokExportOptions" class="empty">正在读取 TikTok 模板选项…</div><template v-else><section class="tiktok-export-grid"><label>类目库 / 店铺类型 <b class="required">*</b><select v-model="tiktokExportCatalogId" @change="changeTiktokExportCatalog"><option :value="null" disabled>请选择类目库</option><option v-for="catalog in tiktokExportCatalogs" :key="catalog.id" :value="catalog.id">{{catalog.name}}（{{tiktokCatalogTypeLabel(catalog.template_type)}} · {{categorySiteLabel(catalog.site)}}）</option></select></label><div class="export-field">商品类目 <b class="required">*</b><SearchableSelect v-model="tiktokExportCategory" :options="tiktokExportOptions?.categories || []" value-key="name" label-key="name" placeholder="请选择商品类目" search-placeholder="搜索类目名称，空格分隔多个关键词" @change="changeTiktokExportCategory"/></div><label>默认售价 <b class="required">*</b><input v-model.number="tiktokExportDefaultPrice" type="number" min="0.01" max="999999" step="0.01" placeholder="请输入售价"/></label><label>默认库存 <b class="required">*</b><input v-model.number="tiktokExportDefaultQuantity" type="number" min="0" max="999999" step="1"/></label><label v-if="tiktokExportOptions?.capabilities?.supports_cod !== false">货到付款（COD） <b class="required">*</b><select v-model="tiktokExportCod"><option value="Y">Y</option><option value="N">N</option></select></label><label v-if="tiktokExportOptions?.capabilities?.supports_shipping_insurance">运输保险（Shipping insurance） <b class="required">*</b><select v-model="tiktokExportShippingInsurance"><option v-for="value in tiktokExportOptions.shipping_insurance_options" :key="value" :value="value">{{value}}</option></select><small>仅适用于 Tokopedia，默认 Optional。</small></label></section><section v-if="selectedTiktokCategoryAttributes.length" class="tiktok-attribute-section"><h3>类目属性</h3><p>所有属性统一直接输入。“选择”仅校验模板支持值；</p><div class="tiktok-export-grid"><label v-for="field in selectedTiktokCategoryAttributes" :key="field.field"><span class="tiktok-attribute-label">{{field.label}} <b v-if="field.required" class="required">*</b><small class="multi-value-hint">{{tiktokAttributeMode(field)}}</small></span><input v-model="tiktokExportAttributes[field.field]" type="text" maxlength="500" :placeholder="tiktokAttributePlaceholder(field)"/><small v-if="field.options?.length" class="tiktok-supported-values">支持值：{{field.options.join('、')}}</small><small v-else class="tiktok-supported-values">请根据商品实际信息手动填写。</small></label></div></section><section class="tiktok-product-overrides"><h3>单品售价与库存</h3><p>留空时使用上方默认值。</p><div class="tiktok-override-head"><span>商品</span><span>售价覆盖</span><span>库存覆盖</span></div><div v-for="draft in selectedDrafts" :key="draft.id" class="tiktok-override-row"><strong>#{{draft.id}} {{draft.title}}</strong><input v-model.number="tiktokExportOverrides[draft.id].price" type="number" min="0.01" max="999999" step="0.01" placeholder="使用默认售价"/><input v-model.number="tiktokExportOverrides[draft.id].quantity" type="number" min="0" max="999999" step="1" placeholder="使用默认库存"/></div></section></template><p v-if="tiktokExportError" class="error material-draft-error">{{tiktokExportError}}</p><div class="modal-actions"><button class="ghost" :disabled="tiktokExportLoading" @click="showTiktokExportDialog=false">取消</button><button class="primary" :disabled="tiktokExportLoading || !tiktokExportOptions" @click="exportSelectedDrafts">{{tiktokExportLoading ? '生成中…' : '生成并下载'}}</button></div></section></div>
-  <div v-if="showShopeeExportDialog" class="modal-backdrop" @click.self="!shopeeExportLoading && (showShopeeExportDialog=false)"><section class="modal-card tiktok-export-dialog"><button class="modal-close" :disabled="shopeeExportLoading" @click="showShopeeExportDialog=false">×</button><h2>导出 Shopee 批量上传表格</h2><p>已选择 {{selectedDrafts.length}} 条同一产品模板的商品草稿。变体名称固定使用 Color 和 Size。</p><div v-if="shopeeExportLoading && !shopeeExportOptions" class="empty">正在读取 Shopee 模板选项…</div><template v-else><section class="tiktok-export-grid"><label>Shopee 类目库 <b class="required">*</b><select v-model="shopeeExportCatalogId" @change="changeShopeeExportCatalog"><option :value="null" disabled>请选择类目库</option><option v-for="catalog in shopeeCatalogs" :key="catalog.id" :value="catalog.id">{{catalog.name}}</option></select></label><div class="export-field">商品类目 <b class="required">*</b><SearchableSelect v-model="shopeeExportCategoryId" :options="shopeeExportOptions?.categories || []" value-key="id" label-key="name" placeholder="请选择商品类目" search-placeholder="搜索类目名称，空格分隔多个关键词"/></div><label>默认售价 <b class="required">*</b><input v-model.number="shopeeExportDefaultPrice" type="number" min="0.10" max="1000000000" step="0.01" placeholder="请输入售价"/></label><label>默认库存 <b class="required">*</b><input v-model.number="shopeeExportDefaultQuantity" type="number" min="0" max="10000000" step="1"/></label></section><section class="tiktok-attribute-section"><h3>物流渠道 <b class="required">*</b></h3><p>至少选择一个渠道，导出时所选渠道写为 {{shopeeExportOptions?.shipping_channels?.[0]?.on_value || 'On'}}，其余写为 {{shopeeExportOptions?.shipping_channels?.[0]?.off_value || 'Off'}}。</p><div class="shopee-channel-options"><label v-for="channel in shopeeExportOptions?.shipping_channels || []" :key="channel.field"><input v-model="shopeeExportChannels" type="checkbox" :value="channel.field"/>{{channel.name}}</label></div></section><section class="tiktok-product-overrides"><h3>单品售价与库存</h3><p>主商品货号和整合规格编号使用草稿 ID；危险物品留空。售价与库存留空时使用默认值。</p><div class="tiktok-override-head"><span>商品</span><span>售价覆盖</span><span>库存覆盖</span></div><div v-for="draft in selectedDrafts" :key="draft.id" class="tiktok-override-row"><strong>#{{draft.id}} {{draft.title}}</strong><input v-model.number="shopeeExportOverrides[draft.id].price" type="number" min="0.10" max="1000000000" step="0.01" placeholder="使用默认售价"/><input v-model.number="shopeeExportOverrides[draft.id].quantity" type="number" min="0" max="10000000" step="1" placeholder="使用默认库存"/></div></section></template><p v-if="shopeeExportError" class="error material-draft-error">{{shopeeExportError}}</p><div class="modal-actions"><button class="ghost" :disabled="shopeeExportLoading" @click="showShopeeExportDialog=false">取消</button><button class="primary" :disabled="shopeeExportLoading || !shopeeExportOptions" @click="exportSelectedDraftsToShopee">{{shopeeExportLoading ? '生成中…' : '生成并下载'}}</button></div></section></div>
+  <RandomExportDialog v-if="randomExport && user && tkCollectionEnabled"
+    :api="api" :headers="headers"
+    :templates="templates.filter(t=>!t.is_platform)" :initial-template="randomExport.templateId"
+    :tiktok-catalogs="tiktokExportCatalogs" :shopee-catalogs="shopeeCatalogs"
+    @close="randomExport=null" @unauthorized="logout" @revoked="tkCollectionEnabled=false;page='templates'"/>
+  <div v-if="showTiktokExportDialog" class="modal-backdrop" @click.self="!tiktokExportLoading && (showTiktokExportDialog=false)"><section class="modal-card tiktok-export-dialog"><button class="modal-close" :disabled="tiktokExportLoading" @click="showTiktokExportDialog=false">×</button><h2>导出 TikTok 批量上传表格</h2><p>已选择 {{exportRows.length}} 条同一产品模板的商品。下列设置仅用于本次导出。</p><div v-if="tiktokExportLoading && !tiktokExportOptions" class="empty">正在读取 TikTok 模板选项…</div><template v-else><ExportFields platform="tiktok" :options="tiktokExportOptions" :catalogs="tiktokExportCatalogs"
+      v-model:catalog-id="tiktokExportCatalogId" v-model:category="tiktokExportCategory" v-model:price="tiktokExportDefaultPrice" v-model:quantity="tiktokExportDefaultQuantity" v-model:attributes="tiktokExportAttributes" v-model:cod="tiktokExportCod" v-model:insurance="tiktokExportShippingInsurance"
+      @catalog="changeTiktokExportCatalog" @category="changeTiktokExportCategory"/><section class="tiktok-product-overrides"><h3>单品售价与库存</h3><p>留空时使用上方默认值。</p><div class="tiktok-override-head"><span>商品</span><span>售价覆盖</span><span>库存覆盖</span></div><div v-for="draft in exportRows" :key="draft.id" class="tiktok-override-row"><strong>#{{draft.id}} {{draft.title}}</strong><input v-model.number="tiktokExportOverrides[draft.id].price" type="number" min="0.01" max="999999" step="0.01" placeholder="使用默认售价"/><input v-model.number="tiktokExportOverrides[draft.id].quantity" type="number" min="0" max="999999" step="1" placeholder="使用默认库存"/></div></section></template><p v-if="tiktokExportError" class="error material-draft-error">{{tiktokExportError}}</p><div class="modal-actions"><button class="ghost" :disabled="tiktokExportLoading" @click="showTiktokExportDialog=false">取消</button><button class="primary" :disabled="tiktokExportLoading || !tiktokExportOptions" @click="exportSelectedDrafts">{{tiktokExportLoading ? '生成中…' : '生成并下载'}}</button></div></section></div>
+  <div v-if="showShopeeExportDialog" class="modal-backdrop" @click.self="!shopeeExportLoading && (showShopeeExportDialog=false)"><section class="modal-card tiktok-export-dialog"><button class="modal-close" :disabled="shopeeExportLoading" @click="showShopeeExportDialog=false">×</button><h2>导出 Shopee 批量上传表格</h2><p>已选择 {{exportRows.length}} 条同一产品模板的商品。变体名称固定使用 Color 和 Size。</p><div v-if="shopeeExportLoading && !shopeeExportOptions" class="empty">正在读取 Shopee 模板选项…</div><template v-else><ExportFields platform="shopee" :options="shopeeExportOptions" :catalogs="shopeeCatalogs"
+      v-model:catalog-id="shopeeExportCatalogId" v-model:category="shopeeExportCategoryId" v-model:price="shopeeExportDefaultPrice" v-model:quantity="shopeeExportDefaultQuantity" v-model:channels="shopeeExportChannels"
+      @catalog="changeShopeeExportCatalog"/><section class="tiktok-product-overrides"><h3>单品售价与库存</h3><p>主商品货号和整合规格编号使用{{collectionExport?' TK 前缀和采集记录 ID':'草稿 ID'}}；危险物品留空。售价与库存留空时使用默认值。</p><div class="tiktok-override-head"><span>商品</span><span>售价覆盖</span><span>库存覆盖</span></div><div v-for="draft in exportRows" :key="draft.id" class="tiktok-override-row"><strong>#{{draft.id}} {{draft.title}}</strong><input v-model.number="shopeeExportOverrides[draft.id].price" type="number" min="0.10" max="1000000000" step="0.01" placeholder="使用默认售价"/><input v-model.number="shopeeExportOverrides[draft.id].quantity" type="number" min="0" max="10000000" step="1" placeholder="使用默认库存"/></div></section></template><p v-if="shopeeExportError" class="error material-draft-error">{{shopeeExportError}}</p><div class="modal-actions"><button class="ghost" :disabled="shopeeExportLoading" @click="showShopeeExportDialog=false">取消</button><button class="primary" :disabled="shopeeExportLoading || !shopeeExportOptions" @click="exportSelectedDraftsToShopee">{{shopeeExportLoading ? '生成中…' : '生成并下载'}}</button></div></section></div>
   <div v-if="showDraftEditDialog" class="modal-backdrop" @click.self="showDraftEditDialog=false"><section class="modal-card material-draft-dialog"><button class="modal-close" @click="showDraftEditDialog=false">×</button><h2>编辑商品草稿</h2><p>可修改商品标题和产品描述。</p><label>产品标题<input v-model="draftEditTitle" minlength="25" maxlength="255" placeholder="请输入 25-255 个字符"/></label><label>产品描述<textarea v-model="draftEditProductDescription" class="draft-edit-description" maxlength="5000" placeholder="请输入产品描述"></textarea></label><section class="draft-edit-section"><strong>SKU 图 <small class="draft-edit-hint">共 {{draftEditSkus.length}} 个</small></strong><div class="draft-edit-preview"><div v-for="item in draftEditSkus" :key="item.sku" class="draft-edit-image-item"><code :title="item.sku">{{item.sku}}</code><button title="放大查看" @click="openImagePreview(item.image_url, item.sku)"><img :src="imageUrl(item.image_url)" :alt="item.sku"/></button></div></div><p v-if="!draftEditSkus.length" class="draft-edit-empty">该草稿暂无 SKU 图。</p></section><section class="draft-edit-section"><strong>产品图片 <small class="draft-edit-hint">首图 + 其余轮播图</small></strong><div class="draft-edit-preview"><div v-for="(url,index) in editingDraft?.image_urls" :key="url" class="draft-edit-image-item"><code>{{index===0 ? '首图' : draftSkuForImage(editingDraft, url)}}</code><button title="放大查看" @click="openImagePreview(url, editingDraft?.title || '商品素材')"><img :src="imageUrl(url)" :alt="editingDraft?.title || '商品素材'"/></button></div></div></section><section v-if="editingDraft?.size_chart_url" class="draft-edit-section"><strong>尺码图</strong><button class="draft-edit-size-chart-button" title="放大查看" @click="openImagePreview(editingDraft.size_chart_url, '尺码图')"><img class="draft-edit-size-chart" :src="imageUrl(editingDraft.size_chart_url)" alt="尺码图"/></button></section><p v-if="draftEditError" class="error material-draft-error">{{draftEditError}}</p><div class="modal-actions"><button class="ghost" @click="showDraftEditDialog=false">取消</button><button class="primary" :disabled="draftEditSaving" @click="saveDraftEdit">{{draftEditSaving ? '保存中…' : '保存修改'}}</button></div></section></div>
   <div v-if="showTaskDetailDialog && viewingTask?.task_type!=='sku_image'" class="modal-backdrop image-result-backdrop" @click.self="showTaskDetailDialog=false"><section class="modal-card image-result-dialog"><button class="modal-close" @click="showTaskDetailDialog=false">×</button><h2>{{taskTypeLabel(viewingTask)}}任务 #{{viewingTask?.id}}</h2><p>{{viewingTask?.parameters?.source_sku ? `来源 SKU：${viewingTask.parameters.source_sku}` : `参考 ${viewingTask?.parameters?.reference_urls?.length || 0} 张${viewingTask?.parameters?.reference_mode==='random_sku' ? 'SKU 图' : viewingTask?.parameters?.reference_mode==='random_carousel' ? '轮播图' : '图片'}`}}</p><div class="modal-actions"><button class="secondary" @click="openImageWorkspaceFromTask(viewingTask)">打开对应商品草稿</button></div><div class="image-task-candidates"><article v-for="url in viewingTask?.result_urls || []" :key="url"><button class="candidate-preview" @click="openImagePreview(url,'生成结果')"><img :src="imageUrl(url)" alt="生成结果"/></button><button class="primary" :disabled="isTaskResultSelected(viewingTask,url)" @click="applyImageTaskResult(viewingTask,url)">{{isTaskResultSelected(viewingTask,url)?'已采用':viewingTask?.task_type==='carousel'?'采用为轮播图':'采用为首图'}}</button></article><p v-if="!(viewingTask?.result_urls?.length)" class="empty">任务完成后可在这里选择采用结果。</p></div></section></div>
   <div v-if="showDraftImageDialog" class="modal-backdrop image-workspace-backdrop" @click.self="closeImageWorkspace">

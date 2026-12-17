@@ -1,18 +1,23 @@
 <script setup lang="ts">
-import {computed, onMounted, onUnmounted, reactive, ref} from 'vue'
+import {inject, computed, onMounted, onUnmounted, reactive, ref} from 'vue'
+import {routerKey} from 'vue-router'
 import axios from 'axios'
+import {forEachLimit,transferImages} from './tkTransfer'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
+import TkCapture from './TkCapture.vue'
 import TemplateSelect from './TemplateSelect.vue'
 import DateTimePicker from './DateTimePicker.vue'
 
-type Photo = {id:number,url:string,label:string}
-type Item = {id:number,version:number,title:string,original_title:string,product_id:string,url:string,
-  moving:boolean,completed:number,move_error:string|null,owner:string,created_at:string,draft_id:number|null,template_id:number|null,gallery:Photo[],sku:Photo[]}
+type Photo = {stored:boolean,sku?:string,id:number,url:string,label:string}
+type Item = {prepared:boolean,description?:string,size_chart_url?:string,sku_specifications?:{size?:{options?:string[]}},
+  package_weight?:number,package_width?:number,package_height?:number,package_length?:number,
+  id:number,version:number,title:string,original_title:string,product_id:string,url:string,
+  owner:string,created_at:string,draft_id:number|null,template_id:number|null,gallery:Photo[],sku:Photo[]}
 const props=defineProps<{token:string,templates:{id:number,name:string,is_platform?:boolean}[],admin:boolean}>()
-const emit=defineEmits<{preview:[url:string,label:string],draft:[id:number],changed:[],revoked:[],unauthorized:[]}>()
+const emit=defineEmits<{'random-export':[templateId:number|null],preview:[url:string,label:string],export:[platform:string,rows:Item[]],draft:[id:number],changed:[],revoked:[],unauthorized:[]}>()
 const api=new URL(import.meta.env.VITE_API_URL || 'http://localhost:8000', location.origin).href.replace(/\/$/,'')
 const client=axios.create({baseURL:api+'/tk-collection',headers:{Authorization:'Bearer '+props.token}})
-const filters=reactive({q:'',owner_id:null as number|null,start:'',end:''})
+const filters=reactive({linked:'',q:'',owner_id:null as number|null,start:'',end:''})
 const owners=ref<{id:number,name:string}[]>([])
 const duplicateNames=computed(()=>{
   const names=new Set<string>(), duplicates=new Set<string>()
@@ -22,29 +27,30 @@ const duplicateNames=computed(()=>{
   }
   return duplicates
 })
-const tabs=[['all','全部'],['pending','待设置模板'],['ready','已设置模板'],['converted','已移入草稿']]
+const tabs=[['all','全部'],['pending','待设置模板'],['ready','已设置模板']]
 const counts=ref<Record<string,number>>({})
 const broken=reactive(new Set<string>())
-const readOnly=computed(()=>!!detail.value?.draft_id || !!detail.value?.moving)
-const selectable=computed(()=>items.value.filter(i=>!i.moving))
 function statusText(it:Item){
-  if(it.draft_id)return '已移入草稿'
-  if(it.moving)return `移入中 · ${it.completed}/${it.gallery.length+it.sku.length}`
-  if(it.move_error)return '移入失败'
-  return it.template_id?'待移入':'待设置模板'
+  return it.template_id?'已设置模板':'待设置模板'
 }
 const pageSize=ref(20)
 const pageCount=computed(()=>Math.max(1,Math.ceil(total.value/pageSize.value)))
-type Operation='template'|'convert'|'delete'
+type Operation='template'|'convert'|'delete'|'tiktok'|'shopee'
 const operation=ref<Operation>('template')
-const labels={template:'设置产品模板',convert:'移入商品草稿',delete:'删除采集项'}
+const labels={tiktok:'导出 TikTok',shopee:'导出 Shopee',template:'设置产品模板',convert:'移入商品草稿',delete:'删除采集项'}
 const groups=['gallery','sku'] as const
 const filterTemplateId=ref<number|null>(null)
 const status=ref('pending'), page=ref(1), total=ref(0), items=ref<Item[]>([])
 const selected=ref<number[]>([]), detail=ref<Item>(), batch=ref<Item[]>([]), templateId=ref<number|null>(null)
+const capture=ref<'new'|'history'>()
 const busy=ref(false), error=ref(''), notice=ref(''), pairing=ref('')
 const checked=computed(()=>items.value.filter(i=>selected.value.includes(i.id)))
 const hasDraft=computed(()=>checked.value.some(i=>i.draft_id))
+const canUse=computed(()=>checked.value.length>0 && checked.value.every(i=>i.template_id))
+const sizes=computed(()=>detail.value?.sku_specifications?.size?.options?.map(s=>String(s).trim()).filter(Boolean) || [])
+const variations=computed(()=>detail.value?.sku.flatMap((p,i)=>(sizes.value.length?sizes.value:['Default']).map(size=>({
+  color:i+1,size,sku:size==='Default'?p.sku:p.sku+'-'+size
+}))) || [])
 const companyTemplates=computed(()=>props.templates.filter(t=>!t.is_platform))
 const templateName=(id:number|null)=>props.templates.find(t=>t.id===id)?.name || '#'+id
 async function run(action:()=>Promise<void>){
@@ -59,71 +65,55 @@ async function run(action:()=>Promise<void>){
   }finally{busy.value=false}
 }
 let revision=0
-let lastParams:Record<string,unknown>={}
-async function load(n=1,tab=status.value,size=pageSize.value,poll=false):Promise<void>{
+async function load(n=1,tab=status.value,size=pageSize.value):Promise<void>{
   const request=++revision
-  if(!poll && filters.start && filters.end && filters.start>filters.end){
+  if(filters.start && filters.end && filters.start>filters.end){
     error.value='采集开始日期不能晚于结束日期'
     return
   }
   const from=filters.start?new Date(filters.start+'T00:00:00+08:00'):null
   const until=filters.end?new Date(filters.end+'T00:00:00+08:00'):null
   if(until)until.setTime(until.getTime()+86400000)
-  const template_id=['ready','converted'].includes(tab)?filterTemplateId.value:undefined
-  const params=poll?lastParams:{...filters,template_id,start:from?.getTime(),end:until?.getTime(),page_size:size,status:tab}
+  const template_id=(tab==='ready')?filterTemplateId.value:undefined
+  const params={...filters,linked:filters.linked||undefined,template_id,start:from?.getTime(),end:until?.getTime(),page_size:size,status:tab}
   const {data}=await client.get('/items',{params:{...params,page:n}})
-  if(request!==revision || (poll && (busy.value||detail.value||batch.value.length)))return
-  lastParams=params
-  if(poll && counts.value.converted<data.counts.converted){
-    notice.value='商品已移入草稿，可在「已移入草稿」查看关联草稿。'
-    emit('changed')
-  }
+  if(request!==revision)return
   counts.value=data.counts
-  if(!data.items.length && n>1)return load(Math.max(1,Math.ceil(data.total/size)),tab,size,poll)
+  if(!data.items.length && n>1)return load(Math.max(1,Math.ceil(data.total/size)),tab,size)
   pageSize.value=size
   items.value=data.items
   owners.value=data.owners ?? []
-  if(!poll&&filters.owner_id&&!owners.value.some(o=>o.id===filters.owner_id)){
+  if(filters.owner_id&&!owners.value.some(o=>o.id===filters.owner_id)){
     filters.owner_id=null
     return load(1,tab,size)
   }
   total.value=data.total
   page.value=n
-  if(!['ready','converted'].includes(tab))filterTemplateId.value=null
+  if(tab!=='ready')filterTemplateId.value=null
   status.value=tab
-  selected.value=poll?selected.value.filter(id=>selectable.value.some(i=>i.id===id)):[]
+  selected.value=[]
 }
 function search(n=1,tab=status.value){return run(()=>load(n,tab))}
 async function open(id:number){detail.value=(await client.get('/items/'+id)).data}
 onMounted(()=>search())
-let polling=false
-const timer=window.setInterval(async()=>{
-  if(!counts.value.moving||polling||busy.value||detail.value||batch.value.length||document.hidden)return
-  polling=true
-  try{await load(page.value,status.value,pageSize.value,true)}
-  catch(e:any){
-    if(e.response?.status===403)emit('revoked')
-    if(e.response?.status===401)emit('unauthorized')
-  }finally{polling=false}
-},3000)
-onUnmounted(()=>{revision++;window.clearInterval(timer)})
+onUnmounted(()=>{revision++})
 type Group = typeof groups[number]
 const drag=ref<{group:Group,id:number,target?:number}>()
 function startDrag(event:DragEvent,group:Group,id:number){
-  if(readOnly.value || busy.value || !event.dataTransfer)return event.preventDefault()
+  if(busy.value || !event.dataTransfer)return event.preventDefault()
   event.dataTransfer.effectAllowed='move'
   event.dataTransfer.setData('application/x-tk-picture',String(id))
   drag.value={group,id}
 }
 function dragOver(event:DragEvent,group:Group,id:number){
-  if(drag.value?.group!==group || readOnly.value || busy.value)return
+  if(drag.value?.group!==group || busy.value)return
   event.preventDefault()
   drag.value.target=id
 }
 function dropPhoto(group:Group,index:number){
   const source=drag.value
   drag.value=undefined
-  if(!detail.value || source?.group!==group || readOnly.value || busy.value)return
+  if(!detail.value || source?.group!==group || busy.value)return
   const pics=detail.value[group]
   const from=pics.findIndex(pic=>pic.id===source.id)
   if(from<0 || from===index)return
@@ -133,39 +123,113 @@ function dropPhoto(group:Group,index:number){
 function save(){
   const it=detail.value!
   run(async()=>{
-    await client.patch('/items/'+it.id,{version:it.version,title:it.title,gallery:it.gallery.map(p=>p.id),sku:it.sku.map(p=>p.id)})
+    await client.patch('/items/'+it.id,{version:it.version,description:it.description,title:it.title,gallery:it.gallery.map(p=>p.id),sku:it.sku.map(p=>p.id)})
     detail.value=undefined
     notice.value='已保存商品信息'
     await load(page.value)
   })
 }
+const progress=ref<{done:number,total:number,images:number,imageTotal:number,active:Record<number,number>}>()
+const progressValue=computed(()=>{
+  const p=progress.value
+  return p?p.done+Object.values(p.active).reduce((sum,value)=>sum+value,0):0
+})
+const removeGuard=inject(routerKey,null)?.beforeEach(()=>!progress.value)
+onUnmounted(()=>removeGuard?.())
+const retrying=ref(false)
+const completed=ref<Item[]>([])
+let originalOrder=new Map<number,number>()
+function guardClose(e:BeforeUnloadEvent){
+  if(progress.value){e.preventDefault();e.returnValue=''}
+}
+onMounted(()=>window.addEventListener('beforeunload',guardClose))
+onUnmounted(()=>window.removeEventListener('beforeunload',guardClose))
 function choose(rows:Item[],action:Operation='template'){
   error.value=notice.value=''
+  retrying.value=false
+  completed.value=[]
   operation.value=action
   templateId.value=rows.length===1?rows[0].template_id:null
   batch.value=rows
+  originalOrder=new Map(rows.map((row,index)=>[row.id,index]))
+}
+function exportTable(platform:'tiktok'|'shopee'){
+  if(checked.value.length>100){error.value='每次最多导出 100 件商品';return}
+  if(new Set(checked.value.map(i=>i.template_id)).size>1){error.value='请选择同一产品模板的商品';return}
+  if(checked.value.every(i=>i.prepared))emit('export',platform,checked.value)
+  else choose(checked.value,platform)
+}
+async function prepare(row:Item,template_id:number){
+  const body={id:row.id,version:row.version,template_id}
+  const {data}=await client.post<Item>('/prepare',body)
+  const state=progress.value!
+  let previous=0
+  await transferImages(client,row,[...data.gallery,...data.sku],(done,total)=>{
+    if(!done)state.imageTotal+=total
+    state.images+=done-previous
+    previous=done
+    state.active[row.id]=done/(total+1)
+  })
+  return (await client.post<Item>('/template',body)).data
 }
 function submitBatch(){
   run(async()=>{
-    const items=batch.value.map(({id,version})=>({id,version}))
-    if(operation.value==='template'){
-      await client.post('/template',{template_id:templateId.value,items})
-      notice.value=`已为 ${items.length} 件商品设置模板，可在「已设置模板」中确认移入商品草稿。`
-    }else if(operation.value==='delete'){
-      await client.post('/delete',{items})
-      notice.value=`已删除 ${items.length} 条采集记录`
+    const action=operation.value
+    if(action==='delete'){
+      await client.post('/delete',{items:batch.value.map(({id,version})=>({id,version}))})
+      notice.value='已删除 '+batch.value.length+' 条采集记录'
     }else{
-      const {data}=await client.post<{items:{id:number,error?:string}[]}>('/convert',{items})
-      const failures=data.items.filter(i=>i.error)
-      const count=items.length-failures.length
-      if(count){
-        notice.value=`已提交 ${count} 件商品，可在「已设置模板」查看移入进度，成功后请到「已移入草稿」查看。`
+      const failures:string[]=[],failed:Item[]=[]
+      progress.value={done:0,total:batch.value.length,images:0,imageTotal:0,active:{}}
+      try{
+        await forEachLimit(batch.value,3,async row=>{
+          try{
+            if(action==='template'||!row.prepared){
+              row=await prepare(row,action==='template'?templateId.value!:row.template_id!)
+              const index=items.value.findIndex(i=>i.id===row.id)
+              if(index>=0)items.value[index]=row
+            }
+            completed.value.push(row)
+          }catch(e:any){
+            if([401,403].includes(e.response?.status))throw e
+            failed.push(row)
+            const reason=e.response?.data?.detail
+            failures.push(row.product_id+' · '+(typeof reason==='string'?reason:e.message||'设置失败'))
+          }
+          delete progress.value!.active[row.id]
+          progress.value!.done++
+        })
+      }finally{progress.value=undefined}
+      if(failed.length){
+        batch.value=failed
+        retrying.value=true
+        error.value='准备成功 '+completed.value.length+' 件，失败 '+failed.length+' 件。'+
+          (action==='template'?'':'全部准备完成后才会继续。')+'\n'+failures.join('\n')
+        return
       }
-      error.value=failures.map(r=>`${batch.value.find(i=>i.id===r.id)?.product_id} · ${r.error}`).join('\n')
+      const rows=completed.value.sort((a,b)=>originalOrder.get(a.id)!-originalOrder.get(b.id)!)
+      completed.value=[]
+      if(action==='template')notice.value='已为 '+rows.length+' 件商品设置模板'
+      else if(action==='convert'){
+        batch.value=rows
+        retrying.value=false
+        const {data}=await client.post('/convert',{items:rows.map(({id,version})=>({id,version}))})
+        const errors=data.items.filter((i:any)=>i.error)
+        if(rows.length>errors.length)emit('changed')
+        notice.value='已移入 '+(rows.length-errors.length)+' 件商品'
+        error.value=errors.map((i:any)=>'#'+i.id+' · '+i.error).join('\n')
+      }else emit('export',action,rows)
     }
     batch.value=[]
     await load(page.value)
   })
+}
+function closeDialog(){
+  detail.value=undefined
+  batch.value=[]
+  pairing.value=error.value=''
+  if(retrying.value)search(page.value)
+  retrying.value=false
 }
 function authorize(){
   run(async()=>{
@@ -188,8 +252,9 @@ async function copy(){
 
 <template>
 <section class="page tk">
+  <TkCapture v-if="capture" :initial="capture" :client="client" @close="capture=undefined;search(page)" @revoked="emit('revoked')" @unauthorized="emit('unauthorized')"/>
   <div class="bar"><nav class="draft-tabs"><button v-for="[key,label] in tabs" :key="key" :disabled="busy" :class="{active:key===status}" @click="search(1,key)">{{label}} ({{counts[key]??0}})</button></nav>
-    <div class="row"><button class="secondary" :disabled="busy" @click="authorize">插件授权</button><button class="link" :disabled="busy" @click="revoke">撤销授权</button></div>
+    <div class="row"><button class="primary" :disabled="busy" @click="capture='new'">采集</button><button class="secondary" :disabled="busy" @click="capture='history'">采集记录</button><button class="secondary" :disabled="busy" @click="authorize">插件授权</button><button class="link" :disabled="busy" @click="revoke">撤销授权</button></div>
   </div>
   <form class="row filters" @submit.prevent="search()">
     <input v-model.trim="filters.q" placeholder="商品 ID 或标题" aria-label="商品 ID 或标题">
@@ -199,7 +264,8 @@ async function copy(){
         <option v-for="owner in owners" :key="owner.id" :value="owner.id">{{owner.name}}{{duplicateNames.has(owner.name)?' #'+owner.id:''}}</option>
       </select>
     </label>
-    <div v-if="status==='ready'||status==='converted'" class="row template-filter">
+    <label class="row">移入草稿<select v-model="filters.linked"><option value="">全部</option><option value="false">未移入</option><option value="true">已移入</option></select></label>
+    <div v-if="status==='ready'" class="row template-filter">
       产品模板
       <TemplateSelect v-model="filterTemplateId" :templates="companyTemplates" all-label="全部模板" aria-label="筛选产品模板"/>
     </div>
@@ -218,37 +284,42 @@ async function copy(){
     <button class="secondary" :disabled="busy">查询</button>
   </form>
   <div class="row actions">
-    <button v-if="status!=='converted'" type="button" class="primary" :disabled="!checked.length||busy||hasDraft" @click="choose(checked)">批量设置模板{{checked.length?' · '+checked.length:''}}</button>
-    <button v-if="status!=='pending'&&status!=='converted'" class="secondary" :disabled="busy||!checked.length||hasDraft||checked.some(i=>!i.template_id)" @click="choose(checked,'convert')">移入商品草稿</button>
+    <button type="button" class="primary" :disabled="!checked.length||busy" @click="choose(checked)">批量设置模板{{checked.length?' · '+checked.length:''}}</button>
+    <template v-if="status!=='pending'">
+      <button class="secondary" :disabled="busy||!canUse" @click="exportTable('tiktok')">导出 TikTok</button>
+      <button class="secondary" :disabled="busy||!canUse" @click="exportTable('shopee')">导出 Shopee</button>
+      <button v-if="status==='ready'" type="button" class="secondary" :disabled="busy" @click="emit('random-export',filterTemplateId)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle">
+          <path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"/>
+        </svg> 随机导出
+      </button>
+      <button class="secondary" :disabled="busy||!canUse||hasDraft" @click="choose(checked,'convert')">移入商品草稿</button>
+    </template>
     <button class="secondary danger" :disabled="busy||!checked.length" @click="choose(checked,'delete')">批量删除</button>
-    <span v-if="hasDraft">选中已移入草稿的商品时，仅支持批量删除</span>
-    <span v-else-if="status==='all'&&checked.some(i=>!i.template_id)">请先为所有选中商品设置模板</span>
   </div>
   <p role="status" v-if="notice">{{notice}}</p>
   <p v-if="error&&!detail&&!batch.length&&!pairing" class="err" role="alert">{{error}}</p>
   <div class="scroll">
-    <table><thead><tr><th><input type="checkbox" aria-label="全选本页商品" :disabled="busy||!selectable.length" :indeterminate="checked.length>0&&checked.length<selectable.length" :checked="selectable.length>0&&checked.length===selectable.length" @change="selected=checked.length===selectable.length?[]:selectable.map(i=>i.id)"></th>
-      <th>商品</th><th>展示图 / SKU 图</th><th>采集人</th><th>采集时间</th><th>产品模板</th><th>状态</th><th>操作</th></tr></thead>
+    <table><thead><tr><th><input type="checkbox" aria-label="全选本页商品" :disabled="busy||!items.length" :indeterminate="checked.length>0&&checked.length<items.length" :checked="items.length>0&&checked.length===items.length" @change="selected=checked.length===items.length?[]:items.map(i=>i.id)"></th>
+      <th>商品</th><th>展示图 / SKU 图</th><th>采集人</th><th>采集时间</th><th>产品模板</th><th>状态</th><th>移入草稿</th><th>操作</th></tr></thead>
       <tbody><tr v-for="it in items" :key="it.id">
-        <td><input type="checkbox" :aria-label="'选择 '+it.product_id" v-model="selected" :value="it.id" :disabled="busy||it.moving"></td>
+        <td><input type="checkbox" :aria-label="'选择 '+it.product_id" v-model="selected" :value="it.id" :disabled="busy"></td>
         <td><div class="product"><button v-if="it.gallery[0]" class="zoom" type="button" aria-label="查看商品主图" @click="emit('preview',it.gallery[0].url,it.title)"><span v-if="broken.has(it.gallery[0].url)" class="err">图失效</span><img v-else referrerpolicy="no-referrer" @error="broken.add(it.gallery[0].url)" :src="it.gallery[0].url" alt="" loading="lazy"></button><div><button class="link title" :title="it.title" @click="run(()=>open(it.id))">{{it.title}}</button>
           <a :href="it.url" target="_blank" rel="noreferrer">{{it.product_id}} ↗</a></div></div></td>
         <td>{{it.gallery.length}} / {{it.sku.length}}</td>
         <td>{{it.owner}}</td><td>{{new Date(it.created_at).toLocaleString()}}</td>
         <td class="template-name">{{it.template_id?templateName(it.template_id):'—'}}</td>
-        <td><span :class="{done:it.draft_id,err:it.move_error}">{{statusText(it)}}</span><small v-if="it.move_error" class="err move-error">{{it.move_error}}</small></td>
+        <td><span :class="{done:it.template_id}">{{statusText(it)}}</span></td>
+        <td><button v-if="it.draft_id" class="link" @click="emit('draft',it.draft_id)">已移入 #{{it.draft_id}}</button><span v-else>未移入</span></td>
         <td><div class="row item-actions">
-          <button class="link" :disabled="busy" @click="run(()=>open(it.id))">{{it.draft_id||it.moving?'详情':'编辑'}}</button>
-          <button v-if="it.draft_id" class="link" :disabled="busy" @click="emit('draft',it.draft_id)">草稿 #{{it.draft_id}}</button>
-          <template v-else-if="!it.moving">
-            <button class="link" :disabled="busy" @click="choose([it])">设置模板</button>
-            <button v-if="it.template_id" class="link" :disabled="busy" @click="choose([it],'convert')">{{it.move_error?'重试移入':'移入草稿'}}</button>
-          </template>
-          <button v-if="!it.moving" class="link danger" :disabled="busy" @click="choose([it],'delete')">删除</button>
+          <button class="link" :disabled="busy" @click="run(()=>open(it.id))">{{it.template_id?'详情':'编辑'}}</button>
+          <button class="link" :disabled="busy" @click="choose([it])">设置模板</button>
+          <button v-if="it.template_id&&!it.draft_id" class="link" :disabled="busy" @click="choose([it],'convert')">移入草稿</button>
+          <button class="link danger" :disabled="busy" @click="choose([it],'delete')">删除</button>
         </div></td>
       </tr></tbody>
     </table>
-    <div class="empty" v-if="!items.length">{{busy?'正在读取商品…':'暂无符合条件的商品。绑定插件后，在 TK 商品页点击「采集商品」。'}}</div>
+    <div class="empty" v-if="!items.length">{{busy?'正在读取商品…':'暂无符合条件的商品。绑定插件后，点击「采集」粘贴商品链接。'}}</div>
     <CreativeResourcePagination v-if="total" :page-size="pageSize" :total="total" :page="page" :page-count="pageCount"
       :busy="busy" aria-label="商品采集箱分页" @change-page="search" @update:page-size="size=>run(()=>load(1,status,size))"/>
   </div>
@@ -256,7 +327,7 @@ async function copy(){
     <section class="modal-card" role="dialog" aria-modal="true" :class="{wide:detail}">
       <template v-if="detail">
         <div class="detail-header row">
-          <h2>{{readOnly?'商品详情':'编辑商品'}}</h2>
+          <h2>{{detail.template_id?'商品详情':'编辑商品'}}</h2>
           <button v-if="detail.draft_id" class="link" @click="emit('draft',detail.draft_id)">查看草稿 #{{detail.draft_id}}</button>
         </div>
         <div class="detail-content">
@@ -266,22 +337,30 @@ async function copy(){
           </div>
           <div class="row title-label">
             <strong>商品标题</strong>
-            <span v-if="!readOnly">生成草稿时需 25–255 个字符</span>
+            <span>TikTok 和草稿需 25–255 个字符，Shopee 需 20–120 个字符</span>
           </div>
-          <p v-if="readOnly" class="detail-title">{{detail.title}}</p>
-          <textarea v-else v-model="detail.title" :disabled="busy" rows="3" maxlength="5000" aria-label="商品标题"></textarea>
+          <textarea v-model="detail.title" :disabled="busy" rows="3" maxlength="5000" aria-label="商品标题"></textarea>
           <details v-if="detail.title!==detail.original_title">
             <summary>查看原标题</summary>{{detail.original_title}}
           </details>
+          <section v-if="detail.prepared" class="image-group">
+            <h3>商品描述</h3>
+            <textarea v-model="detail.description" rows="4" :disabled="busy" maxlength="50000" aria-label="商品描述"></textarea>
+            <div class="row"><strong>尺码</strong>{{sizes.join(' / ')||'默认规格'}}
+              <button v-if="detail.size_chart_url" class="zoom" title="查看尺码图" @click="emit('preview',detail.size_chart_url,'尺码图')"><img :src="detail.size_chart_url" width="72" height="72" alt="尺码图"></button>
+            </div>
+            <p>包裹重量 {{detail.package_weight??'—'}} kg · 长宽高 {{[detail.package_length,detail.package_width,detail.package_height].map(v=>v??'—').join(' × ')}} cm</p>
+          </section>
+          <p v-else-if="detail.template_id">历史商品保留原模板，首次导出或移入草稿时将补齐图片和规格。<button class="link" @click="choose([detail]);detail=undefined">立即设置</button></p>
           <section v-for="key in groups" :key="key" class="image-group">
             <div class="row">
               <h3>{{key==='gallery'?'展示图':'SKU 图'}} · {{detail[key].length}} 张</h3>
-              <span v-if="!readOnly && detail[key].length>1">拖动图片调整顺序</span>
+              <span v-if="detail[key].length>1">拖动图片调整顺序</span>
             </div>
-            <div class="photos" :class="{editable:!readOnly}">
+            <div class="photos">
               <div v-for="(pic,index) in detail[key]" :key="pic.id">
                 <button type="button" class="zoom" title="查看大图"
-                  :draggable="!readOnly && !busy && detail[key].length>1"
+                  :draggable="!busy && detail[key].length>1"
                   :class="{dragging:drag?.id===pic.id, target:drag?.target===pic.id && drag.id!==pic.id}"
                   @dragstart="startDrag($event,key,pic.id)" @dragend="drag=undefined"
                   @dragover="dragOver($event,key,pic.id)" @dragleave="drag && (drag.target=undefined)"
@@ -291,35 +370,48 @@ async function copy(){
                   <img v-else draggable="false" referrerpolicy="no-referrer" @error="broken.add(pic.url)" :src="pic.url" :alt="pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1)">
                   <span v-if="key==='gallery'&&!index" class="cover-label">主图</span>
                 </button>
-                <small>{{pic.label||index+1}}</small>
-                <div v-if="!readOnly" class="row">
+                <small>{{pic.label||index+1}}</small><small v-if="pic.sku">{{pic.sku}}</small>
+                <div class="row">
                   <button class="link" :disabled="detail[key].length===1||busy" @click="detail[key].splice(index,1)">移除</button>
                 </div>
               </div>
             </div>
           </section>
+          <details v-if="detail.prepared" class="image-group"><summary>商品规格 · {{variations.length}} 个 SKU</summary>
+            <table><thead><tr><th>颜色</th><th>尺码</th><th>卖家 SKU</th></tr></thead><tbody>
+              <tr v-for="v in variations" :key="v.sku"><td>Color {{v.color}}</td><td>{{v.size}}</td><td>{{v.sku}}</td></tr>
+            </tbody></table>
+          </details>
         </div>
       </template>
+      <div v-else-if="progress" class="progress" role="status">
+        <h2>正在设置产品模板</h2>
+        <progress :value="progressValue" :max="progress.total"></progress>
+        <p>已处理 {{progress.done}} / {{progress.total}} 件 · {{Math.floor(100*progressValue/progress.total)}}%</p>
+        <p v-if="progress.imageTotal">图片转存 {{progress.images}} / {{progress.imageTotal}} 张（已加载商品）</p>
+        <p>请保持当前页面打开</p>
+      </div>
       <template v-else-if="batch.length">
         <h2>{{labels[operation]}}</h2>
-        <p v-if="batch.length===1">商品 ID {{batch[0].product_id}}</p>
-        <template v-if="operation==='template'">
-          <p>为 {{batch.length}} 件商品设置模板，已有模板将被替换。保存后商品仍留在采集箱。</p>
+        <p v-if="!retrying&&batch.length===1">商品 ID {{batch[0].product_id}}</p>
+        <p v-if="retrying">已完成的商品无需重复处理。</p>
+        <template v-else-if="operation==='template'">
+          <p>为 {{batch.length}} 件商品设置模板，将通过本机浏览器转存图片，更新 SKU、描述及尺码信息，覆盖已有描述。关联草稿保持不变。</p>
           <TemplateSelect v-model="templateId" :templates="companyTemplates" :disabled="busy" all-label="请选择产品模板"/>
         </template>
-        <p v-else-if="operation==='convert'">确认将 {{batch.length}} 件商品按各自的模板生成待处理草稿？后台将转存保留的图片。同公司、同模板、相同图片复用已有 SKU，新素材归原采集人。</p>
+        <p v-else-if="operation!=='delete'">确认{{labels[operation]}}（{{batch.length}} 件）？<span v-if="batch.some(i=>!i.prepared)">将先按原模板补齐历史商品的图片和 SKU。</span></p>
         <p v-else>确认删除 {{batch.length}} 条采集记录？删除后无法恢复，可重新采集商品。已有商品草稿和素材会保留。</p>
       </template>
       <template v-else>
         <h2>绑定 Chrome 采集插件</h2>
-        <p>请在 5 分钟内将一次性授权码粘贴到海拓商品采集助手。请勿分享给其他人。</p>
+        <p>请在 5 分钟内将一次性授权码粘贴到海拓商品采集助手。请勿分享给其他人。允许访问 ERP 和 TK 图片域名后刷新本页。</p>
         <textarea readonly :value="pairing" rows="4" aria-label="授权码"></textarea>
       </template>
       <p class="err" role="alert" v-if="error">{{error}}</p>
-      <footer class="row"><button class="secondary" :disabled="busy" @click="detail=undefined;batch=[];pairing='';error=''">关闭</button>
+      <footer v-if="!progress" class="row"><button class="secondary" :disabled="busy" @click="closeDialog">关闭</button>
         <button v-if="pairing" class="primary" @click="copy">复制授权码</button>
-        <button v-else-if="batch.length" class="primary" :class="{destructive:operation==='delete'}" :disabled="busy||(operation==='template'&&!templateId)" @click="submitBatch">{{busy?'处理中…':operation==='template'?'保存模板':operation==='convert'?'确认移入':'确认删除'}}</button>
-        <button v-else-if="detail&&!readOnly" class="primary" :disabled="busy||!detail.title.trim()" @click="save">保存修改</button>
+        <button v-else-if="batch.length" class="primary" :class="{destructive:operation==='delete'}" :disabled="busy||(operation==='template'&&!templateId)" @click="submitBatch">{{busy?'处理中…':retrying?'重试失败项':operation==='template'?'保存模板':operation==='convert'?'确认移入':operation==='delete'?'确认删除':'继续导出'}}</button>
+        <button v-else-if="detail" class="primary" :disabled="busy||!detail.title.trim()" @click="save">保存修改</button>
       </footer>
     </section>
   </div>
@@ -327,6 +419,11 @@ async function copy(){
 </template>
 
 <style scoped>
+.progress{text-align:center}
+.progress progress{width:100%;accent-color:var(--erp-primary)}
+.modal-card>p.err{max-height:35vh;overflow:auto;white-space:pre-line}
+.image-group table{min-width:0;width:100%}
+.image-group .zoom img[alt="尺码图"]{object-fit:contain}
 .tk{font-size:13px;color:#26374c;min-width:0}
 .bar,.row,.product{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .bar{justify-content:space-between}.filters,.modal-card footer{margin:18px 0}.filters input:not([type=checkbox]),textarea{border:1px solid #dbe2ed;border-radius:8px;padding:9px;font:inherit;color:inherit;background:white}
@@ -348,7 +445,7 @@ th,td{padding:14px 12px;border-bottom:1px solid #edf0f5}th{background:#f7f9fc;co
 .tk button:disabled{opacity:.45;cursor:default}.tk .link:hover{text-decoration:underline}
 small,a{display:block;color:#65758c;margin-top:5px;font-size:12px;text-decoration:none}
 .done{color:#087965}.err{white-space:pre-line;color:#b33434}
-.move-error{max-width:200px;overflow-wrap:anywhere}.actions{margin-bottom:14px}
+.actions{margin-bottom:14px}
 .item-actions{min-width:150px;max-width:250px;gap:8px 12px}
 .tk .danger{color:#b33434}
 .tk .destructive{background:#b33434;color:white}
@@ -373,8 +470,7 @@ textarea{width:100%;box-sizing:border-box;resize:vertical;line-height:1.55}
 details{margin-top:6px;color:#65758c;line-height:1.6}
 summary{cursor:pointer;color:#2262be}
 .image-group{margin-top:20px}
-.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:12px}
-.photos.editable{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:12px}
 .tk .zoom{display:block;position:relative;margin:0;padding:0;border:0;cursor:zoom-in;border-radius:8px;background:#f5f7fb;overflow:hidden}
 .photos .zoom{width:100%}
 .photos .zoom[draggable=true]{cursor:grab;user-select:none}

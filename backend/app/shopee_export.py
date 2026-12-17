@@ -250,6 +250,26 @@ def _preserve_template_package(generated_bytes: bytes, template_bytes: bytes, sh
     return output.getvalue()
 
 
+def variant_sizes(template):
+    return [
+        _clean(size)
+        for size in ((template.sku_specifications or {}).get("size", {}).get("options", []))
+        if _clean(size)
+    ] or ["Default"]
+
+
+def validate_variants(draft_id, sku_images, sizes):
+    if len(sku_images) * len(sizes) > 50:
+        raise ValueError(f"商品草稿 #{draft_id} 的 Shopee 二级变体组合不能超过 50 个")
+    for image in sku_images:
+        for size in sizes:
+            seller_sku = image["sku"] if size == "Default" else f"{image['sku']}-{size}"
+            if len(size) > 20:
+                raise ValueError(f"商品草稿 #{draft_id} 的 Size 变体值不能超过 20 个字符：{size}")
+            if len(seller_sku) > 100:
+                raise ValueError(f"商品草稿 #{draft_id} 的 SKU 不能超过 100 个字符")
+
+
 def build_workbook(
     *, template, category_id: str, shipping_channels: list[str],
     products: list[dict], template_bytes: bytes,
@@ -271,16 +291,11 @@ def build_workbook(
         for cell in row:
             cell.value = None
 
-    sizes = [
-        _clean(size)
-        for size in ((template.sku_specifications or {}).get("size", {}).get("options", []))
-        if _clean(size)
-    ] or ["Default"]
+    sizes = variant_sizes(template)
     row_number = DATA_START_ROW
     for product in products:
         sku_images = product["sku_images"]
-        if len(sku_images) * len(sizes) > 50:
-            raise ValueError(f"商品草稿 #{product['draft_id']} 的 Shopee 二级变体组合不能超过 50 个")
+        validate_variants(product["draft_id"], sku_images, sizes)
         gallery = list(dict.fromkeys(product["image_urls"]))[:9]
         draft_id = str(product["draft_id"])
         for color_index, sku_image in enumerate(sku_images, start=1):
@@ -290,10 +305,6 @@ def build_workbook(
                 if row_number > DATA_END_ROW:
                     raise ValueError(f"导出数据超过 Shopee 模板 {DATA_END_ROW - DATA_START_ROW + 1} 行限制")
                 seller_sku = base_sku if size == "Default" else f"{base_sku}-{size}"
-                if len(size) > 20:
-                    raise ValueError(f"商品草稿 #{product['draft_id']} 的 Size 变体值不能超过 20 个字符：{size}")
-                if len(seller_sku) > 100:
-                    raise ValueError(f"商品草稿 #{product['draft_id']} 的 SKU 不能超过 100 个字符")
                 values = {
                     FIELD_CATEGORY: category_id,
                     FIELD_PRODUCT_NAME: product["title"],

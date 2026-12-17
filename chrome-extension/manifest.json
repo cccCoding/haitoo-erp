@@ -2,14 +2,14 @@
   "manifest_version": 3,
   "name": "海拓商品采集助手",
   "description": "海拓商品采集助手 YYDS",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "icons": {
     "16": "icons/16.png",
     "32": "icons/32.png",
     "48": "icons/48.png",
     "128": "icons/128.png"
   },
-  "permissions": ["storage", "alarms"],
+  "permissions": ["storage", "alarms", "scripting"],
   "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
   "action": {
     "default_popup": "popup.html",

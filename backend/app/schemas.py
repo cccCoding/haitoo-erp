@@ -530,8 +530,7 @@ class ShopeeDraftProductOverride(BaseModel):
     quantity: int | None = Field(default=None, ge=0, le=10_000_000)
 
 
-class TiktokDraftExportInput(BaseModel):
-    draft_ids: list[int] = Field(min_length=1, max_length=100)
+class TiktokExportOptions(BaseModel):
     category_catalog_id: int = Field(ge=1)
     category: str = Field(min_length=1, max_length=255)
     default_price: float = Field(ge=0.01, le=999999)
@@ -539,17 +538,54 @@ class TiktokDraftExportInput(BaseModel):
     cod: Literal["Y", "N"] = "Y"
     shipping_insurance: Literal["Optional", "Mandatory"] | None = None
     attributes: dict[str, str | list[str]] = Field(default_factory=dict, max_length=14)
+
+
+class TiktokDraftExportInput(TiktokExportOptions):
+    draft_ids: list[int] = Field(min_length=1, max_length=100)
     product_overrides: list[TiktokDraftProductOverride] = Field(default_factory=list, max_length=100)
 
 
-class ShopeeDraftExportInput(BaseModel):
-    draft_ids: list[int] = Field(min_length=1, max_length=100)
+class ShopeeExportOptions(BaseModel):
     category_catalog_id: int = Field(ge=1)
     category_id: str = Field(min_length=1, max_length=32)
     default_price: float = Field(ge=0.10, le=1_000_000_000)
     default_quantity: int = Field(default=999, ge=0, le=10_000_000)
     shipping_channels: list[str] = Field(min_length=1, max_length=20)
+
+
+class ShopeeDraftExportInput(ShopeeExportOptions):
+    draft_ids: list[int] = Field(min_length=1, max_length=100)
     product_overrides: list[ShopeeDraftProductOverride] = Field(default_factory=list, max_length=100)
+
+
+class RandomExportSummary(BaseModel):
+    template_id: PositiveInt
+    platform: Literal["tiktok", "shopee"]
+    category_catalog_id: PositiveInt | None = None
+    category: str | None = None
+    category_id: str | None = None
+
+
+class RandomSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    template_id: PositiveInt
+    count: int = Field(strict=True, ge=1, le=100)
+
+
+class TiktokRandomExport(RandomSelection, TiktokExportOptions):
+    pass
+
+
+class ShopeeRandomExport(RandomSelection, ShopeeExportOptions):
+    pass
+
+
+class TiktokCollectionExportInput(TiktokDraftExportInput):
+    collection_versions: list[int] = Field(min_length=1, max_length=100)
+
+
+class ShopeeCollectionExportInput(ShopeeDraftExportInput):
+    collection_versions: list[int] = Field(min_length=1, max_length=100)
 
 
 class TiktokCategoryAttributeInputModeUpdate(BaseModel):

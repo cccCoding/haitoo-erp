@@ -101,11 +101,12 @@ test('首次采集和再次打开已采集商品都只显示不可点击的状�
 
 function batchFixture(){
   let batch, listener, alarm, removed
-  const pages=[], posts=[]
+  const pages=[], posts=[], reports=[]
+  let urls=[]
   const chrome={
     runtime:{getURL:path=>'chrome-extension://test/'+path,onMessage:{addListener:cb=>{listener=cb}}},
     storage:{
-      local:{setAccessLevel(){},get:async()=>({session:{api:'https://erp.test',token:'test'}})},
+      local:{setAccessLevel(){},get:async()=>({session:{api:'https://erp.test',web:'https://erp.test',token:'test'}})},
       session:{get:async()=>({batch:structuredClone(batch)}),set:async data=>{batch=structuredClone(data.batch)}}
     },
     tabs:{create:async()=>({id:7}),update:async(id,{url})=>{assert.equal(id,7);pages.push(url)},
@@ -113,6 +114,11 @@ function batchFixture(){
     alarms:{create(){},clear(){},onAlarm:{addListener:cb=>{alarm=cb}}}
   }
   const fetch=async(url,init)=>{
+    if (url.endsWith('/start')) return Response.json({urls})
+    if (url.endsWith('/report')) {
+      reports.push(JSON.parse(init.body))
+      return Response.json({ok:true})
+    }
     if (url.endsWith('/items')) {
       posts.push(JSON.parse(init.body).product_id)
       return Response.json({exists:false})
@@ -121,14 +127,17 @@ function batchFixture(){
   }
   const source=['api.js','batch.js','worker.js'].map(load).join('\n').replace(/^import .*$/gm,'').replaceAll('export ','')
   vm.runInNewContext(source,{chrome,crypto,URL,fetch,AbortSignal,Date:{now:()=>batch?.deadline || 0}})
-  const send=(message,sender={url:chrome.runtime.getURL('popup.html')})=>new Promise(resolve=>listener(message,sender,resolve))
+  const send=({text,...message},sender={frameId:0,origin:'https://erp.test',url:'https://erp.test/tk-collection'})=>{
+    if (text) urls=text.split(/\s+/)
+    return new Promise(resolve=>listener({batchId:'a'.repeat(32),...message},sender,resolve))
+  }
   const page=(product_id,id=7)=>({tab:{id},frameId:0,documentId:product_id,origin:'https://www.tiktok.com',
     url:'https://www.tiktok.com/view/product/'+product_id})
-  return {send,page,pages,posts,state:()=>batch,timeout:()=>alarm({name:'tk-batch'}),removed}
+  return {send,page,pages,posts,reports,state:()=>batch,timeout:()=>alarm({name:'tk-batch'}),removed}
 }
 
 test('批量任务自动查重、提交并在同一标签页继续，其他标签页保持手动',async()=>{
-  const {send,page,pages,posts,state}=batchFixture()
+  const {send,page,pages,posts,reports,state}=batchFixture()
   const first=page(samples[0][0]), second=page(samples[1][0])
   const short='https://vt.tiktok.com/Test/'
   await send({type:'start',text:[first.url,first.url+'?a=1',short].join('\n')})
@@ -146,11 +155,12 @@ test('批量任务自动查重、提交并在同一标签页继续，其他标�
   }
   assert.deepEqual(pages,[first.url,short])
   assert.deepEqual(posts,[samples[0][0]])
-  assert.deepEqual([state().saved,state().skipped,state().status],[1,1,'已完成'])
+  assert.deepEqual(reports.map(r=>[r.index,r.status,r.product_id]),[[0,'saved',samples[0][0]],[1,'skipped',samples[1][0]]])
+  assert.equal(state().status,'已完成')
 })
 
 test('拒绝无效链接，失败和超时继续，迟到或停止后的消息无效',async()=>{
-  const {send,page,pages,state,timeout}=batchFixture()
+  const {send,page,pages,state,timeout,reports}=batchFixture()
   assert.ok((await send({type:'start',text:'https://tiktok.com.example.org/view/product/1'})).error)
   const text=['1','2','3'].map(id=>page(id).url).join(' ')
   await send({type:'start',text})
@@ -160,7 +170,7 @@ test('拒绝无效链接，失败和超时继续，迟到或停止后的消息�
   await Promise.all([send(failure,page('1')),send(failure,page('1'))])
   assert.equal(state().index,1)
   await timeout()
-  assert.equal(state().errors.length,2)
+  assert.equal(reports.filter(r=>r.status==='failed').length,2)
   assert.equal(pages.length,3)
   const claim=await send({type:'claim',product_id:'3'},page('3'))
   await send({type:'stop'})
@@ -175,4 +185,64 @@ test('关闭专用标签页停止队列',async()=>{
   assert.equal(state().tab,7)
   await removed(7)
   assert.equal(state().tab,null)
+})
+
+test('转存只允许已绑定的 ERP 顶层页面下载 TK 图片，不传凭据',async()=>{
+  let listener
+  const web='https://erp.example.com'
+  const chrome={storage:{local:{setAccessLevel(){},get:async()=>({session:{web}})}},
+    runtime:{onMessage:{addListener:cb=>{listener=cb}}}}
+  const fetch=async(src,init)=>{
+    assert.equal(init.credentials,'omit')
+    assert.equal(init.redirect,'error')
+    assert.equal(init.headers,undefined)
+    return new Response('abc')
+  }
+  vm.runInNewContext(load('worker.js').replace(/^import .*$/gm,''),{chrome,fetch,URL,AbortSignal,btoa})
+  const run=(origin,url,frameId=0)=>new Promise(resolve=>listener({type:'tk-image',url},
+    {origin,url:origin+'/tk-collection',frameId},resolve))
+  const url='https://img.ibyteimg.com/a.png'
+  assert.ok((await run('https://example.com',url)).error)
+  assert.ok((await run(web,'https://example.com/a.png')).error)
+  assert.ok((await run(web,url,1)).error)
+  assert.equal((await run(web,url)).data,btoa('abc'))
+})
+
+test('批量采集只允许绑定 ERP 的顶层页面操作指定批次',async()=>{
+  const {send,page,pages,reports}=batchFixture()
+  const start={type:'start',text:page('1').url}
+  for(const sender of [page('1'),{frameId:1,origin:'https://erp.test',url:'https://erp.test/'}])
+    assert.ok((await send(start,sender)).error)
+  assert.ok((await send({...start,batchId:'../'})).error)
+  assert.equal(pages.length,0)
+  await send(start)
+  assert.ok((await send({type:'stop',batchId:'b'.repeat(32)})).error)
+  await send({type:'stop'})
+  assert.equal(reports[0].status,'stopped')
+})
+
+test('首次绑定合并申请权限，已有授权可直接注册 ERP 脚本',async()=>{
+  assert.doesNotMatch(load('popup.html'),/textarea|启用 ERP 图片转存|开始采集/)
+  for (const existing of [false,true]){
+    const config={api:'https://api.test',web:'https://erp.test',code:'test'}
+    const scripts=[],origins=[],nodes=new Map()
+    function querySelector(key){
+      if(!nodes.has(key))nodes.set(key,{querySelector,value:JSON.stringify(config)})
+      return nodes.get(key)
+    }
+    const chrome={
+      storage:{local:{get:async()=>({session:existing?config:null}),set:async()=>{}}},
+      permissions:{contains:async()=>true,request:async data=>{origins.push(...data.origins);return true}},
+      scripting:{getRegisteredContentScripts:async()=>[],registerContentScripts:async list=>scripts.push(...list)}
+    }
+    const source=load('popup.js').replace(/^import .*$/gm,'')
+    await vm.runInNewContext('(async()=>{'+source+'})()',{chrome,URL,document:{querySelector},
+      location:{reload(){}},request:async()=>({name:'user',token:'test'})})
+    if(!existing){
+      await querySelector('button').onclick()
+      assert.deepEqual(origins,['https://api.test/*','https://erp.test/*','https://*.ibyteimg.com/*','https://*.tiktokcdn.com/*'])
+    }else assert.equal(querySelector('#bind').hidden,true)
+    assert.equal(scripts[0].js[0],'transfer.js')
+    assert.equal(scripts[0].matches[0],'https://erp.test/*')
+  }
 })

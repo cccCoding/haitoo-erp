@@ -1,62 +1,56 @@
 import {request} from './api.js'
 const bind=document.querySelector('#bind'), bound=document.querySelector('#bound')
 const message=document.querySelector('#error'), input=document.querySelector('input')
+const button=bind.querySelector('button')
 const {session}=await chrome.storage.local.get('session')
-if(session){
-  bind.hidden=true
-  bound.hidden=false
-  bound.querySelector('p').textContent=session.name+' · '+session.web
-}
-function address(value) {
+
+function pattern(value) {
   const u=new URL(value)
   if (u.protocol!=='https:' && !(u.protocol==='http:' && ['localhost','127.0.0.1'].includes(u.hostname))) throw Error('ERP 地址不安全')
-  return u
+  return u.protocol+'//'+u.hostname+'/*'
 }
-bind.querySelector('button').onclick=async()=>{
+function permissions({api,web}){
+  return {origins:[...new Set([pattern(api),pattern(web),'https://*.ibyteimg.com/*','https://*.tiktokcdn.com/*'])]}
+}
+async function register(web){
+  const script={id:'tk-transfer', matches:[pattern(web)], js:['transfer.js']}
+  if((await chrome.scripting.getRegisteredContentScripts({ids:[script.id]})).length)
+    await chrome.scripting.updateContentScripts([script])
+  else await chrome.scripting.registerContentScripts([script])
+}
+if(session){
+  bound.hidden=false
+  bound.querySelector('p').textContent=session.name+' · '+session.web
+  input.hidden=true
+  button.textContent='更新授权'
+  bind.querySelector('p').textContent='请允许访问已绑定的 ERP 和 TK 图片域名，完成后刷新 ERP 页面。'
+  try{
+    if(await chrome.permissions.contains(permissions(session))){
+      await register(session.web)
+      bind.hidden=true
+    }
+  }catch(e){message.textContent=e.message}
+}
+button.onclick=async()=>{
+  button.disabled=true
   try {
-    const {api,web,code}=JSON.parse(input.value.trim())
-    const server=address(api), client=address(web)
-    if(!await chrome.permissions.request({origins:[server.protocol+'//'+server.hostname+'/*']})) throw Error('未允许访问 ERP')
-    const result=await request({api,token:code},'pair','POST')
-    await chrome.storage.local.set({session:{api,web:client.origin,token:result.token,name:result.name}})
+    const config=session || JSON.parse(input.value.trim())
+    if(!await chrome.permissions.request(permissions(config))) throw Error('未允许访问 ERP 和 TK 图片域名')
+    const {api,web,code}=config
+    await register(web)
+    if(!session){
+      const result=await request({api,token:code},'pair','POST')
+      await chrome.storage.local.set({session:{api,web:new URL(web).origin,token:result.token,name:result.name}})
+    }
     location.reload()
   } catch(e) {message.textContent=e instanceof SyntaxError?'请输入完整授权码':e.message}
+  finally{button.disabled=false}
 }
 document.querySelector('#logout').onclick=async()=>{
   await chrome.runtime.sendMessage({type:'clear'})
-  try {await request(session,'session','DELETE')}
-  catch {message.textContent='本机已退出。若网络异常，请在 ERP 撤销全部授权。'}
   await chrome.storage.local.remove('session')
-  bound.hidden=true
-  bind.hidden=false
-}
-
-if (session) {
-  const links=document.querySelector('textarea')
-  const start=document.querySelector('#start'), stop=document.querySelector('#stop')
-  const retry=document.querySelector('#retry')
-  function render(batch) {
-    const running=batch?.tab!=null
-    links.hidden=start.hidden=running
-    stop.hidden=!running
-    document.querySelector('#progress').textContent=batch
-      ? `${batch.status} · 已处理 ${batch.index}/${batch.items.length}\n新增 ${batch.saved} · 已采集 ${batch.skipped} · 失败 ${batch.errors.length}` : ''
-    document.querySelector('#errors').textContent=batch?.errors.map(x=>x.error+'\n'+x.url).join('\n') || ''
-    retry.hidden=running || !batch || (!batch.errors.length && batch.index===batch.items.length)
-    retry.onclick=()=>{links.value=[...batch.errors,...batch.items.slice(batch.index)].map(x=>x.url).join('\n')}
-  }
-  async function command(type) {
-    message.textContent=''
-    start.disabled=true
-    try {
-      const reply=await chrome.runtime.sendMessage({type,text:links.value})
-      if (reply.error) throw Error(reply.error)
-      links.value=''
-    } catch(e) {message.textContent=e.message}
-    finally {start.disabled=false}
-  }
-  start.onclick=()=>command('start')
-  stop.onclick=()=>command('stop')
-  chrome.storage.session.onChanged.addListener(({batch})=>{if(batch) render(batch.newValue)})
-  render((await chrome.storage.session.get('batch')).batch)
+  await chrome.scripting.unregisterContentScripts({ids:['tk-transfer']}).catch(()=>{})
+  try {await request(session,'session','DELETE')}
+  catch {alert('本机已退出。若网络异常，请在 ERP 撤销全部授权。')}
+  location.reload()
 }
