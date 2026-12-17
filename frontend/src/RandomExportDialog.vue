@@ -153,10 +153,10 @@ function changeTemplate(id:number|null){
   error.value=''
   if(id)void loadOptions(true)
 }
-function edit(row?:Strategy, copy=false){
+function edit(row?:Strategy){
   editing.value=true
-  name.value=row?(copy?row.name.slice(0,97)+' 副本':row.name):''
-  editId.value=copy?null:row?.id??null
+  name.value=row?.name??''
+  editId.value=row?.id??null
   select(row?templateOf(row)?.id??null:templateFilter.value??props.initialTemplate,
     row?platformOf(row):filter.value,row)
   void nextTick(()=>nameInput.value?.focus())
@@ -285,7 +285,6 @@ async function generate(row:Strategy, saved=false){
           <div class="buttons">
             <button class="primary" :disabled="busy || !templateOf(row) || !catalogOf(row)" @click="generate(row)">{{generating===row.id?'生成中…':'导出 '+row.settings.count+' 条'}}</button>
             <button class="secondary" :disabled="busy" @click="edit(row)">编辑</button>
-            <button class="secondary" :disabled="busy" @click="edit(row,true)">复制</button>
             <button class="ghost error" :disabled="busy" @click="remove(row)">删除</button>
           </div>
         </article>

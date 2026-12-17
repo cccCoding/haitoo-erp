@@ -7,7 +7,7 @@ test('新建策略默认每批抽取 50 条',()=>{
   assert.equal(defaults(3).count,50)
 })
 
-test('复制策略保留平台参数且编辑不影响原策略',()=>{
+test('编辑表单保留平台参数且未保存的修改不影响原策略',()=>{
   const base={count:25,category_catalog_id:3,default_price:12,default_quantity:300}
   const tk=strategyForm({...base,category:'衣服',attributes:{pattern:['A','B']},cod:'N'})
   assert.deepEqual(tk,{...defaults(3),count:25,defaultPrice:12,defaultQuantity:300,category:'衣服',attributes:{pattern:'A, B'},cod:'N'})
