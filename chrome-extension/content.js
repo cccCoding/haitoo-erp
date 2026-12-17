@@ -14,9 +14,9 @@
   const id = () => location.pathname.match(/^\/view\/product\/([1-9]\d{0,31})\/?$/)?.[1]
   const wait = ms => new Promise(resolve=>setTimeout(resolve, ms))
   let current, busy = false, revision = 0
-  async function send(type, body) {
-    const reply = await chrome.runtime.sendMessage({type, product_id:current, body})
-    if (!reply || reply.error) throw Error(reply?.error || '插件连接中断，请刷新')
+  async function send(type, body, key) {
+    const reply = await chrome.runtime.sendMessage({type, product_id:current, body, key})
+    if (!reply || reply.error) throw Object.assign(Error(reply?.error || '插件连接中断，请刷新'),{authError:reply?.authError})
     return reply
   }
   function show(text, note='', disabled=false, color='#1766e7') {
@@ -57,21 +57,31 @@
   }
   button.onclick = async event => {
     if (!event.isTrusted || busy || current !== id()) return
+    await collect()
+  }
+  async function collect(key) {
+    let outcome
     revision++
     busy = true
     try {
       show('正在采集…','正在核对商品和款式',true)
-      const check = await send('check')
-      if (check.exists) return done()
+      const check = await send('check',null,key)
+      if (check.exists) { outcome={exists:true}; return done() }
       const product = await parse()
       show('正在采集…',`正在保存链接 · ${product.gallery.length} 张展示图和 ${product.sku.length} 张 SKU 图`,true)
-      await send('capture',product)
+      if (current!==id()) throw Error('商品已切换')
+      const result=await send('capture',product,key)
+      outcome={exists:result.exists}
       done()
     } catch(e) {
+      outcome={error:e.message,authError:e.authError}
       show('采集失败 · 重试',e.message,false,'#b23b31')
-    } finally { busy=false }
+    } finally {
+      busy=false
+      if (key) await chrome.runtime.sendMessage({type:'finish',product_id:current,key,...outcome})
+    }
   }
-  async function sync(force=false) {
+  async function sync(force=false, initial=false) {
     if (busy || (!force && current===id())) return
     const request = ++revision
     const changed = current !== id()
@@ -83,6 +93,12 @@
       hint.textContent = ''
     }
     try {
+      if (initial) {
+        busy=true
+        let claim
+        try { claim=await send('claim') } finally { busy=false }
+        if (claim.key) return await collect(claim.key)
+      }
       const result=await send('check')
       if (request===revision) {
         if (result.exists) done()
@@ -90,7 +106,7 @@
       }
     } catch(e) { if (request===revision) show('采集商品',e.message) }
   }
-  sync(true)
+  sync(true,true)
   setInterval(()=>sync(),1000)
   window.addEventListener('focus',()=>sync(true))
 })()

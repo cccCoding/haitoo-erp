@@ -60,7 +60,7 @@ test('插件消息到采集提交，仅提交链接',async()=>{
     if(url.endsWith('/items')){submitted=JSON.parse(init.body);return Response.json({id:1})}
     throw Error('未知请求')
   }
-  vm.runInNewContext(load('api.js').replace('export ','')+load('worker.js').replace(/^import .*$/m,''),
+  vm.runInNewContext(load('api.js').replace('export ','')+load('worker.js').replace(/^import .*$/gm,''),
     {chrome,fetch,URL,crypto,AbortSignal})
   const product_id=samples[2][0],origin='https://www.tiktok.com'
   const run=type=>new Promise(resolve=>listener({type,product_id,body:parse(fixture(samples[2]),product_id)},
@@ -79,6 +79,7 @@ test('首次采集和再次打开已采集商品都只显示不可点击的状�
   const product_id=samples[0][0]
   let exists=false,focus
   const chrome={runtime:{sendMessage:async({type})=>{
+    if(type==='claim')return {}
     if(type==='check')return {exists,id:exists?1:undefined}
     assert.equal(type,'capture')
     exists=true
@@ -96,4 +97,82 @@ test('首次采集和再次打开已采集商品都只显示不可点击的状�
   await focus()
   assert.equal(button.hidden,true)
   assert.equal(hint.textContent,'已采集')
+})
+
+function batchFixture(){
+  let batch, listener, alarm, removed
+  const pages=[], posts=[]
+  const chrome={
+    runtime:{getURL:path=>'chrome-extension://test/'+path,onMessage:{addListener:cb=>{listener=cb}}},
+    storage:{
+      local:{setAccessLevel(){},get:async()=>({session:{api:'https://erp.test',token:'test'}})},
+      session:{get:async()=>({batch:structuredClone(batch)}),set:async data=>{batch=structuredClone(data.batch)}}
+    },
+    tabs:{create:async()=>({id:7}),update:async(id,{url})=>{assert.equal(id,7);pages.push(url)},
+      onRemoved:{addListener:cb=>{removed=cb}}},
+    alarms:{create(){},clear(){},onAlarm:{addListener:cb=>{alarm=cb}}}
+  }
+  const fetch=async(url,init)=>{
+    if (url.endsWith('/items')) {
+      posts.push(JSON.parse(init.body).product_id)
+      return Response.json({exists:false})
+    }
+    return Response.json({exists:url.endsWith(samples[1][0])})
+  }
+  const source=['api.js','batch.js','worker.js'].map(load).join('\n').replace(/^import .*$/gm,'').replaceAll('export ','')
+  vm.runInNewContext(source,{chrome,crypto,URL,fetch,AbortSignal,Date:{now:()=>batch?.deadline || 0}})
+  const send=(message,sender={url:chrome.runtime.getURL('popup.html')})=>new Promise(resolve=>listener(message,sender,resolve))
+  const page=(product_id,id=7)=>({tab:{id},frameId:0,documentId:product_id,origin:'https://www.tiktok.com',
+    url:'https://www.tiktok.com/view/product/'+product_id})
+  return {send,page,pages,posts,state:()=>batch,timeout:()=>alarm({name:'tk-batch'}),removed}
+}
+
+test('批量任务自动查重、提交并在同一标签页继续，其他标签页保持手动',async()=>{
+  const {send,page,pages,posts,state}=batchFixture()
+  const first=page(samples[0][0]), second=page(samples[1][0])
+  const short='https://vt.tiktok.com/Test/'
+  await send({type:'start',text:[first.url,first.url+'?a=1',short].join('\n')})
+  assert.deepEqual(pages,[first.url])
+  assert.equal((await send({type:'claim',product_id:samples[0][0]},page(samples[0][0],8))).key,undefined)
+  for (const [i,sender] of [first,second].entries()) {
+    const document=fixture(samples[i])
+    const shadow={querySelector:()=>({style:{}})}
+    document.createElement=()=>({style:{},attachShadow:()=>shadow})
+    document.documentElement={append(){}}
+    vm.runInNewContext(load('parser.js')+load('content.js'),{document,location:new URL(sender.url),
+      chrome:{runtime:{sendMessage:m=>send(m,sender)}},window:{addEventListener(){}},setInterval(){}})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(state().index,i+1)
+  }
+  assert.deepEqual(pages,[first.url,short])
+  assert.deepEqual(posts,[samples[0][0]])
+  assert.deepEqual([state().saved,state().skipped,state().status],[1,1,'已完成'])
+})
+
+test('拒绝无效链接，失败和超时继续，迟到或停止后的消息无效',async()=>{
+  const {send,page,pages,state,timeout}=batchFixture()
+  assert.ok((await send({type:'start',text:'https://tiktok.com.example.org/view/product/1'})).error)
+  const text=['1','2','3'].map(id=>page(id).url).join(' ')
+  await send({type:'start',text})
+  assert.ok((await send({type:'start',text})).error)
+  const {key}=await send({type:'claim',product_id:'1'},page('1'))
+  const failure={type:'finish',product_id:'1',key,error:'未找到规格'}
+  await Promise.all([send(failure,page('1')),send(failure,page('1'))])
+  assert.equal(state().index,1)
+  await timeout()
+  assert.equal(state().errors.length,2)
+  assert.equal(pages.length,3)
+  const claim=await send({type:'claim',product_id:'3'},page('3'))
+  await send({type:'stop'})
+  assert.match((await send({type:'check',product_id:'3',key:claim.key},page('3'))).error,/停止/)
+  assert.equal(state().index,2)
+})
+
+test('关闭专用标签页停止队列',async()=>{
+  const {send,page,state,removed}=batchFixture()
+  await send({type:'start',text:page('1').url})
+  await removed(8)
+  assert.equal(state().tab,7)
+  await removed(7)
+  assert.equal(state().tab,null)
 })

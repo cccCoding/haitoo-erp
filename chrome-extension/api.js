@@ -5,6 +5,6 @@ export async function request(session, path, method='GET', body) {
     body:body && JSON.stringify(body)
   })
   const data=await response.json()
-  if (!response.ok) throw Error(typeof data.detail==='string' ? data.detail : 'ERP 拒绝提交，请检查图片和商品数据')
+  if (!response.ok) throw Object.assign(Error(typeof data.detail==='string' ? data.detail : 'ERP 拒绝提交，请检查图片和商品数据'),{authError:[401,403].includes(response.status)})
   return data
 }
