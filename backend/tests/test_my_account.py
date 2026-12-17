@@ -49,6 +49,52 @@ class MyAccountTests(unittest.TestCase):
     def patch_account(self, role, payload):
         return self.client.patch("/me", json=payload, headers={"Authorization": f"Bearer {self.tokens[role]}"})
 
+    def test_only_initial_company_admin_can_create_admins(self):
+        password = "test-password"
+        response = self.client.post("/admin/companies", headers={
+            "Authorization": f"Bearer {self.tokens[Role.SUPER_ADMIN]}",
+        }, json={
+            "name": "第二家公司", "admin_name": "初始管理员",
+            "admin_email": "owner@example.com", "admin_password": password,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        company_id = response.json()["id"]
+
+        def login(email):
+            result = self.client.post("/auth/login", json={"email": email, "password": password})
+            self.assertEqual(result.status_code, 200, result.text)
+            return {"Authorization": "Bearer " + result.json()["access_token"]}
+
+        owner = login("owner@example.com")
+        payload = {
+            "name": "管理员", "user_code": "AD", "email": "second@example.com",
+            "password": password, "role": "company_admin",
+        }
+        for field in ("group_id", "design_group_id"):
+            result = self.client.post("/members", headers=owner, json=payload | {field: 1})
+            self.assertEqual(result.status_code, 400, result.text)
+        result = self.client.post("/members", headers=owner, json=payload)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["company_id"], company_id)
+        self.assertEqual(result.json()["role"], "company_admin")
+        second = login(payload["email"])
+        members = self.client.get("/members", headers=second).json()
+        self.assertEqual({m["email"]: m["is_initial_admin"] for m in members}, {
+            "owner@example.com": True, "second@example.com": False,
+        })
+        third = payload | {"email": "third@example.com", "user_code": "AA"}
+        result = self.client.post("/members", headers=second, json=third)
+        self.assertEqual(result.status_code, 403, result.text)
+        result = self.client.post("/members", headers=second, json=third | {"role": "member"})
+        self.assertEqual(result.status_code, 200, result.text)
+        url = f"/members/{result.json()['id']}"
+        result = self.client.put(url, headers=second, json={"role": "company_admin"})
+        self.assertEqual(result.status_code, 422, result.text)
+        result = self.client.post("/members", headers=owner, json=payload | {
+            "email": "fourth@example.com", "user_code": "AB",
+        })
+        self.assertEqual(result.status_code, 200, result.text)
+
     def test_company_admin_can_update_own_account(self):
         response = self.patch_account(Role.COMPANY_ADMIN, {"name": "新管理员", "user_code": "AD"})
         self.assertEqual(response.status_code, 200, response.text)

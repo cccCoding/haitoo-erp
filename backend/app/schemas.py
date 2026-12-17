@@ -643,7 +643,7 @@ class MemberCreate(BaseModel):
     user_code: str = Field(min_length=2, max_length=2)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
-    role: Literal[Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER] = Role.MEMBER
+    role: Literal[Role.COMPANY_ADMIN, Role.MEMBER, Role.TEAM_LEADER, Role.DESIGNER, Role.DESIGN_LEADER] = Role.MEMBER
     group_id: int | None = Field(default=None, ge=1)
     design_group_id: int | None = Field(default=None, ge=1)
 

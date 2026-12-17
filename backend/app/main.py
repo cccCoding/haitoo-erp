@@ -767,6 +767,13 @@ def delete_operator_group(group_id: int, user: User = Depends(require_roles(Role
     return {"deleted": True, "affected_members": len(members)}
 
 
+def initial_admin_id(db: Session, company_id: int) -> int | None:
+    # 建公司时先创建管理员，后续新增的管理员 ID 更大。停用账号不转移授权。
+    return db.scalar(select(func.min(User.id)).where(
+        User.company_id == company_id, User.role == Role.COMPANY_ADMIN,
+    ))
+
+
 @app.get("/members")
 def list_members(user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Session = Depends(get_db)):
     members = db.scalars(
@@ -775,6 +782,7 @@ def list_members(user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Se
             User.role.in_(CREATIVE_ROLES),
         ).order_by(User.role, User.id.desc())
     ).all()
+    initial_id = initial_admin_id(db, user.company_id)
     member_ids = [member.id for member in members]
     credential_rows = db.scalars(select(UserAIProviderCredential).where(
         UserAIProviderCredential.company_id == user.company_id,
@@ -793,6 +801,7 @@ def list_members(user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Se
     ).all()
     return [
         UserOut.model_validate(member).model_dump() | {
+            "is_initial_admin": member.id == initial_id,
             "grsai_storage_mode": member.grsai_storage_mode,
             "grsai_storage_id": member.grsai_storage_id,
             "ai_provider_credentials": {
@@ -813,6 +822,11 @@ def list_members(user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Se
 def create_member(payload: MemberCreate, user: User = Depends(require_roles(Role.COMPANY_ADMIN)), db: Session = Depends(get_db)):
     from .supply_common import lock_company
     lock_company(db, user.company_id)
+    if payload.role == Role.COMPANY_ADMIN:
+        if user.id != initial_admin_id(db, user.company_id):
+            raise HTTPException(403, "仅公司初始管理员可以新增管理员")
+        if payload.group_id is not None or payload.design_group_id is not None:
+            raise HTTPException(400, "公司管理员不能加入运营组或美工组")
     email = str(payload.email).lower()
     if db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(400, "该邮箱已被使用")
