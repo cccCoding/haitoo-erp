@@ -30,18 +30,18 @@ const notice=ref(''), error=ref(''), warning=ref('')
 const loadError=ref(''), countError=ref('')
 const path=base+'strategies'
 const rows=ref<Strategy[]>([]), editing=ref(false), editId=ref<number|null>(null), name=ref('')
-const generating=ref<number|null>(null), filter=ref<Platform|''>(''), templateFilter=ref<number|null>(null)
+const generating=ref<number|null>(null), filter=ref<Platform>('tiktok'), templateFilter=ref<number|null>(null)
 const platformOf=(row:Strategy)=>row.settings.category!==undefined?'tiktok':'shopee'
 const templateOf=(row:Strategy)=>props.templates.find(t=>t.id===row.settings.template_id)
 const catalogOf=(row:Strategy)=>(platformOf(row)==='tiktok'?props.tiktokCatalogs:props.shopeeCatalogs)
   .find(c=>c.id===row.settings.category_catalog_id)
-const visible=computed(()=>rows.value.filter(row=>(!filter.value||platformOf(row)===filter.value)
+const visible=computed(()=>rows.value.filter(row=>platformOf(row)===filter.value
   && (!templateFilter.value||templateFilter.value===row.settings.template_id)))
 const nameInput=ref<HTMLInputElement>()
 const canGenerate=computed(()=>!!summary.value && form.value.count<=summary.value.available)
 watch([filter,templateFilter],()=>{notice.value=''}, {flush:'sync'})
 function resetFilters(){
-  filter.value=''
+  filter.value='tiktok'
   templateFilter.value=null
 }
 let revision=0, countRevision=0
@@ -158,7 +158,7 @@ function edit(row?:Strategy, copy=false){
   name.value=row?(copy?row.name.slice(0,97)+' 副本':row.name):''
   editId.value=copy?null:row?.id??null
   select(row?templateOf(row)?.id??null:templateFilter.value??props.initialTemplate,
-    row?platformOf(row):filter.value||'tiktok',row)
+    row?platformOf(row):filter.value,row)
   void nextTick(()=>nameInput.value?.focus())
   if(row&&!templateId.value)error.value='产品模板已失效，请重新选择。'
 }
@@ -213,7 +213,8 @@ async function save(download=false){
     const {data}=editId.value?await props.api.put<Strategy>(path+'/'+editId.value,body,config)
       :await props.api.post<Strategy>(path,body,config)
     rows.value=[data,...rows.value.filter(r=>r.id!==data.id)]
-    if(!visible.value.some(row=>row.id===data.id))resetFilters()
+    filter.value=platformOf(data)
+    if(!visible.value.some(row=>row.id===data.id))templateFilter.value=null
     back()
     notice.value='策略已保存。'
     if(download){
@@ -261,8 +262,8 @@ async function generate(row:Strategy, saved=false){
       <div v-if="!editing" class="body">
         <div v-if="rows.length" class="filters">
           <div class="switch" role="group" aria-label="筛选平台">
-            <button v-for="p in (['','tiktok','shopee'] as const)" :key="p" :aria-pressed="filter===p"
-              @click="filter=p">{{p==='tiktok'?'TikTok':p?'Shopee':'全部平台'}}</button>
+            <button v-for="p in (['tiktok','shopee'] as const)" :key="p" :aria-pressed="filter===p"
+              @click="filter=p">{{p==='tiktok'?'TikTok':'Shopee'}}</button>
           </div>
           <TemplateSelect v-model="templateFilter" :templates="templates" all-label="全部模板" aria-label="筛选产品模板"/>
           <button class="secondary" :disabled="busy" @click="edit()">＋ 新增策略</button>
@@ -308,7 +309,7 @@ async function generate(row:Strategy, saved=false){
           <div>每批抽取数量
             <div class="counts">
               <input v-model.number="form.count" :disabled="busy" aria-label="每批抽取数量" type="number" min="1" max="100"/>
-              <button v-for="n in [10,20,50,100]" :key="n" :disabled="busy" :aria-pressed="form.count===n"
+              <button v-for="n in [20,50,100]" :key="n" :disabled="busy" :aria-pressed="form.count===n"
                 @click="form.count=n">{{n}}</button>
             </div>
           </div>

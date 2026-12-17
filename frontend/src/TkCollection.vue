@@ -385,11 +385,19 @@ async function copy(){
         </div>
       </template>
       <div v-else-if="progress" class="progress" role="status">
-        <h2>正在设置产品模板</h2>
-        <progress :value="progressValue" :max="progress.total"></progress>
-        <p>已处理 {{progress.done}} / {{progress.total}} 件 · {{Math.floor(100*progressValue/progress.total)}}%</p>
+        <div class="progress-heading">
+          <h2>正在设置产品模板</h2>
+          <strong>{{Math.floor(100*progressValue/progress.total)}}%</strong>
+        </div>
+        <progress aria-label="商品处理进度" :value="progressValue" :max="progress.total"></progress>
+        <p>已处理 {{progress.done}} / {{progress.total}} 件</p>
         <p v-if="progress.imageTotal">图片转存 {{progress.images}} / {{progress.imageTotal}} 张（已加载商品）</p>
-        <p>请保持当前页面打开</p>
+        <div class="keep-open">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v5m0 3h.01"/>
+          </svg>
+          <div><strong>请保持当前页面打开</strong>刷新或关闭页面会中断处理。</div>
+        </div>
       </div>
       <template v-else-if="batch.length">
         <h2>{{labels[operation]}}</h2>
@@ -419,8 +427,18 @@ async function copy(){
 </template>
 
 <style scoped>
-.progress{text-align:center}
-.progress progress{width:100%;accent-color:var(--erp-primary)}
+.progress{font-variant-numeric:tabular-nums}
+.progress-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.progress-heading h2{font-size:18px;margin:0}
+.progress-heading strong{font-size:20px;color:var(--erp-primary)}
+.progress progress{display:block;width:100%;height:9px;margin:16px 0 12px;appearance:none;border:0;border-radius:9px;overflow:hidden;background:var(--erp-fill)}
+.progress progress::-webkit-progress-bar{background:var(--erp-fill)}
+.progress progress::-webkit-progress-value{background:var(--erp-primary);border-radius:9px}
+.progress progress::-moz-progress-bar{background:var(--erp-primary)}
+.progress p{margin:5px 0;line-height:1.5}
+.keep-open{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;margin-top:18px;border:1px solid #f4ca78;border-radius:10px;background:#fff7e4;color:#854609;line-height:1.55}
+.keep-open svg{flex:none;width:21px;height:21px;margin-top:1px;color:#b45309}
+.keep-open strong{display:block;font-size:16px;color:#863504;margin-bottom:2px}
 .modal-card>p.err{max-height:35vh;overflow:auto;white-space:pre-line}
 .image-group table{min-width:0;width:100%}
 .image-group .zoom img[alt="尺码图"]{object-fit:contain}
