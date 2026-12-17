@@ -271,8 +271,28 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.http.get('/tk-collection/items?status=all&template_id=2',
                                       headers=self.headers[2]).json()['total'], 4)
 
+    def test_legacy_gallery_trim_on_convert(self):
+        body = self.body(count=10, n=12)
+        body['gallery'].insert(1, body['gallery'][0])
+        item = self.capture(body)
+        self.assertEqual((item['gallery'], item['sku']), (9, 12))
+        with self.db() as db:
+            extra = TkPicture(item_id=item['id'], kind='gallery', label='', position=9,
+                              source_url='https://img.ibyteimg.com/extra')
+            db.add(extra)
+            db.flush()
+            extra_id = extra.id
+            db.commit()
+        row = self.http.get('/tk-collection/items', headers=self.headers[3]).json()['items'][0]
+        self.assertEqual([p['url'] for p in row['gallery']], [p['url'] for p in body['gallery'][1:10]])
+        draft = self.convert(item['id'])[0]['draft_id']
+        with self.db() as db:
+            self.assertIsNone(db.get(TkPicture, extra_id).position)
+            self.assertEqual(len(db.get(ProductDraft, draft).image_urls), 9)
+            self.assertEqual(len(db.get(ProductDraft, draft).sku_items), 12)
+
     def test_large_batch_and_edit(self):
-        item=self.capture(self.body('1736936765741171827',count=10,n=25))
+        item=self.capture(dict(self.body('1736936765741171827',count=10,n=25),title='short'))
         other=self.capture(self.body('1737091471569093747',count=9,n=7))
         bad,ok=self.convert(item['id'],other['id'])
         self.assertIn('error',bad)
@@ -284,12 +304,13 @@ class CollectionTests(unittest.TestCase):
                   gallery=[p['id'] for p in reversed(row['gallery'][1:])])
         self.assertEqual(self.http.patch(url,headers=self.headers[3],json=edit).status_code,200)
         self.assertEqual(self.http.patch(url,headers=self.headers[3],json=edit).status_code,409)
+        self.download.reset_mock()
         draft=self.move(item['id'], version=3)[0]['draft_id']
         with self.db() as db:
             self.assertEqual(len(db.get(ProductDraft,draft).sku_items),25)
             self.assertEqual(db.get(ProductDraft,draft).image_urls[0],
                              self.http.get(url,headers=self.headers[3]).json()['gallery'][0]['url'])
-            self.assertNotIn(row['gallery'][0]['url'], [c.args[0] for c in self.download.await_args_list[15:]])
+            self.assertNotIn(row['gallery'][0]['url'], [c.args[0] for c in self.download.await_args_list])
 
     def test_image_workflow_and_dispatch(self):
         item = self.capture(self.body())

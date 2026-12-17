@@ -107,9 +107,28 @@ const timer=window.setInterval(async()=>{
   }finally{polling=false}
 },3000)
 onUnmounted(()=>{revision++;window.clearInterval(timer)})
-function move(pics:Photo[],index:number,step:number){
-  const [pic]=pics.splice(index,1)
-  pics.splice(index+step,0,pic)
+type Group = typeof groups[number]
+const drag=ref<{group:Group,id:number,target?:number}>()
+function startDrag(event:DragEvent,group:Group,id:number){
+  if(readOnly.value || busy.value || !event.dataTransfer)return event.preventDefault()
+  event.dataTransfer.effectAllowed='move'
+  event.dataTransfer.setData('application/x-tk-picture',String(id))
+  drag.value={group,id}
+}
+function dragOver(event:DragEvent,group:Group,id:number){
+  if(drag.value?.group!==group || readOnly.value || busy.value)return
+  event.preventDefault()
+  drag.value.target=id
+}
+function dropPhoto(group:Group,index:number){
+  const source=drag.value
+  drag.value=undefined
+  if(!detail.value || source?.group!==group || readOnly.value || busy.value)return
+  const pics=detail.value[group]
+  const from=pics.findIndex(pic=>pic.id===source.id)
+  if(from<0 || from===index)return
+  const [pic]=pics.splice(from,1)
+  pics.splice(index,0,pic)
 }
 function save(){
   const it=detail.value!
@@ -214,7 +233,7 @@ async function copy(){
         <td><input type="checkbox" :aria-label="'选择 '+it.product_id" v-model="selected" :value="it.id" :disabled="busy||it.moving"></td>
         <td><div class="product"><button v-if="it.gallery[0]" class="zoom" type="button" aria-label="查看商品主图" @click="emit('preview',it.gallery[0].url,it.title)"><span v-if="broken.has(it.gallery[0].url)" class="err">图失效</span><img v-else referrerpolicy="no-referrer" @error="broken.add(it.gallery[0].url)" :src="it.gallery[0].url" alt="" loading="lazy"></button><div><button class="link title" :title="it.title" @click="run(()=>open(it.id))">{{it.title}}</button>
           <a :href="it.url" target="_blank" rel="noreferrer">{{it.product_id}} ↗</a></div></div></td>
-        <td>{{it.gallery.length}} / {{it.sku.length}}<small v-if="it.gallery.length>9">需精简展示图</small></td>
+        <td>{{it.gallery.length}} / {{it.sku.length}}</td>
         <td>{{it.owner}}</td><td>{{new Date(it.created_at).toLocaleString()}}</td>
         <td class="template-name">{{it.template_id?templateName(it.template_id):'—'}}</td>
         <td><span :class="{done:it.draft_id,err:it.move_error}">{{statusText(it)}}</span><small v-if="it.move_error" class="err move-error">{{it.move_error}}</small></td>
@@ -257,19 +276,23 @@ async function copy(){
           <section v-for="key in groups" :key="key" class="image-group">
             <div class="row">
               <h3>{{key==='gallery'?'展示图':'SKU 图'}} · {{detail[key].length}} 张</h3>
-              <span v-if="key==='gallery'&&!readOnly" :class="{err:detail.gallery.length>9}">生成草稿时最多保留 9 张</span>
+              <span v-if="!readOnly && detail[key].length>1">拖动图片调整顺序</span>
             </div>
             <div class="photos" :class="{editable:!readOnly}">
               <div v-for="(pic,index) in detail[key]" :key="pic.id">
-                <button type="button" class="zoom" title="查看大图" @click="emit('preview',pic.url,pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1))">
+                <button type="button" class="zoom" title="查看大图"
+                  :draggable="!readOnly && !busy && detail[key].length>1"
+                  :class="{dragging:drag?.id===pic.id, target:drag?.target===pic.id && drag.id!==pic.id}"
+                  @dragstart="startDrag($event,key,pic.id)" @dragend="drag=undefined"
+                  @dragover="dragOver($event,key,pic.id)" @dragleave="drag && (drag.target=undefined)"
+                  @drop.prevent="dropPhoto(key,index)"
+                  @click="emit('preview',pic.url,pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1))">
                   <span v-if="broken.has(pic.url)" class="err">图片无法加载</span>
-                  <img v-else referrerpolicy="no-referrer" @error="broken.add(pic.url)" :src="pic.url" :alt="pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1)">
+                  <img v-else draggable="false" referrerpolicy="no-referrer" @error="broken.add(pic.url)" :src="pic.url" :alt="pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1)">
                   <span v-if="key==='gallery'&&!index" class="cover-label">主图</span>
                 </button>
                 <small>{{pic.label||index+1}}</small>
                 <div v-if="!readOnly" class="row">
-                  <button class="link" :disabled="!index||busy" @click="move(detail[key],index,-1)">前移</button>
-                  <button class="link" :disabled="index===detail[key].length-1||busy" @click="move(detail[key],index,1)">后移</button>
                   <button class="link" :disabled="detail[key].length===1||busy" @click="detail[key].splice(index,1)">移除</button>
                 </div>
               </div>
@@ -354,6 +377,10 @@ summary{cursor:pointer;color:#2262be}
 .photos.editable{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}
 .tk .zoom{display:block;position:relative;margin:0;padding:0;border:0;cursor:zoom-in;border-radius:8px;background:#f5f7fb;overflow:hidden}
 .photos .zoom{width:100%}
+.photos .zoom[draggable=true]{cursor:grab;user-select:none}
+.photos .zoom>*{pointer-events:none}
+.photos .zoom.dragging{opacity:.45}
+.photos .zoom.target{outline:3px solid var(--erp-primary)}
 .product .zoom{flex:none;line-height:0}.zoom .err{display:grid;place-items:center;min-height:62px;min-width:62px;line-height:1.5;font-size:12px}
 .tk .zoom:hover{outline:2px solid var(--erp-primary)}
 .photos img{display:block;width:100%;aspect-ratio:1;object-fit:contain}

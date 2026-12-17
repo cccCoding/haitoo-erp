@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, PositiveInt, field_validator
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ ROLES = (Role.COMPANY_ADMIN, Role.MEMBER, Role.TEAM_LEADER)
 PID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,31}$")]
 # 真实商品 ID 仅含数字。已删除的采集项用独立前缀保留草稿来源关联，释放原商品 ID。
 DELETED_PREFIX = "deleted:"
+MAX_GALLERY = 9
 
 
 def enabled(db, user, lock=False):
@@ -167,6 +168,8 @@ def capture(body: Capture, db: DB, user: Plugin):
             if pic.url not in seen:
                 pictures.append(TkPicture(source_url=pic.url, kind=kind, position=len(seen), label=pic.label))
                 seen.add(pic.url)
+                if kind == "gallery" and len(seen) == MAX_GALLERY:
+                    break
     ensure(db, user, True)
     prior = duplicate(db, user, body.product_id, True)
     if prior["exists"]:
@@ -224,6 +227,8 @@ def views(db, items):
             completed=0, gallery=[], sku=[])
     for pic, image in images(db, items[0].company_id, list(result)):
         row = result[pic.item_id]
+        if pic.kind == "gallery" and pic.position >= MAX_GALLERY:
+            continue
         row["completed"] += int(image is not None)
         row[pic.kind].append(dict(id=pic.id, url=image.url if image else pic.source_url, label=pic.label))
     return list(result.values())
@@ -300,6 +305,8 @@ def edit(item_id: int, body: Edit, db: DB, user: Operator):
         allowed = {p.id: p for p, _ in current if p.kind == kind}
         if len(set(ids)) != len(ids) or not set(ids) <= allowed.keys():
             raise HTTPException(400, "图片重复或不属于该分组")
+        if kind == "gallery":
+            ids = ids[:MAX_GALLERY]
         for pic in allowed.values():
             pic.position = ids.index(pic.id) if pic.id in ids else None
     item.move_error = None
@@ -372,8 +379,8 @@ def validate_move(item, gallery_count, sku_count):
         raise HTTPException(400, "请先设置产品模板")
     if not 25 <= len(item.title) <= 255:
         raise HTTPException(400, "请将标题调整至 25–255 字符")
-    if not sku_count or not 1 <= gallery_count <= 9:
-        raise HTTPException(400, "请保留 1–9 张展示图及至少一张 SKU 图")
+    if not sku_count or not 1 <= gallery_count <= MAX_GALLERY:
+        raise HTTPException(400, f"请保留 1–{MAX_GALLERY} 张展示图及至少一张 SKU 图")
 
 
 @router.post("/tk-collection/convert", status_code=202)
@@ -383,10 +390,12 @@ def convert(body: Batch, db: DB, user: Operator):
     rows = {i.id: i for i in db.scalars(scoped(user).where(TkItem.id.in_(ids)).with_for_update())}
     groups = {key: {"gallery": 0, "sku": 0} for key in rows}
     sizes = select(TkPicture.item_id, TkPicture.kind, func.count()).where(
-        TkPicture.item_id.in_(rows.keys()), TkPicture.position.is_not(None)
+        TkPicture.item_id.in_(rows.keys()), TkPicture.position.is_not(None),
+        or_(TkPicture.kind != "gallery", TkPicture.position < MAX_GALLERY)
     ).group_by(TkPicture.item_id, TkPicture.kind)
     for item_id, kind, count in db.execute(sizes):
         groups[item_id][kind] = count
+    trim_ids = []
     results = []
     for selection in body.items:
         item = rows.get(selection.id)
@@ -394,6 +403,7 @@ def convert(body: Batch, db: DB, user: Operator):
             if not item or item.version != selection.version or item.draft_id or item.move_by:
                 raise HTTPException(409, "记录不可用、已变更或已提交，请刷新")
             validate_move(item, groups[item.id]["gallery"], groups[item.id]["sku"])
+            trim_ids.append(item.id)
             item.move_by = user.id
             item.move_due = datetime.utcnow()
             item.move_error = None
@@ -401,5 +411,10 @@ def convert(body: Batch, db: DB, user: Operator):
             results.append({"id": item.id, "queued": True})
         except HTTPException as exc:
             results.append({"id": selection.id, "error": exc.detail})
+    # 旧采集项可能未经编辑就直接移入，沿用编辑时的移除方式。
+    if trim_ids:
+        db.execute(update(TkPicture).where(
+            TkPicture.item_id.in_(trim_ids), TkPicture.kind == "gallery", TkPicture.position >= MAX_GALLERY
+        ).values(position=None))
     db.commit()
     return {"items": results}
