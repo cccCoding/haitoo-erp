@@ -158,7 +158,7 @@ def _raise_for_provider_error(provider: str, response: httpx.Response) -> None:
         raise ProviderError(f"{provider} 调用失败：{response.status_code} {response.text[:300]}")
 
 
-GRSAI_PROVIDER_KEYS = {"grsai", "grsai-gpt-image-2"}
+GRSAI_PROVIDER_KEYS = {"grsai", "grsai-gpt-image-2", "grsai-nano-banana-3"}
 PROVIDERS: dict[str, GrsaiProvider] = {key: GrsaiProvider() for key in GRSAI_PROVIDER_KEYS}
 
 

@@ -181,8 +181,8 @@ class DirectStorageTests(TestCase):
         self.settings.grsai_direct_storage_enabled=False
         self.assertEqual(self.task()[1]["mode"],"legacy")
 
-    def test_both_models_send_headers(self):
-        for model in ("nano-banana-fast","gpt-image-2"):
+    def test_grsai_models_send_headers(self):
+        for model in ("nano-banana-fast", "gpt-image-2", "nano-banana-3"):
             request=GenerationRequest(model,"prompt","https://images.example/a",[],"1:1","1K",1,1,"idempotent","oss","pending/task")
             client=AsyncMock()
             client.post.return_value=httpx.Response(200,request=httpx.Request("POST","https://grsai.example"),json={"id":"generated"})

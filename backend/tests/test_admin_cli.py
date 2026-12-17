@@ -14,7 +14,7 @@ from app.admin_cli import (
     validate_password,
 )
 from app.database import Base
-from app.models import Company, Role, User
+from app.models import AIProviderSetting, Company, Role, User
 from app.main import initialize_system_defaults
 from app.security import create_access_token, current_user, verify_password
 
@@ -42,6 +42,25 @@ class AdminCLITests(unittest.TestCase):
 
             self.assertEqual(len(db.scalars(select(Company)).all()), 0)
             self.assertEqual(len(db.scalars(select(User)).all()), 0)
+            self.assertTrue(db.get(AIProviderSetting, "grsai").is_default)
+            self.assertFalse(db.get(AIProviderSetting, "grsai-nano-banana-3").is_default)
+
+    def test_nano_banana_3_preserves_existing_default_and_admin_changes(self) -> None:
+        with Session(self.engine, autoflush=False) as db:
+            db.add(AIProviderSetting(provider="grsai-gpt-image-2", display_name="GPT Image 2",
+                                     model="gpt-image-2", is_default=True))
+            db.commit()
+            initialize_system_defaults(db)
+            setting = db.get(AIProviderSetting, "grsai-nano-banana-3")
+            self.assertTrue(setting.enabled)
+            self.assertFalse(setting.is_default)
+            self.assertEqual(setting.credential_provider, "grsai")
+            setting.enabled = False
+            db.commit()
+            initialize_system_defaults(db)
+            self.assertFalse(setting.enabled)
+            defaults = db.scalars(select(AIProviderSetting.provider).where(AIProviderSetting.is_default)).all()
+            self.assertEqual(defaults, ["grsai-gpt-image-2"])
 
     def test_create_never_promotes_an_existing_user(self) -> None:
         with Session(self.engine) as db:

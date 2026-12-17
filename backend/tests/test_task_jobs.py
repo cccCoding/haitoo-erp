@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main, task_jobs
-from app.ai_providers import GrsaiProvider, ProviderError, ProviderTaskTerminalError
+from app.ai_providers import GrsaiProvider, ProviderError, ProviderTaskTerminalError, poll_async_generation, submit_async_generation
 from app.config import Settings
 from app.database import Base
 from app.credentials import encrypt_secret
@@ -171,7 +171,8 @@ class TaskJobTests(unittest.TestCase):
             preset = main.create_user_template_prompt(UserTemplatePromptCreate(
                 template_id=1, stage="second", name="街拍", content="街拍效果",
             ), user=user, db=db)
-            response = main.create_task(PodTaskCreate(**payload, second_stage={
+            main.initialize_system_defaults(db)
+            response = main.create_task(PodTaskCreate(**payload, provider="grsai-nano-banana-3", second_stage={
                 "prompt": f"  {preset['content']}  ", "model_image_id": model.id, "background_image_id": background.id,
                 "pose_image_id": pose.id,
             }), user=user, db=db)
@@ -196,6 +197,8 @@ class TaskJobTests(unittest.TestCase):
                 task.status = TaskStatus.FAILED
                 db.commit()
                 retried = main.retry_task(task.id, user=user, db=db)
+                self.assertEqual(retried["provider"], "grsai-nano-banana-3")
+                self.assertEqual(retried["provider_model"], "nano-banana-3")
                 self.assertEqual(retried["parameters"]["second_stage"], snapshot)
                 self.assertEqual(retried["parameters"]["style_id"], response["material_style"]["id"])
 
@@ -464,6 +467,36 @@ class TaskJobTests(unittest.TestCase):
         self.assertIsNone(hidden["parameters"]["creative_requirement"])
         self.assertEqual(visible["parameters"]["creative_requirement"], "private prompt")
 
+    def test_nano_banana_3_async_print_task(self) -> None:
+        provider = "grsai-nano-banana-3"
+        with self.session_factory() as db, patch.object(main, "registered_image_url", return_value=True):
+            main.initialize_system_defaults(db)
+            user = db.get(User, 1)
+            options = main.list_available_ai_providers(user=user, db=db)
+            self.assertTrue(next(row for row in options if row["provider"] == provider)["credential_configured"])
+            payload = PodTaskCreate(template_id=1, white_image_id=1, provider=provider, ratio="1:1",
+                                    creative_requirement="贴合", print_urls=["https://img.example/creative/1.png"])
+            item = main.create_task(payload, user=user, db=db)["items"][0]
+            task = db.get(PodTask, item["id"])
+            view = main.serialize_task_view(task, user.name, "M05L", user, include_details=True)
+            self.assertEqual(view["provider"], "grsai")
+            self.assertEqual(view["provider_key"], provider)
+            key = task_jobs._task_api_key(db, task)
+            self.assertEqual(key, "member-key")
+            request = task_jobs._request_for(task, db.get(ProductTemplate, 1))
+        client = AsyncMock()
+        client.post.return_value = httpx.Response(200, json={"id": "job"})
+        with patch("app.ai_providers.httpx.AsyncClient") as factory:
+            factory.return_value.__aenter__.return_value = client
+            result, _, _ = asyncio.run(submit_async_generation(provider, request, key))
+        body = client.post.call_args.kwargs["json"]
+        self.assertEqual(body["model"], "nano-banana-3")
+        self.assertEqual(body["images"], [request.template_url, *payload.print_urls])
+        self.assertEqual((body["aspectRatio"], body["imageSize"], body["replyType"]), ("1:1", "1K", "async"))
+        url = "https://img.example/result.png"
+        client.get.return_value = httpx.Response(200, json={"status": "succeeded", "results": [{"url": url}]})
+        self.assertEqual(asyncio.run(poll_async_generation(provider, result["id"], key, client=client)), [url])
+
     def test_gpt_image_2_print_task_uses_shared_credential_and_1k_square(self) -> None:
         payload = PodTaskCreate(
             template_id=1, white_image_id=1, provider="grsai-gpt-image-2", quality="2K", ratio="3:4", creative_requirement="test",
@@ -506,7 +539,9 @@ class TaskJobTests(unittest.TestCase):
     def test_single_and_batch_draft_image_tasks_use_1k_and_model_ratio(self) -> None:
         from app.schemas import BatchCarouselTaskCreate
 
-        for provider in ("grsai", "grsai-gpt-image-2"):
+        with self.session_factory() as db:
+            main.initialize_system_defaults(db)
+        for provider in ("grsai", "grsai-gpt-image-2", "grsai-nano-banana-3"):
             for task_type in ("carousel", "main_image"):
                 for batch in (False, True):
                     with self.subTest(provider=provider, task_type=task_type, batch=batch), self.session_factory() as db:
@@ -546,6 +581,8 @@ class TaskJobTests(unittest.TestCase):
                         )
                         asyncio.run(GrsaiProvider().submit(request, "test-key", Settings(grsai_base_url="https://grsai.example"), client))
                         payload = client.post.call_args.kwargs["json"]
+                        if provider == "grsai-nano-banana-3":
+                            self.assertEqual(payload["model"], "nano-banana-3")
                         if provider == "grsai-gpt-image-2":
                             self.assertEqual(payload["aspectRatio"], "1024x1024")
                             self.assertEqual(payload["quality"], "auto")

@@ -43,7 +43,7 @@ from .schemas import AdminMatrixUpdate, AdminCompanyCreate, AdminPasswordUpdate,
 from .security import (create_access_token, current_internal_user as current_user, current_creative_user as creative_user,
                        current_user as authenticated_user, hash_password, require_roles,
                        validate_supply_user_access, verify_password)
-from .ai_providers import ProviderError, generate_draft_title, provider_supports_user_credentials
+from .ai_providers import GRSAI_PROVIDER_KEYS, ProviderError, generate_draft_title, provider_supports_user_credentials
 from .credentials import decrypt_secret, encrypt_secret
 from .creative_resource_sizes import read_white_image_sizes
 from .image_files import (InvalidImageUploadError, by_url, create_material, file_ticket, finish_upload, ingest_url, prepare_upload, resolve_export_images, ticket_file)
@@ -69,11 +69,11 @@ _miaoshou_last_request_started_at: dict[str, float] = {}
 
 def initialize_system_defaults(db: Session) -> None:
     """幂等补齐平台运行所需配置，不创建任何公司或用户。"""
-    # 印花贴合默认使用 Nano Banana Fast；两个模型共享 Grsai 员工密钥。
+    # 仅在没有默认模型时将新建的 Nano Banana Fast 设为默认。
     grsai_setting = db.get(AIProviderSetting, "grsai")
     if not grsai_setting:
-        db.execute(update(AIProviderSetting).where(AIProviderSetting.is_default.is_(True)).values(is_default=False))
-        db.add(AIProviderSetting(provider="grsai", display_name="Grsai · Nano Banana Fast", model="nano-banana-fast", credential_provider="grsai", enabled=True, is_default=True))
+        existing_default = db.scalar(select(AIProviderSetting.provider).where(AIProviderSetting.is_default.is_(True)))
+        db.add(AIProviderSetting(provider="grsai", display_name="Grsai · Nano Banana Fast", model="nano-banana-fast", credential_provider="grsai", enabled=True, is_default=existing_default is None))
     elif grsai_setting.display_name == "Nano Banana Fast":
         grsai_setting.display_name = "Grsai · Nano Banana Fast"
     grsai_setting = db.get(AIProviderSetting, "grsai")
@@ -81,6 +81,11 @@ def initialize_system_defaults(db: Session) -> None:
         grsai_setting.credential_provider = "grsai"
     if not db.get(AIProviderSetting, "grsai-gpt-image-2"):
         db.add(AIProviderSetting(provider="grsai-gpt-image-2", display_name="Grsai · GPT Image 2", model="gpt-image-2", credential_provider="grsai", enabled=True, is_default=False))
+    if not db.get(AIProviderSetting, "grsai-nano-banana-3"):
+        db.add(AIProviderSetting(
+            provider="grsai-nano-banana-3", display_name="Grsai · Nano Banana 3",
+            model="nano-banana-3", credential_provider="grsai", enabled=True, is_default=False,
+        ))
     if not db.get(TaskQueueSetting, 1):
         db.add(TaskQueueSetting(id=1, submit_interval_ms=1000, result_interval_ms=5000))
     # 类目库全部由公司管理员上传创建；清理早期版本自动生成的全局默认类目库。
@@ -2216,7 +2221,7 @@ def serialize_task_view(task: PodTask, creator_name: str, template_name: str, vi
     result = serialize_record(task, columns=columns) | {
         "result_images": candidate_views(task, preview_only=not include_details),
         # 配置键用于区分 Grsai 的模型，不应暴露为面向运营人员的平台名称。
-        "provider": "grsai" if task.provider in {"grsai", "grsai-gpt-image-2"} else task.provider,
+        "provider": "grsai" if task.provider in GRSAI_PROVIDER_KEYS else task.provider,
         "provider_key": task.provider,
         "parameters": parameters,
         "result_urls": result_urls if include_details else result_urls[:1],
