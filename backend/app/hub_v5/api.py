@@ -1020,6 +1020,11 @@ def store_order_statuses(identity: int, actor=Depends(matrix_user), db=Depends(g
     return {"statuses": orders.order_statuses(db, actor, identity)}
 
 
+@router.get("/orders/analysis")
+def matrix_order_analysis(start: date, end: date, actor=Depends(matrix_user), db=Depends(get_db)):
+    return orders.order_analysis(db, actor, start, end)
+
+
 @router.get("/environments/{identity}/orders/trend")
 def store_order_trend(identity: int, start: date | None = None, end: date | None = None,
                       include_summary: bool = True, actor=Depends(matrix_user), db=Depends(get_db)):

@@ -394,6 +394,28 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual(bounds(today, db.scalar(select(MatrixSettlementSync))),
                              [{'start': '2026-11-18', 'end': '2026-11-24'}])
 
+    def test_matrix_order_analysis(self):
+        other = self.sync(2, [{'container_code':'second','name':'第二店','site':'MY'}])[0]
+        data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+                '100,25/11/2026 00:00:00,A,7,已完成\n'
+                '101,25/11/2026 10:00:00,B,3,已取消\n').encode()
+        for identity in (self.env, other):
+            response = self.request('POST', f'/hub-v5/environments/{identity}/orders/import', files={'file':('orders.csv', data)})
+            self.assertEqual(response.status_code, 200, response.text)
+        path = '/hub-v5/orders/analysis'
+        params = {'start':'2026-11-25', 'end':'2026-11-26'}
+        result = self.request('GET', path, params=params).json()
+        self.assertEqual(result['dates'], list(params.values()))
+        self.assertEqual({row['id'] for row in result['shops']}, {self.env, other})
+        for row in result['shops']:
+            self.assertIsNone(row['covered_through'])
+            self.assertEqual(row['daily'], {'2026-11-25': {'orders':2, 'effective':1, 'sales':10,
+                                                         'valid_sales':7, 'missing_items':0}})
+        local = self.client.get(path, params=params, headers={'Authorization':f'Bearer {self.tokens[1]}',
+                                                            'X-Matrix-Install-UUID':str(UUID(int=1))})
+        self.assertEqual([row['id'] for row in local.json()['shops']], [self.env])
+        self.assertEqual(self.request('GET', path, params={**params, 'end':'2026-11-24'}).status_code, 422)
+
     def test_order_trend_distinguishes_zero_from_unknown(self):
         path = f'/hub-v5/environments/{self.env}/orders'
         header = 'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
@@ -434,6 +456,8 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         saved = self.ar('POST', f'/agent/items/{item}/orders/report', data=creds, files={'file': ('orders.csv', report)})
         self.assertEqual(saved.status_code, 200, saved.text)
         daily = daily_counts()
+        analysis = self.request("GET", "/hub-v5/orders/analysis", params={"start":"2026-12-04", "end":"2026-12-06"}).json()
+        self.assertEqual(analysis["shops"][0]["covered_through"], "2026-12-05")
         self.assertEqual(daily['2026-11-30'], 0)
         self.assertEqual([daily[f'2026-12-{day:02d}'] for day in range(1, 7)], [1, 0, 0, 1, 0, None])
         with patch.object(s, 'utcnow', return_value=datetime(2026, 12, 5, 18)):

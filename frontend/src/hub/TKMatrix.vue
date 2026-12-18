@@ -14,6 +14,7 @@ import AgentConnectionBanner from './AgentConnectionBanner.vue'
 import MatrixDevices from './MatrixDevices.vue'
 import MatrixRunViewer from './MatrixRunViewer.vue'
 import FlashSalesPanel from './FlashSalesPanel.vue'
+import MatrixOrderAnalysis from './MatrixOrderAnalysis.vue'
 import MatrixOrderTrend from './MatrixOrderTrend.vue'
 import MatrixOrdersPanel from './MatrixOrdersPanel.vue'
 import MatrixShopProductsPanel from './MatrixShopProductsPanel.vue'
@@ -47,7 +48,7 @@ api.interceptors.response.use(response=>{
 })
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
-const tab=computed(()=>route.query[tabQueryKey.value]==='automation'?'automation':'environments')
+const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
 const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
 type ShopTab=(typeof detailTabs)[number]['id']
 type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}
@@ -589,6 +590,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
     <template #navigation>
       <nav class="mx-tabs" role="tablist" aria-label="矩阵页面">
         <button role="tab" :aria-selected="tab==='environments'" :class="{active:tab==='environments'}" @click="setTab('environments')">环境列表 <b>{{total}}</b></button>
+        <button v-if="!readOnly" role="tab" :aria-selected="tab==='order-analysis'" :class="{active:tab==='order-analysis'}" @click="setTab('order-analysis')">订单分析</button>
         <button role="tab" :aria-selected="tab==='automation'" :class="{active:tab==='automation'}" @click="setTab('automation')">自动运营</button>
       </nav>
     </template>
@@ -723,6 +725,10 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
     </div>
     <footer class="mx-pagination"><span>共 {{total}} 个环境<template v-if="environmentSort.direction&&pages>1"> · 当前页已排序</template></span><label>每页 <select v-model.number="size" @change="page=1;loadRows()"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label><button :disabled="page<=1||loading" @click="page--;loadRows()">上一页</button><span>{{page}} / {{pages}}</span><button :disabled="page>=pages||loading" @click="page++;loadRows()">下一页</button></footer>
   </section>
+  <template v-if="tab==='order-analysis'">
+    <MatrixOrderAnalysis v-if="localDevice" :key="localIdentity" :api="api" :token="token" @unauthorized="emit('unauthorized')"/>
+    <div v-else class="mx-access-state">连接本机设备后可查看店铺订单分析</div>
+  </template>
   <div v-if="tab==='automation'" class="mx-automation">
     <section class="mx-panel mx-auto-panel"><div class="mx-summary mx-operation-heading"><h2>操作方案 <small>{{operations.length}}</small></h2><a v-if="!readOnly" class="mx-strategy-link" href="/supply?tab=strategies">管理货盘策略 ↗</a><button class="primary" :disabled="readOnly||busy||!config.enabled||(!access.collect_enabled&&!access.listing_enabled)" @click="editOperation()">＋ 新建方案</button></div><p class="mx-panel-description">配置操作与货盘策略，供运营计划复用。</p>
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-operation-table"><thead><tr><th>方案名称</th><th>执行操作</th><th>MY 货盘策略</th><th>关联计划</th><th>操作</th></tr></thead><tbody><tr v-for="o in operations" :key="o.id"><td><b :title="o.name">{{o.name}}</b></td><td>{{taskNames(o.tasks)}}</td><td><template v-if="o.tasks.includes('listing.catalog')"><div v-for="profile in listingProfiles.filter(p=>o.strategies[p.key])" :key="profile.key">{{shopTypeLabel(profile.shopType)}} · {{strategyName(profile.key,o.strategies[profile.key])}}</div></template><span v-else>—</span></td><td>{{o.plans.length}} 个</td><td><button class="mx-text-button" :aria-label="`编辑操作方案 ${o.name}`" @click="editOperation(o)">{{readOnly?'查看':'编辑'}}</button></td></tr><tr v-if="!operations.length"><td colspan="5" class="mx-list-empty">暂无操作方案，点击右上角新建。</td></tr></tbody></table></div>
@@ -731,7 +737,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-plan-table"><thead><tr><th>计划 / 设备</th><th>操作方案</th><th>店铺</th><th>执行时间（UTC+8）</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in plans" :key="p.id"><td><b :title="p.name">{{p.name}}</b><small :title="devices.find(d=>d.id===p.agent_id)?.name">{{devices.find(d=>d.id===p.agent_id)?.name||'设备不可用'}}</small></td><td><span :title="p.operation_name">{{p.operation_name}}</span></td><td>{{p.environment_ids.length}} 个</td><td>每日 {{p.times.join('、')}}<small>{{p.next_fire_at?`下次 ${timeText(p.next_fire_at)}`:'定时已暂停'}}</small></td><td><span class="mx-status-pill" :class="{enabled:p.scheduled}">{{p.scheduled?'已启用':'已暂停'}}</span><small v-if="p.last_fire">{{({created:'已创建运行',missed:'未执行',waiting_device:'未执行 · 待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'} as any)[p.last_fire.status]}}</small></td><td><div class="mx-auto-actions"><button :disabled="readOnly||busy||!config.enabled" @click="preview(p)">{{p.tasks?.includes('promotion.flash_sale.renew')?'立即检查':'立即运行'}}</button><button :disabled="readOnly||busy||!config.enabled" @click="togglePlan(p)">{{p.scheduled?'暂停':'启用'}}</button><button @click="edit(p)">{{readOnly?'查看':'编辑'}}</button></div></td></tr><tr v-if="!plans.length"><td colspan="6" class="mx-list-empty">{{operations.length?'暂无运营计划，点击右上角新建。':'先在左侧创建操作方案，再添加运营计划。'}}</td></tr></tbody></table></div>
     </section>
   </div>
-  <div class="mx-bottom">
+  <div v-if="tab!=='order-analysis'" class="mx-bottom">
     <section class="mx-panel mx-runs-panel"><div class="mx-summary"><h2>全部运行记录 <small>{{runTotal}}</small></h2><button :disabled="busy" @click="perform(loadRuns)">刷新</button></div>
       <div class="mx-runs-scroll"><table class="mx-runs-table"><thead><tr><th>ID</th><th>运行 / 操作</th><th>设备</th><th>范围</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="r in runs" :key="r.id" :class="{'is-current':run?.id===r.id}"><td>#{{r.id}}</td><td><b>{{taskNames(r.tasks)}}</b><small>{{r.plan_name||'临时执行'}} · {{r.trigger==='scheduled'?'定时':'手动'}}</small></td><td>{{r.device_name||`设备 #${r.agent_id}`}}</td><td><span class="mx-run-scope">{{runEnvironmentScope(r.items)}}</span></td><td>{{timeText(r.created_at)}}</td><td><span class="mx-state" :class="runDisplayStatus(r)">{{label(runDisplayStatus(r))}}</span></td><td><div class="mx-row-actions"><button :disabled="busy" @click="openRun(r)">详情</button><button v-if="r.status==='queued'&&canManageRun(r)" :disabled="busy||r.stop_requested" :aria-label="`取消运行 #${r.id}`" @click="cancelQueuedRun(r)">{{r.stop_requested?'取消中…':'取消'}}</button></div></td></tr><tr v-if="!runs.length"><td colspan="7" class="mx-list-empty">暂无运行记录</td></tr></tbody></table></div>
       <footer class="mx-pagination"><span>共 {{runTotal}} 次运行</span><label>每页 <select v-model.number="runSize" :disabled="busy" @change="runPage=1;perform(loadRuns)"><option :value="25">25</option><option :value="50">50</option></select></label><button :disabled="busy||runPage<=1" @click="runPage--;perform(loadRuns)">上一页</button><span>{{runPage}} / {{runPages}}</span><button :disabled="busy||runPage>=runPages" @click="runPage++;perform(loadRuns)">下一页</button></footer>

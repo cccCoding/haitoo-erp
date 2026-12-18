@@ -351,18 +351,71 @@ def trend_summary(db, actor, env, templates, selection, overview, scope, selecti
     return result
 
 
+def validate_trend_range(start, end):
+    if start is None or end is None:
+        s.fail("请选择开始和结束日期", 422)
+    if start > end:
+        s.fail("开始日期不能晚于结束日期", 422)
+    if (end - start).days >= MAX_TREND_RANGE_DAYS:
+        s.fail(f"查询范围最多 {MAX_TREND_RANGE_DAYS} 天，含开始和结束当天", 422)
+
+
+def report_date(receipt):
+    snapshot = receipt.get("snapshot_at") or receipt["synced_at"]
+    return datetime.fromisoformat(snapshot).astimezone(settlements.REPORT_ZONE).date().isoformat()
+
+
+def order_analysis(db, actor, start, end):
+    from .models import MatrixEnvironment as Env, MatrixShop
+    validate_trend_range(start, end)
+    query = s.environment_query(db, actor, {"site": "MY"}).outerjoin(
+        MatrixShop, (MatrixShop.id == Env.shop_id) & (MatrixShop.company_id == actor.company_id)
+    ).with_only_columns(Env.id, Env.name, Env.container_code, MatrixShop.name)
+    shops = {identity: {"id": identity, "name": shop or name, "environment": name, "code": code,
+                       "covered_through": None, "daily": {}}
+             for identity, name, code, shop in db.execute(query)}
+    if shops:
+        # 与单店相同，按当前店铺类型取最后一次全量回执，避免逐店查询。
+        receipt = MatrixItem.result["order_sync"]
+        saved = receipt["synced_at"].as_string()
+        ranked = (settlements.run_items(actor, Env, RUN_PREFIX, REPORTS_PREFIX, include_collection_reports=True)
+                  .join(Env, Env.id == MatrixItem.environment_id)
+                  .where(Env.id.in_(shops.keys()), saved.is_not(None))
+                  .with_only_columns(Env.id, receipt.label("receipt"), func.row_number().over(
+                      partition_by=Env.id, order_by=(saved.desc(), MatrixItem.id.desc())).label("position"))
+                  .subquery())
+        for identity, report in db.execute(select(ranked.c.id, ranked.c.receipt).where(ranked.c.position == 1)):
+            shops[identity]["covered_through"] = report_date(report)
+
+        order = MatrixSettlementOrder
+        rows = select(order.environment_id, order.order_created_at, order.order_status, order.order_items).join(
+            Env, Env.id == order.environment_id
+        ).where(order.company_id == actor.company_id, order.owner_id == actor.id, Env.id.in_(shops.keys()),
+                order.shop_type == Env.shop_type,
+                order.order_created_at.between(datetime.combine(start, time.min), datetime.combine(end, time.max)))
+        for identity, created, status, items in db.execute(rows.execution_options(yield_per=500)):
+            day = shops[identity]["daily"].setdefault(created.date().isoformat(), {
+                "orders": 0, "effective": 0, "sales": None, "valid_sales": None, "missing_items": 0})
+            valid = is_effective_order(status)
+            day["orders"] += 1
+            day["effective"] += valid
+            if items:
+                quantity = sum(item["quantity"] for item in items)
+                day["sales"] = (day["sales"] or 0) + quantity
+                day["valid_sales"] = (day["valid_sales"] or 0) + quantity * valid
+            else:
+                day["missing_items"] += 1
+    return {"dates": [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)],
+            "shops": list(shops.values())}
+
+
 def order_trend(db, actor, identity, *, start=None, end=None, include_summary=True):
     env = settlements.environment(db, actor, identity, require_profile=False)
     today = s.instant(s.utcnow()).astimezone(settlements.REPORT_ZONE).date()
     overview_start = today - timedelta(days=TREND_DAYS - 1)
     custom_range = start is not None or end is not None
     if custom_range:
-        if start is None or end is None:
-            s.fail("请选择开始和结束日期", 422)
-        if start > end:
-            s.fail("开始日期不能晚于结束日期", 422)
-        if (end - start).days >= MAX_TREND_RANGE_DAYS:
-            s.fail(f"查询范围最多 {MAX_TREND_RANGE_DAYS} 天，含开始和结束当天", 422)
+        validate_trend_range(start, end)
     else:
         start, end = overview_start, today
 
@@ -386,10 +439,7 @@ def order_trend(db, actor, identity, *, start=None, end=None, include_summary=Tr
     )}
     receipt = latest_order_report(db, actor, env)
     # 全量报表覆盖同步时点之前的全部订单，历史回执使用当时记录的同步时间。
-    covered_through = None
-    if receipt:
-        snapshot_at = receipt.get("snapshot_at") or receipt["synced_at"]
-        covered_through = datetime.fromisoformat(snapshot_at).astimezone(settlements.REPORT_ZONE).date().isoformat()
+    covered_through = report_date(receipt) if receipt else None
 
     def daily_range(first, last):
         days = ((first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1))

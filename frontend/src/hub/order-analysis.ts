@@ -1,0 +1,38 @@
+type Metrics = {orders:number; effective:number; sales:number|null; valid_sales:number|null; missing_items:number}
+export type AnalysisShop = {
+  id:number; name:string; environment:string; code:string; covered_through:string|null
+  daily:Record<string, Metrics>
+}
+export type AnalysisData = {dates:string[]; shops:AnalysisShop[]}
+
+function totals() {
+  return {orders:null as number|null, effective:null as number|null, sales:null as number|null,
+    valid_sales:null as number|null, missing_items:0, known:0}
+}
+function add(target:ReturnType<typeof totals>, value:Metrics) {
+  target.known++
+  target.missing_items += value.missing_items
+  for (const key of ['orders','effective','sales','valid_sales'] as const) {
+    if (value[key] !== null) target[key] = (target[key] ?? 0) + value[key]
+  }
+}
+
+export function analyzeOrders(data:AnalysisData, selected:Set<number>|null) {
+  const shops = data.shops.filter(shop => !selected || selected.has(shop.id))
+  const summary = totals()
+  const daily = data.dates.map(date => ({date, salesKnown:0, ...totals()}))
+  const zero = {orders:0, effective:0, sales:0, valid_sales:0, missing_items:0}
+  const rows = shops.map(shop => {
+    const row = totals()
+    for (const day of daily) {
+      const value = shop.daily[day.date] ?? (shop.covered_through && day.date <= shop.covered_through ? zero : null)
+      if (!value) continue
+      add(row, value)
+      if (value.sales !== null) day.salesKnown++
+      add(day, value)
+      add(summary, value)
+    }
+    return {shop, ...row}
+  }).sort((a,b) => (b.effective ?? -1) - (a.effective ?? -1))
+  return {rows, summary, daily}
+}
