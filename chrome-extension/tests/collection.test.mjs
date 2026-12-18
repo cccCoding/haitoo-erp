@@ -132,7 +132,7 @@ function batchFixture(){
       local:{setAccessLevel(){},get:async()=>({session:{api:'https://erp.test',web:'https://erp.test',token:'test'}})},
       session:{get:async()=>({batch:structuredClone(batch)}),set:async data=>{batch=structuredClone(data.batch)}}
     },
-    tabs:{create:async()=>({id:7}),update:async(id,{url})=>{assert.equal(id,7);pages.push(url)},
+    tabs:{create:async({active,windowId})=>{assert.equal(active,true);assert.equal(windowId,42);return {id:7}},update:async(id,{url})=>{assert.equal(id,7);pages.push(url)},
       onRemoved:{addListener:cb=>{removed=cb}}},
     alarms:{create(){},clear(){},onAlarm:{addListener:cb=>{alarm=cb}}}
   }
@@ -150,7 +150,7 @@ function batchFixture(){
   }
   const source=['api.js','batch.js','worker.js'].map(load).join('\n').replace(/^import .*$/gm,'').replaceAll('export ','')
   vm.runInNewContext(source,{chrome,crypto,URL,fetch,AbortSignal,Date:{now:()=>batch?.deadline || 0}})
-  const send=({text,...message},sender={frameId:0,origin:'https://erp.test',url:'https://erp.test/tk-collection'})=>{
+  const send=({text,...message},sender={tab:{windowId:42},frameId:0,origin:'https://erp.test',url:'https://erp.test/tk-collection'})=>{
     if (text) urls=text.split(/\s+/)
     return new Promise(resolve=>listener({batchId:'a'.repeat(32),...message},sender,resolve))
   }
@@ -256,9 +256,9 @@ test('首次绑定合并申请权限，已有授权可直接注册 ERP 脚本',a
     const chrome={
       storage:{local:{get:async()=>({session:existing?config:null}),set:async()=>{}}},
       permissions:{contains:async()=>true,request:async data=>{origins.push(...data.origins);return true}},
-      scripting:{getRegisteredContentScripts:async()=>[],registerContentScripts:async list=>scripts.push(...list)}
+      tabs:{query:async()=>[]},scripting:{getRegisteredContentScripts:async()=>[],registerContentScripts:async list=>scripts.push(...list)}
     }
-    const source=load('popup.js').replace(/^import .*$/gm,'')
+    const source=load('bridge.js').replaceAll('export ','')+load('popup.js').replace(/^import .*$/gm,'')
     await vm.runInNewContext('(async()=>{'+source+'})()',{chrome,URL,document:{querySelector},
       location:{reload(){}},request:async()=>({name:'user',token:'test'})})
     if(!existing){
@@ -268,4 +268,56 @@ test('首次绑定合并申请权限，已有授权可直接注册 ERP 脚本',a
     assert.equal(scripts[0].js[0],'transfer.js')
     assert.equal(scripts[0].matches[0],'https://erp.test/*')
   }
+})
+
+test('更新与启动恢复 ERP 连接，仅注入同源且已打开的页面，未授权时不注入',async()=>{
+  const web='http://localhost:5173',targets=[],events={},scripts=[]
+  let allowed=true
+  const chrome={
+    storage:{local:{setAccessLevel(){},get:async()=>({session:{web,api:'http://localhost:8001'}})}},
+    runtime:{onInstalled:{addListener:f=>events.install=f},onStartup:{addListener:f=>events.start=f},
+      onMessage:{addListener(){}}},
+    permissions:{contains:async()=>allowed},
+    tabs:{query:async()=>[{id:1,url:web+'/tk-collection'},{id:2,url:'http://localhost:5174/'},
+      {id:3,url:web,discarded:true},{id:4,url:web}]},
+    scripting:{getRegisteredContentScripts:async()=>scripts,
+      registerContentScripts:async list=>scripts.push(...list),updateContentScripts:async()=>{},
+      executeScript:async({target,files})=>{
+        targets.push([target.tabId,files[0]])
+        if(target.tabId===4)throw Error('标签页已关闭')
+      }}
+  }
+  const source=load('bridge.js').replaceAll('export ','')+load('worker.js').replace(/^import .*$/gm,'')
+  vm.runInNewContext(source,{chrome,URL})
+  for(const action of [events.install,events.start]){
+    action()
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  assert.equal(scripts.length,1)
+  assert.deepEqual(targets,[[1,'transfer.js'],[4,'transfer.js'],[1,'transfer.js'],[4,'transfer.js']])
+  allowed=false
+  events.start()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(targets.length,4)
+})
+
+test('反复打开插件只转发一次重试请求，旧页面标记不影响重新连接',async()=>{
+  const attrs=new Map([['data-tk-capture','1']]),listeners=[],sent=[],responses=[]
+  const location={origin:'https://erp.test'}
+  const window={addEventListener:(_,fn)=>listeners.push(fn),postMessage:r=>responses.push(r)}
+  const chrome={runtime:{id:'test',sendMessage:async m=>{sent.push(m);return {}}}}
+  const context=vm.createContext({window,location,chrome,document:{documentElement:{setAttribute:(k,v)=>attrs.set(k,v),hasAttribute:k=>attrs.has(k)}}})
+  for(let i=0;i<3;i++){
+    assert.equal(vm.runInContext(load('transfer.js'),context),true)
+    if(i===0)attrs.delete('data-tk-capture')
+  }
+  assert.equal(listeners.length,1)
+  assert.equal(attrs.get('data-tk-transfer'),'1')
+  const event={source:window,origin:location.origin,data:{type:'tk-capture-request',id:'123',action:'start',batchId:'a'.repeat(32)}}
+  await listeners[0](event)
+  chrome.runtime.id=undefined
+  await listeners[0](event)
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].batchId,event.data.batchId)
+  assert.equal(responses.length,1)
 })

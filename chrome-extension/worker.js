@@ -1,3 +1,4 @@
+import {restoreBridge} from './bridge.js'
 import {batchMessage} from './batch.js'
 import {request} from './api.js'
 
@@ -49,3 +50,9 @@ async function downloadForERP(url,sender) {
   }
   return {data:btoa(binary)}
 }
+
+function reconnect(){
+  restoreBridge().catch(e=>console.warn('恢复 ERP 页面连接失败',e.message))
+}
+chrome.runtime.onInstalled?.addListener(reconnect)
+chrome.runtime.onStartup?.addListener(reconnect)

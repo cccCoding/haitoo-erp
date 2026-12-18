@@ -95,7 +95,7 @@ export function batchMessage(message,sender) {
       const {urls}=await request(session,'batches/'+batchId+'/start','POST')
       try {
         const items=links(urls.join('\n'))
-        const tab=await chrome.tabs.create({url:'about:blank',active:false})
+        const tab=await chrome.tabs.create({url:'about:blank',active:true,windowId:sender.tab.windowId})
         await advance({batchId,items,tab:tab.id,index:0,status:'采集中'})
       } catch(e) {
         await report({batchId,index:0},'stopped',e.message).catch(()=>{})
