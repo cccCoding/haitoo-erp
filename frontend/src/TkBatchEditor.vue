@@ -45,7 +45,7 @@ function end(){
       </label>
     </div>
     <div :key="field" class="list">
-      <div class="grid heading"><span>商品 ID</span><span>{{field==='title'?'商品标题':names[field]}}<small v-if="field!=='title'">同一行内拖动排序，每组至少保留一张{{field==='sku'?'，移除 SKU 图会移除对应规格':''}}</small></span></div>
+      <div class="grid heading"><span>商品 ID</span><span>{{field==='title'?'商品标题':names[field]}}<small v-if="field!=='title'">同一商品内可跨行拖动排序，每组至少保留一张{{field==='sku'?'，移除 SKU 图会移除对应规格':''}}</small></span></div>
       <article class="grid" v-for="({item,draft,result},i) in rows" :key="item.id" :class="{invalid:result.value.error}">
         <div class="identity"><span>{{i+1}}</span>{{item.product_id}}
           <button v-if="result.value.changed||result.value.error" class="text-btn" @click="Object.assign(draft,{[field]:createDraft(item)[field]})">还原本行</button>
@@ -105,9 +105,10 @@ article:hover{background:#fafbff}
 .identity span{color:#78879b;min-width:24px;text-align:center;background:#edf2fa;border-radius:5px;padding:3px}
 .identity .text-btn{margin-left:30px;font-size:12px}
 .content{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
-.strip strong{flex:none;font-size:12px;width:44px}
+.strip{align-items:flex-start}
+.strip strong{flex:none;font-size:12px;width:44px;margin-top:7px}
 .strip small{display:block;font-weight:400;margin-top:4px;font-size:12px}
-.pictures{overflow-x:auto;min-width:0;padding:7px 6px 7px 3px;gap:14px}
+.pictures{flex:1;flex-wrap:wrap;min-width:0;padding:7px 3px;gap:10px 14px}
 .pic{position:relative;flex:none;border-radius:8px}
 .editor .thumb{position:relative;display:block;padding:0;margin:0;border:1px solid #e1e7f0;border-radius:8px;overflow:hidden;background:white;cursor:zoom-in}
 .pic[draggable=true] .thumb{cursor:grab}

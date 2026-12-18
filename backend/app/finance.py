@@ -1143,6 +1143,7 @@ def rematch(user: User = Depends(admin), db: Session = Depends(get_db)):
 
 @router.get('/reconciliation')
 def reconciliation(kind: Literal['pending', 'conflict', 'missing_erp', 'missing_bill'], q: str = '',
+                   shop_id: int | None = None,
                    reason: Literal['', 'ready', 'invalid', 'unlinked', 'missing'] = '',
                    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=1000),
                    download: bool = False,
@@ -1171,6 +1172,8 @@ def reconciliation(kind: Literal['pending', 'conflict', 'missing_erp', 'missing_
                 FinanceOrder.company_id == user.company_id, FinanceOrder.order_number.contains(q, autoescape=True),
                 (FinanceOrder.paid_at.is_(None) & billed) if kind == 'missing_erp' else
                 (FinanceOrder.paid_at.is_not(None) & ~billed))
+            if kind == 'missing_erp' and shop_id is not None:
+                query = query.where(FinanceOrder.shop_id == shop_id)
         sub = query.subquery()
         total = db.scalar(select(func.count()).select_from(sub))
         query = select(sub).order_by(sub.c.order_number, sub.c.id)

@@ -1152,6 +1152,21 @@ class FinanceTests(TestCase):
         sheet = load_workbook(BytesIO(export.content)).active
         self.assertEqual(sheet.max_row, 54)
 
+    def test_missing_erp_shop_filter_with_search_and_export(self):
+        other = self.ok(self.request('POST', '/finance/shops', json={'name': '另一店铺'}))['id']
+        self.ok(self.upload('platform', [bill('A1'), bill('A2'), bill('B1')]))
+        self.ok(self.upload('platform', [bill('A3')], shop=other))
+        url = '/finance/reconciliation?kind=missing_erp&q=A'
+        self.assertEqual(self.ok(self.request('GET', url))['total'], 3)
+        filtered = url + f'&shop_id={self.shop}&page_size=1&page=2'
+        result = self.ok(self.request('GET', filtered))
+        self.assertEqual(result['total'], 2)
+        self.assertEqual([row['order_number'] for row in result['items']], ['A2'])
+        self.assertEqual(self.ok(self.request('GET', filtered, uid=4))['total'], 0)
+        export = self.request('GET', filtered + '&download=true')
+        sheet = load_workbook(BytesIO(export.content)).active
+        self.assertEqual([row[0] for row in sheet.values][1:], ['A1', 'A2'])
+
     def test_multi_route_late_conflict_and_manual_pin(self):
         shops = [self.shop] + [self.ok(self.request('POST', '/finance/shops', json={'name': str(n)}))['id']
                                 for n in range(2)]

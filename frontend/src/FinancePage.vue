@@ -218,6 +218,8 @@ async function matrixAction(action:'link'|'unlink'|'sync',shop:Shop){
 }
 let polling:ReturnType<typeof setInterval>|undefined
 const page=ref(1), term=ref(''), list=ref<{total:number;items:any[];reasons?:Record<string,number>;counts?:{all:number;set:number;unset:number}}>({total:0,items:[]})
+const missingErpShopId = ref<number|null>(null)
+const missingErpShops = computed(() => [{id:null,name:'全部店铺'}, ...shops.value])
 const skuPageSizes=[200,500,1000,2000]
 const skuPageSize=ref(skuPageSizes[0]), otherPageSize=ref(20), listLoading=ref(false)
 const listPageSize=computed(()=>tab.value==='skus' ? skuPageSize.value : otherPageSize.value)
@@ -236,6 +238,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   params.set('page',String(target));params.set('page_size',String(size))
   if(!cost){
     if(tab.value==='pending')params.set('reason',pendingReason.value)
+    if(tab.value==='missing_erp' && missingErpShopId.value!==null)params.set('shop_id',String(missingErpShopId.value))
     params.set('q',term.value);params.set('kind',tab.value);params.set('download',String(download))
   }
   const request=download ? listRequest : ++listRequest
@@ -259,6 +262,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   }
 }
 function changeTab(value:string){
+  missingErpShopId.value=null
   draft.value=null;tab.value=value;term.value='';pendingReason.value='';list.value={items:[],total:0};listRequest++
   page.value=1;listLoading.value=false;historyPage.value=1
   appliedCost.value='';selectedSkus.value=[]
@@ -657,6 +661,9 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
         <template v-if="main==='check'">
           <div v-if="tab!=='history'" class="finance-actions reconciliation-actions">
             <input v-model="term" placeholder="搜索订单编号" @keyup.enter="reloadList()"/>
+            <SearchableSelect v-if="tab==='missing_erp'" v-model="missingErpShopId" :options="missingErpShops"
+              value-key="id" label-key="name" aria-label="待补 ERP 店铺" search-placeholder="搜索店铺名称"
+              no-match-label="未找到匹配的店铺" @change="reloadList()"/>
             <select v-if="tab==='pending'" v-model="pendingReason" aria-label="待匹配原因" @change="reloadList()">
               <option value="">全部待匹配原因</option>
               <option v-for="(label,key) in reasonLabels" :key="key" :value="key">{{label}}（{{list.reasons?.[key]||0}}）</option>
@@ -666,7 +673,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
             <button v-if="tab==='pending'" class="secondary" :disabled="saving||listLoading" @click="rematch">重新自动匹配</button>
           </div>
           <p class="finance-footnote reconciliation-help">
-            对账范围涵盖本公司全部店铺，不限下单日期。<br>
+            对账范围涵盖{{tab==='missing_erp' && missingErpShopId!==null ? '所选店铺' : '本公司全部店铺'}}，不限下单日期。<br>
             {{reconciliationHelp[tab]}}
             <span v-if="tab==='history'">仅显示最近 100 次操作。历史导入记录不代表数据仍然存在。</span>
           </p>
@@ -922,6 +929,8 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
 <style scoped>
 .finance-footnote.reconciliation-help { line-height:1.8; margin:12px 0; }
 .reconciliation-actions button { min-height:42px; padding:8px 20px; }
+.reconciliation-actions .search-select { width:240px; max-width:100%; margin-top:0; }
+.reconciliation-actions :deep(.search-select-trigger) { height:42px; }
 .reconciliation-actions .secondary { background:color-mix(in srgb, var(--erp-primary) 10%, white); }
 .finance-tabs button{font-size:13px;flex:0 0 auto;width:auto}
 .finance-danger,.finance-danger-solid,.finance-deletion-modal .modal-actions button{min-height:42px;padding:10px 14px;border-radius:10px;font:inherit;font-size:13px;box-shadow:none}.finance-danger:focus-visible,.finance-danger-solid:focus-visible{outline:2px solid #b91c1c;outline-offset:3px}.finance-deletion-modal .modal-actions{flex-wrap:wrap}.finance-danger{color:#b91c1c;border:1px solid #fecaca;background:#fff}.finance-danger-solid{color:white;background:#b91c1c;border:1px solid #b91c1c}.finance-deletion-warning{padding:12px;background:#fef2f2;color:#991b1b;font-size:13px;line-height:1.8;border-radius:8px}.finance-deletion-counts{display:grid;grid-template-columns:1fr auto;gap:10px;font-size:13px;color:#334155;margin-top:20px}.finance-deletion-counts dd{margin:0;font-weight:600}.finance-history-result{white-space:normal;min-width:220px}.finance-modal{max-height:90vh;overflow:auto}
