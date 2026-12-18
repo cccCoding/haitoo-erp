@@ -2,18 +2,26 @@
 import {onMounted,onUnmounted,ref} from 'vue'
 import type {AxiosInstance} from 'axios'
 
-const states={waiting:'正在启动',running:'采集中',done:'已完成',stopped:'已停止',interrupted:'连接中断'}
+const states={waiting:'正在启动',running:'采集中',done:'全部成功',partial:'部分失败',failed:'全部失败',retrying:'重试中',stopped:'已停止',interrupted:'连接中断'}
 const labels={pending:'未处理',saved:'新增',skipped:'已采集',failed:'失败'}
-type Entry={url:string,status:keyof typeof labels,error?:string,product_id?:string}
-type Batch={id:string,created_at:string,state:keyof typeof states,reason:string,items:Entry[]}
+type Result={status:keyof typeof labels,error?:string,product_id?:string,at?:string}
+type Entry=Result & {url:string,history?:Result[]}
+type Retry={mode:'failed'|'pending',url?:string}
+type Batch={id:string,run_id:string,mode:'initial'|Retry['mode'],created_at:string,state:'waiting'|'running'|'done'|'stopped'|'interrupted',reason:string,items:Entry[]}
 const props=defineProps<{initial:'new'|'history',client:AxiosInstance}>()
 const emit=defineEmits<{close:[],revoked:[],unauthorized:[]}>()
 const history=ref(props.initial==='history')
 const text=ref(''), error=ref(''), busy=ref(false), page=ref(1), more=ref(false)
 const batches=ref<Batch[]>([]), expanded=ref('')
 const active=(b:Batch)=>b.state==='waiting'||b.state==='running'
-const matching=(b:Batch,status:Entry['status'])=>b.items.filter(i=>i.status===status)
-const count=(b:Batch,status:Entry['status'])=>matching(b,status).length
+const count=(b:Batch,status:Entry['status'])=>b.items.filter(i=>i.status===status).length
+function displayState(b:Batch){
+  if(active(b)&&b.mode==='failed')return 'retrying'
+  if(b.state!=='done')return b.state
+  const failures=count(b,'failed')
+  return failures===b.items.length?'failed':failures?'partial':'done'
+}
+const formatTime=(value:string)=>new Date(value).toLocaleString('zh-CN',{hour12:false})
 const hint='请安装或更新采集插件，绑定当前 ERP 账号后刷新页面'
 let timer:number|undefined, revision=0
 
@@ -55,16 +63,17 @@ async function load(n=1,refresh=false){
     if(batches.value.some(active))timer=window.setTimeout(()=>load(n,true),3000)
   }catch(e){if(current===revision)fail(e)}
 }
-async function execute(stopId?:string,entries?:Entry[]){
+async function execute(batch?:Batch,retry?:Retry){
   if(busy.value)return
   if(!document.documentElement.hasAttribute('data-tk-capture')){error.value=hint;return}
   busy.value=true
   error.value=''
   try{
-    if(stopId)await command('stop',stopId)
+    if(batch&&!retry)await command('stop',batch.run_id)
     else{
-      const links=entries?entries.map(i=>i.url).join('\n'):text.value
-      const {data}=await props.client.post('/batches',{text:links})
+      const {data}=batch
+        ?await props.client.post('/batches/'+batch.id+'/retry',retry)
+        :await props.client.post('/batches',{text:text.value})
       try{await command('start',data.id)}
       catch(e){
         await props.client.post('/batches/'+data.id+'/cancel').catch(()=>{})
@@ -72,8 +81,12 @@ async function execute(stopId?:string,entries?:Entry[]){
       }
       history.value=true
     }
-    await load(stopId?page.value:1)
-  }catch(e){fail(e)}
+    if(batch)expanded.value=batch.id
+    await load(batch?page.value:1,!!batch)
+  }catch(e){
+    if(batch)await load(page.value,true)
+    fail(e)
+  }
   finally{busy.value=false}
 }
 onMounted(()=>{if(history.value)load()})
@@ -106,8 +119,8 @@ onUnmounted(()=>{revision++;clearTimeout(timer)})
           <button class="summary" :aria-expanded="expanded===b.id" @click="expanded=expanded===b.id?'':b.id">
             <svg class="chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
             <span class="batch-line">
-              <time :datetime="b.created_at">{{new Date(b.created_at).toLocaleString('zh-CN',{hour12:false})}}</time>
-              <span class="badge" :class="b.state">{{states[b.state]}}</span>
+              <time :datetime="b.created_at">{{formatTime(b.created_at)}}</time>
+              <span class="badge" :class="displayState(b)">{{states[displayState(b)]}}</span>
               <span class="ratio">{{b.items.length-count(b,'pending')}} / {{b.items.length}}</span>
             </span>
             <span class="counts">
@@ -117,10 +130,10 @@ onUnmounted(()=>{revision++;clearTimeout(timer)})
               <span>未处理 <b>{{count(b,'pending')}}</b></span>
             </span>
           </button>
-          <button v-if="b.state==='running'" class="action failed" :disabled="busy" @click="execute(b.id)">停止采集</button>
+          <button v-if="b.state==='running'" class="action failed" :disabled="busy" @click="execute(b)">停止采集</button>
           <template v-if="!active(b)">
-            <button v-if="count(b,'failed')" class="action" :disabled="busy" @click="execute(undefined,matching(b,'failed'))">重试失败项</button>
-            <button v-if="count(b,'pending')" class="action" :disabled="busy" @click="execute(undefined,matching(b,'pending'))">继续未处理项</button>
+            <button v-if="count(b,'failed')" class="action" :disabled="busy" @click="execute(b,{mode:'failed'})">重试失败项</button>
+            <button v-if="count(b,'pending')" class="action" :disabled="busy" @click="execute(b,{mode:'pending'})">继续未处理项</button>
           </template>
         </div>
         <div v-if="b.reason" class="reason">{{b.reason}}</div>
@@ -130,8 +143,15 @@ onUnmounted(()=>{revision++;clearTimeout(timer)})
             <div><a :href="item.url" target="_blank" rel="noreferrer">{{item.url}}</a>
               <div v-if="item.error" class="failed">{{item.error}}</div>
               <small v-else-if="item.product_id && !item.url.includes(item.product_id)">商品 ID {{item.product_id}}</small>
+              <details v-if="item.history?.length">
+                <summary>{{item.status==='pending'?'正在重试':'已重试 '+item.history.length+' 次'}} · 查看记录</summary>
+                <div v-for="(result,i) in item.status==='pending'?item.history:[...item.history,item]" :key="i">
+                  {{i?'重试 '+i:'首次'}} · {{result.at?formatTime(result.at):'时间未记录'}} ·
+                  {{labels[result.status]}} {{result.error}}
+                </div>
+              </details>
             </div>
-            <button v-if="item.status==='failed' && !active(b)" class="action" :disabled="busy" @click="execute(undefined,[item])">重试</button>
+            <button v-if="item.status==='failed' && !active(b)" class="action" :disabled="busy" @click="execute(b,{mode:'failed',url:item.url})">重试</button>
           </div>
         </div>
       </article>
@@ -182,7 +202,11 @@ time{font-weight:600;font-size:14px}
 .counts b{margin-left:2px;font-weight:600}
 .reason{margin:0 0 12px 25px}
 .badge{display:inline-flex;justify-content:center;padding:3px 8px;border-radius:6px;font-size:12px;line-height:1.4;font-weight:600;background:var(--erp-fill);color:var(--erp-text-secondary);white-space:nowrap}
-.badge.running,.badge.waiting{background:var(--erp-primary-soft);color:var(--erp-primary-hover)}
+.badge.partial{background:#fff2da;color:#984800}
+details{margin-top:4px;font-size:12px;color:var(--erp-muted)}
+summary{cursor:pointer;color:var(--erp-primary)}
+details div{margin-top:4px}
+.badge.retrying,.badge.running,.badge.waiting{background:var(--erp-primary-soft);color:var(--erp-primary-hover)}
 .badge.saved,.badge.done{background:#e4f7ef;color:#057453}
 .badge.failed,.badge.interrupted{background:#ffeded;color:#b42330}
 .capture .failed{color:#b42330}

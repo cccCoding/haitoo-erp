@@ -116,6 +116,66 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.http.post(path+'/'+new+'/start', headers=self.plugin).status_code, 409)
         self.assertEqual(len(self.http.get(path, headers=owner).json()['batches']), 2)
 
+    def test_retry_in_original_batch(self):
+        path, owner = '/tk-collection/batches', self.headers[3]
+        links = [f'https://vt.tiktok.com/{i}/' for i in range(5)]
+        key = self.http.post(path, headers=owner, json={'text': ' '.join(links)}).json()['id']
+        retry = f'{path}/{key}/retry'
+
+        def history():
+            rows = self.http.get(path, headers=owner).json()['batches']
+            self.assertEqual([r['id'] for r in rows], [key])
+            return rows[0]
+
+        def start(run):
+            return self.http.post(f'{path}/{run}/start', headers=self.plugin).json()['urls']
+
+        def report(run, index, status, error='', expected=200):
+            response = self.http.post(f'{path}/{run}/report', headers=self.plugin,
+                                      json=dict(index=index, status=status, error=error))
+            self.assertEqual(response.status_code, expected, response.text)
+
+        def queue(mode='failed', url=None, expected=200):
+            response = self.http.post(retry, headers=owner, json=dict(mode=mode, url=url))
+            self.assertEqual(response.status_code, expected, response.text)
+            return response.json().get('id')
+
+        self.assertEqual(start(key), links)
+        report(key, 0, 'saved')
+        report(key, 1, 'failed', '首次超时')
+        report(key, 2, 'skipped')
+        report(key, 3, 'failed', '解析失败')
+        report(key, 4, 'stopped', '手动停止')
+        self.assertEqual(self.http.post(retry, headers=self.headers[2], json={'mode':'failed'}).status_code, 404)
+        queue(url=links[0], expected=409)
+        run = queue(url=links[1])
+        queue(expected=409)
+        self.assertEqual(start(run), [links[1]])
+        self.assertEqual(history()['run_id'], run)
+        report(key, 0, 'saved', expected=404)
+        report(run, 0, 'failed', '再次超时')
+        self.assertEqual(history()['state'], 'stopped')
+        run = queue()
+        self.assertEqual(start(run), [links[1], links[3]])
+        report(run, 0, 'saved')
+        report(run, 1, 'stopped')
+        self.assertEqual(history()['items'][3]['status'], 'failed')
+        run = queue('pending')
+        self.assertEqual(start(run), [links[4]])
+        report(run, 0, 'saved')
+        cancelled = queue()
+        self.assertEqual(self.http.post(f'{path}/{cancelled}/cancel', headers=owner).status_code, 200)
+        run = queue()
+        self.assertEqual(start(run), [links[3]])
+        report(run, 0, 'skipped')
+        row = history()
+        self.assertEqual(row['state'], 'done')
+        self.assertEqual([i['status'] for i in row['items']], ['saved','saved','skipped','skipped','saved'])
+        attempts = row['items'][1]['history']
+        self.assertEqual([i['error'] for i in attempts], ['首次超时','再次超时'])
+        self.assertTrue(all(i['at'] for i in attempts))
+        queue(expected=409)
+
     def test_interrupted_batch_retains_unprocessed_links(self):
         from app.models import TkCaptureBatch
         from datetime import timedelta

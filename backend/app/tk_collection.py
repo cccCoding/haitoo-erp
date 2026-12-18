@@ -616,29 +616,85 @@ def create_batch(body: CaptureLinks, db: DB, user: Operator):
     return {"id": key}
 
 
+def current_run(batch):
+    if batch.runs:
+        return batch.runs[-1]
+    # 首轮沿用批次编号和原始顺序，兼容升级前已在运行的插件。
+    return {"id": batch.id, "mode": "initial", "indices": list(range(len(batch.items))),
+            "offset": sum(item["status"] != "pending" for item in batch.items),
+            "created_at": batch.created_at.replace(tzinfo=timezone.utc).isoformat()}
+
+
+def prior_results(item):
+    history = item.get("history", [])
+    if item["status"] == "failed":
+        return history + [{k: v for k, v in item.items() if k not in ("history", "url")}]
+    return history
+
+
+def batch_summary(batch):
+    state = capture_state(batch)
+    run = current_run(batch)
+    queued = set(run["indices"][run["offset"]:]) if state in ("waiting", "running") else set()
+    items = [{"url": item["url"], "status": "pending", "history": prior_results(item)} if i in queued else item
+             for i, item in enumerate(batch.items)]
+    return {"id": batch.id, "created_at": batch.created_at.replace(tzinfo=timezone.utc),
+            "state": state, "reason": batch.reason, "items": items,
+            "run_id": run["id"], "mode": run["mode"]}
+
+
 @router.get("/tk-collection/batches")
 def capture_history(db: DB, user: Operator, page: int = Query(1, ge=1)):
     stmt = batch_owner(user).order_by(TkCaptureBatch.created_at.desc(), TkCaptureBatch.id.desc())
     rows = db.scalars(stmt.offset((page - 1) * 5).limit(6)).all()
-    return {"more": len(rows) > 5, "batches": [
-        {"id": b.id, "created_at": b.created_at.replace(tzinfo=timezone.utc),
-         "state": capture_state(b), "reason": b.reason, "items": b.items} for b in rows[:5]]}
+    return {"more": len(rows) > 5, "batches": [batch_summary(b) for b in rows[:5]]}
 
 
-def locked_batch(db, user, key, state):
-    batch = db.scalar(batch_owner(user).where(TkCaptureBatch.id == key).with_for_update())
+def locked_batch(db, user, key, state=None):
+    # 重试使用新的执行编号，使旧插件的迟到回报无法写入当前轮次。
+    match = TkCaptureBatch.id == key
+    if state:
+        match = or_(TkCaptureBatch.run_id == key, match & TkCaptureBatch.run_id.is_(None))
+    batch = db.scalar(batch_owner(user).where(match).with_for_update())
     if not batch:
         raise HTTPException(404, "未找到批次，请确认插件与 ERP 绑定同一账号")
-    if capture_state(batch) != state:
+    if state and capture_state(batch) != state:
         raise HTTPException(409, "批次状态已变化，请刷新采集记录")
     return batch
+
+
+class CaptureRetry(BaseModel):
+    mode: Literal["failed", "pending"]
+    url: str | None = Field(None, max_length=256)
+
+
+@router.post("/tk-collection/batches/{key}/retry")
+def retry_capture(key: str, body: CaptureRetry, db: DB, user: Operator):
+    batch = locked_batch(db, user, key)
+    state = capture_state(batch)
+    if state in ("waiting", "running"):
+        raise HTTPException(409, "该批次正在采集")
+    indices = [i for i, item in enumerate(batch.items) if item["status"] == body.mode
+               and (body.url is None or item["url"] == body.url)]
+    if not indices:
+        raise HTTPException(409, "没有符合条件的链接，请刷新采集记录")
+    previous = {**current_run(batch), "state": state, "reason": batch.reason,
+                "updated_at": batch.updated_at.replace(tzinfo=timezone.utc).isoformat()}
+    run_id = secrets.token_hex(16)
+    run = {"id": run_id, "mode": body.mode, "indices": indices, "offset": 0,
+           "created_at": datetime.now(timezone.utc).isoformat()}
+    batch.runs = (batch.runs or [])[:-1] + [previous, run]
+    batch.run_id = run_id
+    batch.state, batch.reason = "waiting", ""
+    db.commit()
+    return {"id": run_id}
 
 
 @router.post("/tk-collection/batches/{key}/start")
 def start_capture(key: str, db: DB, user: Plugin):
     batch = locked_batch(db, user, key, "waiting")
     batch.state = "running"
-    urls = [item["url"] for item in batch.items]
+    urls = [batch.items[i]["url"] for i in current_run(batch)["indices"]]
     db.commit()
     return {"urls": urls}
 
@@ -653,17 +709,22 @@ class CaptureReport(BaseModel):
 @router.post("/tk-collection/batches/{key}/report")
 def report_capture(key: str, body: CaptureReport, db: DB, user: Plugin):
     batch = locked_batch(db, user, key, "running")
-    items = batch.items.copy()
-    index = next(i for i, item in enumerate(items) if item["status"] == "pending")
-    if body.index != index:
+    run = current_run(batch)
+    if body.index != run["offset"] or body.index >= len(run["indices"]):
         raise HTTPException(409, "该链接已处理")
     if body.status == "stopped":
         batch.state, batch.reason = "stopped", body.error
     else:
-        items[index] = {**items[index], **body.model_dump(exclude={"index"})}
+        index = run["indices"][body.index]
+        items = batch.items.copy()
+        item = items[index]
+        items[index] = {"url": item["url"], **body.model_dump(exclude={"index"}),
+                        "history": prior_results(item), "at": datetime.now(timezone.utc).isoformat(), "run_id": key}
         batch.items = items
-        if index + 1 == len(items):
-            batch.state = "done"
+        if batch.runs:
+            batch.runs = batch.runs[:-1] + [{**run, "offset": body.index + 1}]
+        if body.index + 1 == len(run["indices"]):
+            batch.state = "stopped" if any(i["status"] == "pending" for i in items) else "done"
     db.commit()
     return {"ok": True}
 

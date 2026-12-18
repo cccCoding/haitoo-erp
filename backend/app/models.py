@@ -1249,6 +1249,8 @@ class TkCaptureBatch(Base):
     state: Mapped[str] = mapped_column(String(16), default="waiting")
     reason: Mapped[str] = mapped_column(String(300), default="")
     items: Mapped[list] = mapped_column(JSON)
+    run_id: Mapped[str | None] = mapped_column(String(32), unique=True, index=True)
+    runs: Mapped[list | None] = mapped_column(JSON)
 
 
 class TkRandomStrategy(Base):

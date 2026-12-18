@@ -14,7 +14,10 @@ const samples = [
 ]
 function fixture([id,count,labels]){
   const url=i=>'https://p16-oec-sg.ibyteimg.com/'+id+'/'+i+'.webp'
-  const images=Array.from({length:count},(_,i)=>({src:url(i),parentElement:{innerText:(i+1)+' / '+count}})).reverse()
+  const track={children:Array.from({length:count},(_,i)=>({dataset:{index:String(i)},querySelector:()=>null}))}
+  const images=Array.from({length:count},(_,i)=>({
+    src:url(i),parentElement:{innerText:(i+1)+' / '+count},closest:q=>q==='.slick-track'?track:null
+  })).reverse()
   const row={children:[]}
   const sku=labels.map((alt,i)=>{
     const parentElement={innerText:alt,parentElement:row}
@@ -34,6 +37,26 @@ for (const sample of samples) test(sample[0],()=>{
   assert.ok(result.gallery[0].url.endsWith('/0.webp'))
   assert.equal(result.gallery.at(-1).url,result.sku[0].url)
   assert.deepEqual(Array.from(result.sku,x=>x.label),labels)
+})
+test('轮播共 11 页，末页无页码视频，保留前 10 张展示图',()=>{
+  const doc=fixture(['1',11,['A']])
+  const track=doc.images.shift().closest('.slick-track')
+  track.children[10].querySelector=q=>q==='video'?{}:null
+  const result=parse(doc,'1')
+  assert.deepEqual(Array.from(result.gallery,x=>x.url),doc.images.slice(0,10).reverse().map(x=>x.src))
+  assert.equal(result.sku[0].label,'A')
+  doc.images.shift()
+  assert.throws(()=>parse(doc,'1'),/未加载完整/)
+})
+test('视频在首位或中间时按原页码排序，轮播外的视频不能补缺页',()=>{
+  const doc=fixture(['1',4,['A']])
+  const track=doc.images[0].closest('.slick-track')
+  doc.images.splice(3,1)
+  doc.images.splice(1,1)
+  doc.querySelectorAll=()=>[{},{}]
+  assert.throws(()=>parse(doc,'1'),/未加载完整/)
+  for (const i of [0,2]) track.children[i].querySelector=q=>q==='video'?{}:null
+  assert.deepEqual(Array.from(parse(doc,'1').gallery,x=>x.url),[doc.images[1].src,doc.images[0].src])
 })
 test('拒绝缺页、未加载款式、空规格与缺失图片',()=>{
   const doc=fixture(samples[1])

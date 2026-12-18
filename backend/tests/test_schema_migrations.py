@@ -15,6 +15,20 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_tk_retry_migration_preserves_existing_batches(self):
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261217_111")
+            items = json.dumps([{"url": "https://vt.tiktok.com/A/", "status": "failed"}])
+            connection.execute(text(
+                "INSERT INTO tk_capture_batches (id,company_id,owner_id,created_at,updated_at,state,reason,items) "
+                "VALUES ('legacy',1,2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'done','',:items)"
+            ), {"items": items})
+            command.upgrade(config, "head")
+            self.assertEqual(connection.execute(text(
+                "SELECT items,run_id,runs FROM tk_capture_batches WHERE id='legacy'"
+            )).one(), (items, None, None))
+
     def test_matrix_template_source_migration_preserves_snapshots_and_switches(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)
