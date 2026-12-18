@@ -33,6 +33,7 @@ import InfringementBadge from './InfringementBadge.vue'
 import InfringementActions from './InfringementActions.vue'
 import StyleSelect from './StyleSelect.vue'
 import { applySelectedStyle, commonStyleTemplate, materialStyleKinds, styleOptions, type MaterialStyle, type MaterialStyleKind } from './material-styles'
+import { templateImage } from './imageFormat'
 import { deduplicatedImageUpload, imageSha256, transferItem, type MaterialTransferItem } from './material-transfer'
 import { dialogFocus as vDialogFocus } from './dialog-focus'
 import { categorySites, categorySiteLabel } from './category-sites'
@@ -2172,7 +2173,7 @@ async function saveWhiteImage() {
     else await api.post('/user-template-white-images',{template_id:whiteImageForm.value.template_id,user_id:resourceEditorUserId.value,name:whiteImageForm.value.name.trim(),image_url},{headers:headers.value})
     if(!editingWhiteImage.value) resourceCurrentPage.value=1
     resourceEditorType.value=null; resetWhiteImageForm(); await Promise.all([loadManagedTemplateResources(),loadMaterialStyles()]); await loadTemplateResources()
-  } catch(e:any) { resourceEditorError.value=e.response?.data?.detail || '保存白底图失败' }
+  } catch(e:any) { resourceEditorError.value=e.response?.data?.detail || e?.message || '保存白底图失败' }
   finally { personalResourceSaving.value=false }
 }
 async function deleteWhiteImage(item:any) {
@@ -2233,7 +2234,8 @@ async function deletePersonalPrompt(item: CreativePromptPreset) {
 function onCoverChange(event: Event) { const input=event.target as HTMLInputElement, file=input.files?.[0] || null; if(file && !validUploadImageFile(file)){input.value='';return} newTemplateImage.value=file; newTemplateImagePreview.value=file ? URL.createObjectURL(file) : imageUrl(editingTemplate.value?.cover_url) }
 function onSizeChartChange(event: Event) { const input=event.target as HTMLInputElement, file=input.files?.[0] || null; if(file && !validUploadImageFile(file)){input.value='';return} newTemplateSizeChart.value=file; newTemplateSizeChartPreview.value=file ? URL.createObjectURL(file) : imageUrl(editingTemplate.value?.size_chart_url) }
 function normalizeTemplateNameForSku() { const name=newTemplateName.value.trim().toUpperCase(); if(!/^[A-Z0-9]{1,5}$/.test(name)){templateFormTab.value='basic';showToast('模板名称同时作为 SKU 前缀，仅支持 1-5 位字母或数字');throw new Error('invalid template name')} newTemplateName.value=name }
-async function presignAndUploadImage(file: File, category: string): Promise<string> {
+async function presignAndUploadImage(source: File, category: string): Promise<string> {
+  const file = await templateImage(source)
   const sha256 = await imageSha256(file)
   const { data } = await api.post('/uploads/presign', {
     category, files: [{ content_type: file.type, content_length: file.size, sha256 }],

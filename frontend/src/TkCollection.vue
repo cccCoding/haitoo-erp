@@ -2,6 +2,9 @@
 import {inject, computed, onMounted, onUnmounted, reactive, ref} from 'vue'
 import {routerKey} from 'vue-router'
 import axios from 'axios'
+import TkBatchEditor from './TkBatchEditor.vue'
+import TkTitleInput from './TkTitleInput.vue'
+import {batchLimitError,type EditResult} from './tkBatchEdit'
 import {forEachLimit,TK_PRODUCT_CONCURRENCY,transferImages} from './tkTransfer'
 import CreativeResourcePagination from './CreativeResourcePagination.vue'
 import TkCapture from './TkCapture.vue'
@@ -45,6 +48,13 @@ const selected=ref<number[]>([]), detail=ref<Item>(), batch=ref<Item[]>([]), tem
 const capture=ref<'new'|'history'>()
 const busy=ref(false), error=ref(''), notice=ref(''), pairing=ref('')
 const checked=computed(()=>items.value.filter(i=>selected.value.includes(i.id)))
+const editing=ref(false)
+function startEdit(){
+  error.value=batchLimitError(checked.value.length)
+  if(error.value)return
+  notice.value=''
+  editing.value=true
+}
 const hasDraft=computed(()=>checked.value.some(i=>i.draft_id))
 const canUse=computed(()=>checked.value.length>0 && checked.value.every(i=>i.template_id))
 const sizes=computed(()=>detail.value?.sku_specifications?.size?.options?.map(s=>String(s).trim()).filter(Boolean) || [])
@@ -130,6 +140,34 @@ function save(){
   })
 }
 const progress=ref<{done:number,total:number,images:number,imageTotal:number,active:Record<number,number>}>()
+function saveEdits(rows:EditResult[]){
+  if(!rows.length||batchLimitError(checked.value.length))return
+  run(async()=>{
+    const failures:string[]=[]
+    let saved=0
+    progress.value={done:0,total:rows.length,images:0,imageTotal:0,active:{}}
+    try{
+      await forEachLimit(rows,TK_PRODUCT_CONCURRENCY,async ({item,body})=>{
+        try{
+          await client.patch('/items/'+item.id,body)
+          saved++
+        }catch(e:any){
+          if([401,403].includes(e.response?.status))throw e
+          const reason=e.response?.data?.detail
+          failures.push(item.product_id+' · '+(typeof reason==='string'?reason:'保存失败，请刷新后核对'))
+        }
+        progress.value!.done++
+      })
+    }finally{
+      progress.value=undefined
+      editing.value=false
+      selected.value=[]
+      notice.value='已修改 '+saved+' 件商品'
+    }
+    error.value=failures.join('\n')
+    await load(page.value)
+  })
+}
 const progressValue=computed(()=>{
   const p=progress.value
   return p?p.done+Object.values(p.active).reduce((sum,value)=>sum+value,0):0
@@ -225,6 +263,7 @@ function submitBatch(){
   })
 }
 function closeDialog(){
+  editing.value=false
   detail.value=undefined
   batch.value=[]
   pairing.value=error.value=''
@@ -285,10 +324,11 @@ async function copy(){
   </form>
   <div class="row actions">
     <button type="button" class="primary" :disabled="!checked.length||busy" @click="choose(checked)">批量设置模板{{checked.length?' · '+checked.length:''}}</button>
+    <button type="button" class="secondary" :disabled="busy||!checked.length" @click="startEdit">批量修改</button>
     <template v-if="status!=='pending'">
       <button class="secondary" :disabled="busy||!canUse" @click="exportTable('tiktok')">导出 TikTok</button>
       <button class="secondary" :disabled="busy||!canUse" @click="exportTable('shopee')">导出 Shopee</button>
-      <button v-if="status==='ready'" type="button" class="secondary" :disabled="busy" @click="emit('random-export',filterTemplateId)">
+      <button v-if="status==='ready'" type="button" class="secondary random-export" :disabled="busy" @click="emit('random-export',filterTemplateId)">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle">
           <path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"/>
         </svg> 随机导出
@@ -320,11 +360,11 @@ async function copy(){
       </tr></tbody>
     </table>
     <div class="empty" v-if="!items.length">{{busy?'正在读取商品…':'暂无符合条件的商品。绑定插件后，点击「采集」粘贴商品链接。'}}</div>
-    <CreativeResourcePagination v-if="total" :page-size="pageSize" :total="total" :page="page" :page-count="pageCount"
+    <CreativeResourcePagination v-if="total" :page-sizes="[20,50,100,200,500,1000]" :page-size="pageSize" :total="total" :page="page" :page-count="pageCount"
       :busy="busy" aria-label="商品采集箱分页" @change-page="search" @update:page-size="size=>run(()=>load(1,status,size))"/>
   </div>
-  <div class="modal-backdrop" v-if="detail||batch.length||pairing">
-    <section class="modal-card" role="dialog" aria-modal="true" :class="{wide:detail}">
+  <div class="modal-backdrop" v-if="detail||batch.length||pairing||editing">
+    <section class="modal-card" role="dialog" aria-modal="true" :class="{wide:detail||(editing&&!progress)}">
       <template v-if="detail">
         <div class="detail-header row">
           <h2>{{detail.template_id?'商品详情':'编辑商品'}}</h2>
@@ -339,17 +379,35 @@ async function copy(){
             <strong>商品标题</strong>
             <span>TikTok 和草稿需 25–255 个字符，Shopee 需 20–120 个字符</span>
           </div>
-          <textarea v-model="detail.title" :disabled="busy" rows="3" maxlength="5000" aria-label="商品标题"></textarea>
+          <TkTitleInput v-model="detail.title" :disabled="busy" label="商品标题"/>
           <details v-if="detail.title!==detail.original_title">
             <summary>查看原标题</summary>{{detail.original_title}}
           </details>
           <section v-if="detail.prepared" class="image-group">
             <h3>商品描述</h3>
             <textarea v-model="detail.description" rows="4" :disabled="busy" maxlength="50000" aria-label="商品描述"></textarea>
-            <div class="row"><strong>尺码</strong>{{sizes.join(' / ')||'默认规格'}}
-              <button v-if="detail.size_chart_url" class="zoom" title="查看尺码图" @click="emit('preview',detail.size_chart_url,'尺码图')"><img :src="detail.size_chart_url" width="72" height="72" alt="尺码图"></button>
+            <div class="size-panel">
+              <button v-if="detail.size_chart_url" type="button" class="size-chart" @click="emit('preview',detail.size_chart_url,'尺码图')">
+                <img :src="detail.size_chart_url" width="80" height="80" alt="尺码图">
+              </button>
+              <div class="size-info">
+                <h3>尺码</h3>
+                <div class="size-options">
+                  <span v-for="(size,index) in sizes" :key="index">{{size}}</span>
+                  <span v-if="!sizes.length">默认规格</span>
+                </div>
+              </div>
+              <dl class="package-info">
+                <div>
+                  <dt>包裹重量</dt>
+                  <dd>{{detail.package_weight??'—'}} <span>kg</span></dd>
+                </div>
+                <div>
+                  <dt>长 × 宽 × 高</dt>
+                  <dd>{{[detail.package_length,detail.package_width,detail.package_height].map(v=>v??'—').join(' × ')}} <span>cm</span></dd>
+                </div>
+              </dl>
             </div>
-            <p>包裹重量 {{detail.package_weight??'—'}} kg · 长宽高 {{[detail.package_length,detail.package_width,detail.package_height].map(v=>v??'—').join(' × ')}} cm</p>
           </section>
           <p v-else-if="detail.template_id">历史商品保留原模板，首次导出或移入草稿时将补齐图片和规格。<button class="link" @click="choose([detail]);detail=undefined">立即设置</button></p>
           <section v-for="key in groups" :key="key" class="image-group">
@@ -386,7 +444,7 @@ async function copy(){
       </template>
       <div v-else-if="progress" class="progress" role="status">
         <div class="progress-heading">
-          <h2>正在设置产品模板</h2>
+          <h2>{{editing?'正在保存批量修改':'正在设置产品模板'}}</h2>
           <strong>{{Math.floor(100*progressValue/progress.total)}}%</strong>
         </div>
         <progress aria-label="商品处理进度" :value="progressValue" :max="progress.total"></progress>
@@ -399,6 +457,8 @@ async function copy(){
           <div><strong>请保持当前页面打开</strong>刷新或关闭页面会中断处理。</div>
         </div>
       </div>
+      <TkBatchEditor v-else-if="editing" :items="checked" @close="closeDialog" @save="saveEdits"
+        @preview="(url,label)=>emit('preview',url,label)"/>
       <template v-else-if="batch.length">
         <h2>{{labels[operation]}}</h2>
         <p v-if="!retrying&&batch.length===1">商品 ID {{batch[0].product_id}}</p>
@@ -416,7 +476,7 @@ async function copy(){
         <textarea readonly :value="pairing" rows="4" aria-label="授权码"></textarea>
       </template>
       <p class="err" role="alert" v-if="error">{{error}}</p>
-      <footer v-if="!progress" class="row"><button class="secondary" :disabled="busy" @click="closeDialog">关闭</button>
+      <footer v-if="!progress&&!editing" class="row"><button class="secondary" :disabled="busy" @click="closeDialog">关闭</button>
         <button v-if="pairing" class="primary" @click="copy">复制授权码</button>
         <button v-else-if="batch.length" class="primary" :class="{destructive:operation==='delete'}" :disabled="busy||(operation==='template'&&!templateId)" @click="submitBatch">{{busy?'处理中…':retrying?'重试失败项':operation==='template'?'保存模板':operation==='convert'?'确认移入':operation==='delete'?'确认删除':'继续导出'}}</button>
         <button v-else-if="detail" class="primary" :disabled="busy||!detail.title.trim()" @click="save">保存修改</button>
@@ -441,7 +501,20 @@ async function copy(){
 .keep-open strong{display:block;font-size:16px;color:#863504;margin-bottom:2px}
 .modal-card>p.err{max-height:35vh;overflow:auto;white-space:pre-line}
 .image-group table{min-width:0;width:100%}
-.image-group .zoom img[alt="尺码图"]{object-fit:contain}
+.size-panel{display:flex;align-items:center;flex-wrap:wrap;gap:16px;margin-top:14px;padding:14px 0;border-bottom:1px solid #e5eaf1}
+.size-info{flex:1 1 360px;min-width:0}
+.size-options{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.size-options span{min-width:36px;max-width:100%;text-align:center;padding:5px 9px;background:#f0f4fa;color:#354967;border-radius:6px;font-weight:500}
+.tk .size-chart{flex:none;display:block;padding:0;border:0;background:transparent;cursor:zoom-in}
+.size-chart img{display:block;object-fit:contain;border-radius:8px}
+.package-info{display:flex;flex-wrap:wrap;gap:12px 36px;margin:0;padding:2px 24px 2px 32px;border-left:1px solid #e5eaf1}
+.package-info dt,.package-info span{color:#65758c;font-size:12px;font-weight:400}
+.package-info dd{margin:9px 0 0;font-size:15px;font-weight:600;line-height:26px;font-variant-numeric:tabular-nums}
+@media(max-width:900px){
+  .size-info{flex-basis:0}
+  .package-info{flex-basis:100%;border:0;padding:0}
+}
+.image-group h3+textarea{margin-top:9px}
 .tk{font-size:13px;color:#26374c;min-width:0}
 .bar,.row,.product{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .bar{justify-content:space-between}.filters,.modal-card footer{margin:18px 0}.filters input:not([type=checkbox]),textarea{border:1px solid #dbe2ed;border-radius:8px;padding:9px;font:inherit;color:inherit;background:white}
@@ -464,6 +537,9 @@ th,td{padding:14px 12px;border-bottom:1px solid #edf0f5}th{background:#f7f9fc;co
 small,a{display:block;color:#65758c;margin-top:5px;font-size:12px;text-decoration:none}
 .done{color:#087965}.err{white-space:pre-line;color:#b33434}
 .actions{margin-bottom:14px}
+.actions .random-export{display:inline-flex;align-items:center;gap:6px;background:#08796d;border-color:#08796d;color:white}
+.actions .random-export:enabled:hover{background:#066459;border-color:#066459}
+.actions .random-export:focus-visible{outline:2px solid #08796d;outline-offset:3px}
 .item-actions{min-width:150px;max-width:250px;gap:8px 12px}
 .tk .danger{color:#b33434}
 .tk .destructive{background:#b33434;color:white}

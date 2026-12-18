@@ -1,3 +1,4 @@
+import {imageMime} from './imageFormat.ts'
 import type {AxiosInstance} from 'axios'
 
 export const TK_PRODUCT_CONCURRENCY = 6
@@ -67,11 +68,7 @@ export async function forEachLimit<T>(values:T[],limit:number,apply:(value:T)=>P
 
 export async function validatePicture(bytes:Uint8Array<ArrayBuffer>){
   if(!bytes.length || bytes.length>3145728)throw Error('图片为空或超过 3 MiB')
-  const matches=(...signature:number[])=>signature.every((v,i)=>bytes[i]===v)
-  const mime=matches(255,216,255)?'image/jpeg':
-    matches(137,80,78,71,13,10,26,10)?'image/png':
-    matches(82,73,70,70) && String.fromCharCode(...bytes.slice(8,12))==='WEBP'?'image/webp':''
-  if(!mime)throw Error('仅支持 JPG、PNG、WebP 图片')
+  const mime=imageMime(bytes)
   const image=await createImageBitmap(new Blob([bytes],{type:mime})).catch(()=>{throw Error('图片损坏或格式不受支持')})
   const {width,height}=image
   image.close()
