@@ -55,6 +55,20 @@ def pending_status(db, company, q):
         .group_by(FinanceMatch.id, FinanceMatch.order_number)).subquery()
 
 
+def conflict_for_shop(db, company, shop_id):
+    """跨店冲突尚未归属，按与 evidence 一致的账单、指定导入和有效矩阵关联筛选。"""
+    order_hit = exists().where(
+        FinanceOrder.company_id == company, FinanceOrder.shop_id == shop_id,
+        FinanceOrder.order_number == FinanceMatch.order_number,
+        FinanceOrder.paid_at.is_not(None) | exists().where(FinanceBill.order_id == FinanceOrder.id))
+    keys = [(env, link[0]) for env, link in linked_shops(db, company).items() if link and link[1] == shop_id]
+    if not keys:
+        return order_hit
+    return order_hit | exists().where(
+        Source.company_id == company, Source.order_number == FinanceMatch.order_number,
+        Source.order_created_at.is_not(None), tuple_(Source.environment_id, Source.shop_type).in_(keys))
+
+
 def matrix_evidence(db, company, numbers):
     """同环境的多个采集账号只算一家店。结算占位行没有订单创建时间。"""
     result = defaultdict(lambda: dict(matrix=set(), names=set()))

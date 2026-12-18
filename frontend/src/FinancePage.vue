@@ -218,8 +218,9 @@ async function matrixAction(action:'link'|'unlink'|'sync',shop:Shop){
 }
 let polling:ReturnType<typeof setInterval>|undefined
 const page=ref(1), term=ref(''), list=ref<{total:number;items:any[];reasons?:Record<string,number>;counts?:{all:number;set:number;unset:number}}>({total:0,items:[]})
-const missingErpShopId = ref<number|null>(null)
-const missingErpShops = computed(() => [{id:null,name:'全部店铺'}, ...shops.value])
+const showShopFilter = computed(() => ['missing_erp','missing_bill','conflict'].includes(tab.value))
+const reconciliationShopId = ref<number|null>(null)
+const reconciliationShops = computed(() => [{id:null,name:'全部店铺'}, ...shops.value])
 const skuPageSizes=[200,500,1000,2000]
 const skuPageSize=ref(skuPageSizes[0]), otherPageSize=ref(20), listLoading=ref(false)
 const listPageSize=computed(()=>tab.value==='skus' ? skuPageSize.value : otherPageSize.value)
@@ -238,7 +239,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   params.set('page',String(target));params.set('page_size',String(size))
   if(!cost){
     if(tab.value==='pending')params.set('reason',pendingReason.value)
-    if(tab.value==='missing_erp' && missingErpShopId.value!==null)params.set('shop_id',String(missingErpShopId.value))
+    if(showShopFilter.value && reconciliationShopId.value!==null)params.set('shop_id',String(reconciliationShopId.value))
     params.set('q',term.value);params.set('kind',tab.value);params.set('download',String(download))
   }
   const request=download ? listRequest : ++listRequest
@@ -262,7 +263,7 @@ async function reloadList(target=1,download=false,size=listPageSize.value,filter
   }
 }
 function changeTab(value:string){
-  missingErpShopId.value=null
+  reconciliationShopId.value=null
   draft.value=null;tab.value=value;term.value='';pendingReason.value='';list.value={items:[],total:0};listRequest++
   page.value=1;listLoading.value=false;historyPage.value=1
   appliedCost.value='';selectedSkus.value=[]
@@ -661,8 +662,8 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
         <template v-if="main==='check'">
           <div v-if="tab!=='history'" class="finance-actions reconciliation-actions">
             <input v-model="term" placeholder="搜索订单编号" @keyup.enter="reloadList()"/>
-            <SearchableSelect v-if="tab==='missing_erp'" v-model="missingErpShopId" :options="missingErpShops"
-              value-key="id" label-key="name" aria-label="待补 ERP 店铺" search-placeholder="搜索店铺名称"
+            <SearchableSelect v-if="showShopFilter" v-model="reconciliationShopId" :options="reconciliationShops"
+              value-key="id" label-key="name" aria-label="对账店铺" search-placeholder="搜索店铺名称"
               no-match-label="未找到匹配的店铺" @change="reloadList()"/>
             <select v-if="tab==='pending'" v-model="pendingReason" aria-label="待匹配原因" @change="reloadList()">
               <option value="">全部待匹配原因</option>
@@ -673,7 +674,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
             <button v-if="tab==='pending'" class="secondary" :disabled="saving||listLoading" @click="rematch">重新自动匹配</button>
           </div>
           <p class="finance-footnote reconciliation-help">
-            对账范围涵盖{{tab==='missing_erp' && missingErpShopId!==null ? '所选店铺' : '本公司全部店铺'}}，不限下单日期。<br>
+            对账范围涵盖{{showShopFilter && reconciliationShopId!==null ? '所选店铺' : '本公司全部店铺'}}，不限下单日期。<br>
             {{reconciliationHelp[tab]}}
             <span v-if="tab==='history'">仅显示最近 100 次操作。历史导入记录不代表数据仍然存在。</span>
           </p>

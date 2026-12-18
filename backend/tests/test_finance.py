@@ -1167,6 +1167,17 @@ class FinanceTests(TestCase):
         sheet = load_workbook(BytesIO(export.content)).active
         self.assertEqual([row[0] for row in sheet.values][1:], ['A1', 'A2'])
 
+    def test_missing_bill_shop_filter(self):
+        other = self.ok(self.request('POST', '/finance/shops', json={'name': '另一店铺'}))['id']
+        self.ok(self.upload('erp', [erp('A1')]))
+        self.ok(self.upload('erp', [erp('A2')], shop=other))
+        url = f'/finance/reconciliation?kind=missing_bill&shop_id={other}'
+        result = self.ok(self.request('GET', url))
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['items'][0]['order_number'], 'A2')
+        sheet = load_workbook(BytesIO(self.request('GET', url + '&download=true').content)).active
+        self.assertEqual([row[0] for row in sheet.values][1:], ['A2'])
+
     def test_multi_route_late_conflict_and_manual_pin(self):
         shops = [self.shop] + [self.ok(self.request('POST', '/finance/shops', json={'name': str(n)}))['id']
                                 for n in range(2)]
@@ -1179,6 +1190,11 @@ class FinanceTests(TestCase):
         self.ok(self.upload('platform', [bill('3'), bill('1')]))
         conflicts = self.ok(self.request('GET', '/finance/reconciliation?kind=conflict'))
         self.assertEqual(conflicts['total'], 1)
+        for shop, expected in zip(shops, [1, 1, 0]):
+            url = f'/finance/reconciliation?kind=conflict&shop_id={shop}'
+            self.assertEqual(self.ok(self.request('GET', url))['total'], expected)
+            sheet = load_workbook(BytesIO(self.request('GET', url + '&download=true').content)).active
+            self.assertEqual(sheet.max_row, expected + 1)
         key = conflicts['items'][0]['id']
         self.ok(self.request('POST', f'/finance/matches/{key}/{self.shop}'))
         self.assertEqual(self.ok(self.multi(erp('1', quantity=9)))['matched'], 1)
@@ -1381,6 +1397,9 @@ class FinanceTests(TestCase):
         self.ok(self.upload('platform', [bill('123')], shop=other))
         row = self.ok(self.request('GET', url+'conflict'))['items'][0]
         self.assertEqual(set(row['candidates']), {self.shop, other})
+        for shop in (self.shop, other):
+            filtered = url + f'conflict&shop_id={shop}'
+            self.assertEqual(self.ok(self.request('GET', filtered))['items'], [row])
         self.assertEqual(row['payload']['items']['Y1AA001-S'][1], 3)
         self.assertEqual(self.ok(self.request('GET', url+'missing_bill'))['total'], 0)
         self.ok(self.request('POST', f"/finance/matches/{row['id']}/{self.shop}"))
@@ -1448,7 +1467,9 @@ class FinanceTests(TestCase):
         self.assertEqual(self.ok(self.query())['total']['settlement'],'15.00')
         self.matrix_write(owner=1, amount=25)
         run_jobs(self.sessions)
-        row = self.ok(self.request('GET','/finance/reconciliation?kind=conflict'))['items'][0]
+        url = '/finance/reconciliation?kind=conflict&shop_id='
+        self.assertEqual(self.ok(self.request('GET', url + '999'))['total'], 0)
+        row = self.ok(self.request('GET', url + str(self.shop)))['items'][0]
         self.ok(self.request('POST',f"/finance/disputes/{row['id']}/1",json=row['options']))
         self.assertEqual(self.ok(self.query())['total']['settlement'],'25.00')
         self.ok(self.request('POST',self.link_url+'/sync'))

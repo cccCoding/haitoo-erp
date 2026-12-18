@@ -22,7 +22,7 @@ from .models import (Company, FinanceAdCost, FinanceBill, FinanceErpItem, Financ
 from .security import require_roles
 from . import finance_sync as sync
 from .hub_v5.models import MatrixEnvironment, MatrixShop
-from .finance_match import (candidates, chunks, evidence, matches, matrix_evidence, pending_status,
+from .finance_match import (candidates, chunks, conflict_for_shop, evidence, matches, matrix_evidence, pending_status,
                             recheck_link, write_items, confirm_specified, route_orders, record)
 from .models import FinanceMatch, FinanceLink, FinanceExpense, FinanceDispute, FinanceSyncJob
 
@@ -1163,16 +1163,20 @@ def reconciliation(kind: Literal['pending', 'conflict', 'missing_erp', 'missing_
             query = select(FinanceMatch.id, FinanceMatch.order_number, FinanceMatch.shop_id,
                 FinanceMatch.state).where(FinanceMatch.company_id == user.company_id,
                 FinanceMatch.state == kind, FinanceMatch.order_number.contains(q, autoescape=True))
-            query = query.union_all(select(FinanceDispute.id, FinanceDispute.order_number, FinanceDispute.shop_id,
+            disputes = select(FinanceDispute.id, FinanceDispute.order_number, FinanceDispute.shop_id,
                 literal('bill')).where(FinanceDispute.company_id == user.company_id, FinanceDispute.decision.is_(None),
-                FinanceDispute.order_number.contains(q, autoescape=True)))
+                FinanceDispute.order_number.contains(q, autoescape=True))
+            if shop_id is not None:
+                query = query.where(conflict_for_shop(db, user.company_id, shop_id))
+                disputes = disputes.where(FinanceDispute.shop_id == shop_id)
+            query = query.union_all(disputes)
         else:
             billed = exists().where(FinanceBill.order_id == FinanceOrder.id)
             query = select(FinanceOrder.id, FinanceOrder.order_number, FinanceOrder.shop_id, literal(kind)).where(
                 FinanceOrder.company_id == user.company_id, FinanceOrder.order_number.contains(q, autoescape=True),
                 (FinanceOrder.paid_at.is_(None) & billed) if kind == 'missing_erp' else
                 (FinanceOrder.paid_at.is_not(None) & ~billed))
-            if kind == 'missing_erp' and shop_id is not None:
+            if shop_id is not None:
                 query = query.where(FinanceOrder.shop_id == shop_id)
         sub = query.subquery()
         total = db.scalar(select(func.count()).select_from(sub))
