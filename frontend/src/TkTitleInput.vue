@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import {computed} from 'vue'
+
 defineProps<{label:string,disabled?:boolean}>()
 const title=defineModel<string>({required:true})
+const count=computed(()=>Array.from(title.value).length)
 </script>
 
 <template>
@@ -8,7 +11,7 @@ const title=defineModel<string>({required:true})
     <div class="grow" :data-text="title">
       <textarea v-model="title" class="title-input" :aria-label="label" :disabled="disabled" rows="2" maxlength="5000"></textarea>
     </div>
-    <span class="count">{{Array.from(title).length}} 个字符</span>
+    <span class="count" :class="{warning:count>230}">{{count}} 个字符</span>
   </div>
 </template>
 
@@ -25,4 +28,5 @@ const title=defineModel<string>({required:true})
 .grow textarea:focus{outline:2px solid #b8ccff;border-color:var(--erp-primary)}
 .invalid .grow textarea{border-color:#d34b5f}
 .count{display:block;text-align:right;color:#65758c;font-size:12px;font-variant-numeric:tabular-nums;margin-top:4px}
+.count.warning{color:#b78500;font-weight:600}
 </style>
