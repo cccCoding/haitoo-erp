@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, case, select, func, or_, update
 from sqlalchemy.orm import aliased
+from .models import MatrixEvent
 from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
 from ..models import User
 from . import service as s, permissions
@@ -46,6 +47,25 @@ def view(db, row):
         "new_activity_id": row.new_activity_id, "starts_at": s.instant(row.starts_at), "ends_at": s.instant(row.ends_at),
         "terminated": row.terminated, "unstarted": is_unstarted(item, row),
         "recovery_requires_match": bool(item.result.get("attention_recovery", {}).get(str(row.id))), "evidence": row.evidence, "error": row.error, "item_id": row.item_id, "preparation":preparation}
+
+
+def review_view(db, row):
+    """仅手选复核时允许重查未开始就结束的活动，复核通过前保留取消状态。"""
+    record = view(db, row)
+    if (row.stage != 'cancelled' or row.terminated or row.new_activity_id
+            or row.starts_at or row.ends_at or row.evidence or row.error
+            or record['preparation'] is not None or record['recovery_requires_match']):
+        return record
+    item = db.get(MatrixItem, row.item_id)
+    decision = item.result.get('attention_decisions', {}).get(str(row.id), {})
+    if decision.get('action') != 'end' or decision.get('source') != 'manual':
+        return record
+    # 旧连接器可直接从 pending 进入写入意图，不能只根据缺少准备数据判断。
+    if db.scalar(select(MatrixEvent.id).where(
+            MatrixEvent.run_id == item.run_id, MatrixEvent.kind == 'flash.step',
+            MatrixEvent.payload['renewal_id'].as_integer() == row.id).limit(1)):
+        return record
+    return {**record, 'stage': 'pending', 'previous_stage': 'cancelled', 'unstarted': True}
 
 
 def rows(db, item_id, *, lock=False):
@@ -301,7 +321,7 @@ def scan(db, agent, item_id, payload):
                     'reason':'已有完成的续期记录'})
                 s.event(db,item,'flash.skipped',{'stage':'flash_skipped','message':f'{activity.name}：已有完成的续期记录'})
             elif previous:
-                reviews.append(view(db, renewal))
+                reviews.append(review_view(db, renewal))
             else:
                 blocked.append({**outcome, 'stage':'unknown', 'reason':f'{activity.name}：原续期仍在处理或不可接续，请核对原运行'})
             continue
@@ -459,7 +479,7 @@ def review(db, agent, item_id, renewal_id, payload):
             return {'renewal':None}
     else:
         previous = previous_flash_item(db, row.item_id, item, run)
-        old = view(db, row)
+        old = review_view(db, row)
         outcome, reason = payload.outcome, payload.message
         result = {'activity_id':activity.id, 'external_id':activity.external_id, 'name':activity.name, 'renewal_id':row.id}
         if previous:
@@ -480,7 +500,7 @@ def review(db, agent, item_id, renewal_id, payload):
                 summary['selection_skipped'] = [*summary['selection_skipped'],
                     {**result, 'stage':'published', 'new_activity_id':row.new_activity_id, 'reason':reason}]
         elif outcome in {'not-executed','terminated'}:
-            if (row.stage not in {'pending','prepared','failed','skipped','terminated'} or row.new_activity_id
+            if (old['stage'] not in {'pending','prepared','failed','skipped','terminated'} or row.new_activity_id
                     or old['recovery_requires_match'] or row.terminated and outcome != 'terminated'
                     or outcome == 'terminated' and activity.status not in ENDED_FOR_RENEWAL):
                 outcome, reason = 'unknown', '上一轮平台操作结果仍待确认'

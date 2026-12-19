@@ -123,6 +123,44 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertEqual(r.status_code,200,r.text)
         with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'queued')
 
+    def test_manual_reselection_only_recovers_cancellations_before_any_step(self):
+        old_item, records = self.attention_setup(stage='pending', count=3)
+        safe, attempted, changed = [r['id'] for r in records]
+        for rid in (safe, attempted, changed):
+            info = self.request('GET', f'/hub-v5/run-items/{old_item}/attention',
+                                params={'renewal_id':rid}).json()
+            self.assertEqual(self.attention_decide(old_item, info, 'end', rid).status_code, 200)
+        with self.sessions() as db:
+            s.event(db, db.get(MatrixItem, old_item), 'flash.step',
+                    {'stage':'flash_terminate_intent', 'renewal_id':attempted})
+            db.commit()
+        self.allow_manual_selection()
+        preview = self.request('POST', '/hub-v5/flash-sales/preview',
+                               json={'activity_ids':[r['activity_id'] for r in records]}).json()
+        self.assertEqual(preview['errors'], [])
+        item, creds = self.claim(self.direct_manual_run(preview).json()['items'][0])
+        path = f'/agent/items/{item}/flash-sales'
+        scan = self.ar('POST', f'{path}/scan', json={**creds, 'complete':True, 'scope':'selected',
+                       'activities':[self.observation(r['external_id']) for r in records]}).json()
+        self.assertEqual(scan['renewals'], [])
+        self.assertEqual({r['id']:r['stage'] for r in scan['reviews']},
+                         {safe:'pending', attempted:'cancelled', changed:'pending'})
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixFlashRenewal, safe).stage, 'cancelled')
+            row = db.get(MatrixItem, old_item)
+            row.result = {**row.result, 'attention_recovery':{str(changed):True}}
+            db.commit()
+        def review(rid):
+            response = self.ar('POST', f'{path}/{rid}/review',
+                               json={**creds, 'outcome':'not-executed', 'message':'原活动仍进行中'})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['renewal']
+        self.assertIsNone(review(attempted))
+        self.assertIsNone(review(changed))
+        resumed = review(safe)
+        self.assertEqual((resumed['id'], resumed['item_id'], resumed['stage']), (safe, item, 'pending'))
+        self.assertEqual(review(safe), resumed)
+
     def test_unstarted_flash_rows_can_cancel_or_continue_without_a_check(self):
         item, records = self.attention_setup(stage='pending', count=2)
         cancel_id, continue_id = (record['id'] for record in records)
