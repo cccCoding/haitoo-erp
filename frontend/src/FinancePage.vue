@@ -16,7 +16,7 @@ type Shop = {id:number; name:string; shop_type:ShopType; has_platform_data:boole
 type Rate = {currency:string; rate:string|null; legacy:{shop_id:number;rate:string}[]}
 type Sku = {shop_id:number; shop_name:string; base_sku:string; unit_cost:string|null; updated_at:string|null}
 type Order = {id:number; shop_id:number; shop_name:string; shop_type:ShopType; order_number:string; paid_at:string; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; statuses:string[]; currencies:any[]; items:any[]; bills:any[]}
-type Summary = {[key:string]:any;shop_id:number|null; shop_name:string; order_count:number; converted_count:number; calculated_count:number; pending_count:number; erp_only_count:number; unit_count:number; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; ad_cost:string|null; profit_after_ads:string|null; ad_record_count:number; ad_missing_currencies:string[]}
+type Summary = {[key:string]:any;shop_id:number|null; shop_name:string; order_count:number; converted_count:number; calculated_count:number; pending_count:number; erp_only_count:number; unit_count:number; calculated_unit_count:number; avg_profit_per_unit:string|null; sales:string|null; settlement:string|null; cost:string|null; profit:string|null; ad_cost:string|null; profit_after_ads:string|null; ad_record_count:number; ad_missing_currencies:string[]}
 type Results = {summaries:Summary[]; total:Summary; orders:{items:Order[]; total:number}}
 const props = defineProps<{token:string; user:any}>()
 const emit = defineEmits<{unauthorized:[]}>()
@@ -115,7 +115,7 @@ const tabs:Record<string,string[][]>={
   check:[['pending','ERP 待匹配'],['missing_erp','待补 ERP'],['missing_bill','缺少结算'],['conflict','匹配冲突'],['history','操作记录']]
 }
 const operation:Record<string,string>={link:'矩阵关联',matrix:'矩阵自动同步',match:'处理对账',expense:'其他成本',multi_erp:'多店铺 ERP',sku:'SKU 成本',rate:'汇率设置'}
-const columns=[['total_count','总订单'],['order_count','已结算'],['erp_only_count','未结算'],['unit_count','总销量'],['sales','销售额'],['settlement','结算金额'],['cost','商品成本'],['ad_cost','广告成本'],['other_cost','其他成本'],['net_profit','核算利润']]
+const columns=[['total_count','总订单'],['order_count','已结算'],['erp_only_count','未结算'],['unit_count','总销量'],['sales','销售额'],['settlement','结算金额'],['cost','商品成本'],['ad_cost','广告成本'],['other_cost','其他成本'],['net_profit','核算利润'],['avg_profit_per_unit','件均利润']]
 const sortKey=ref('net_profit'), direction=ref(-1)
 function sortBy(k:string){direction.value=sortKey.value===k?-direction.value:-1; sortKey.value=k}
 const profitPage=ref(1), profitPageSize=ref(20)
@@ -648,7 +648,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
           <button v-if="pending.total" @click="reconcile('missing_erp')">另有 {{pending.total}} 单待补 ERP，未计入日期范围 →</button>
           <button @click="switchMain('check')">查看对账 →</button>
         </div>
-        <p class="finance-footnote">核算利润＝已核算订单结算金额 − 对应商品成本 − 广告成本 − 其他成本。订单按下单日期统计，费用按记账日期扣除。总销量为已结算和未结算订单的 ERP 商品件数之和。</p>
+        <p class="finance-footnote">核算利润＝已核算订单结算金额 − 对应商品成本 − 广告成本 − 其他成本。件均利润＝核算利润 ÷ 已核算订单的商品件数。订单按下单日期统计，费用按记账日期扣除。总销量为已结算和未结算订单的 ERP 商品件数之和。</p>
       </section>
     </template>
 

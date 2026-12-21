@@ -707,7 +707,8 @@ def _calculate(db, user, shops, start, end):
         FinanceShopSkuCost.company_id == user.company_id, FinanceShopSkuCost.shop_id.in_(shop_names)))}
     rates = CompanyRates(db, user.company_id)
     summaries = {s.id: {'shop_id': s.id, 'shop_name': s.name, 'order_count': 0, 'converted_count': 0,
-        'calculated_count': 0, 'erp_only_count': 0, 'unit_count': 0, 'sales': Decimal(0), 'settlement': Decimal(0),
+        'calculated_count': 0, 'erp_only_count': 0, 'unit_count': 0, 'calculated_unit_count': 0,
+        'sales': Decimal(0), 'settlement': Decimal(0),
         'cost': Decimal(0), 'profit': Decimal(0)} for s in shops}
     rows, sku_rows = [], {}
     for order in orders:
@@ -756,7 +757,8 @@ def _calculate(db, user, shops, start, end):
         cost = cost if cost_known else None
         profit = settlement - cost if ready else None
         summary = summaries[order.shop_id]
-        summary['unit_count'] += sum(item.quantity for item in items[order.id])
+        units = sum(item.quantity for item in items[order.id])
+        summary['unit_count'] += units
         if currencies:
             summary['order_count'] += 1
             if converted:
@@ -765,6 +767,7 @@ def _calculate(db, user, shops, start, end):
                 summary['settlement'] += settlement
             if ready:
                 summary['calculated_count'] += 1
+                summary['calculated_unit_count'] += units
                 for item in items[order.id]:
                     sku_rows[order.shop_id, item.base_sku]['accounted_quantity'] += item.quantity
                 summary['cost'] += cost
@@ -779,7 +782,7 @@ def _calculate(db, user, shops, start, end):
                       'settlement': str(b.settlement), 'revenue': str(b.revenue),
                       'source_details': b.source_details or []} for b in bills[order.id]]})
     total = {'shop_id': None, 'shop_name': '合计', **{key: sum(s[key] for s in summaries.values()) for key in (
-        'order_count', 'converted_count', 'calculated_count', 'erp_only_count', 'unit_count', 'sales', 'settlement', 'cost', 'profit')}}
+        'order_count', 'converted_count', 'calculated_count', 'erp_only_count', 'unit_count', 'calculated_unit_count', 'sales', 'settlement', 'cost', 'profit')}}
     output_summaries = []
     daily = defaultdict(lambda: defaultdict(Decimal))
     advertising = cost_summaries(db, user, shops, start, end, rates, FinanceAdCost, daily)
@@ -823,10 +826,13 @@ def _calculate(db, user, shops, start, end):
         profit = summary['profit'] if summary['calculated_count'] or not summary['order_count'] else None
         extra = expenses[summary['shop_id']]
         net = None if None in (profit, ad['amount'], extra['amount']) else profit - ad['amount'] - extra['amount']
+        calculated_units = summary['calculated_unit_count']
+        average = net / calculated_units if net is not None and calculated_units > 0 else None
         partial = summary['order_count'] != summary['calculated_count'] or bool(summary['erp_only_count']) or net is None
         conflict_count = unresolved.get(summary['shop_id'], 0)
         partial = partial or bool(conflict_count)
-        output_summaries.append({**summary, 'net_profit': money(net), 'partial': partial, 'conflict_count': conflict_count,
+        output_summaries.append({**summary, 'net_profit': money(net), 'avg_profit_per_unit': money(average),
+            'partial': partial, 'conflict_count': conflict_count,
             'other_cost': money(extra['amount']), 'other_missing_currencies': extra['ad_missing_currencies'],
             'trend': trend[summary['shop_id']], 'pending_count': summary['order_count'] - summary['calculated_count'],
             'sales': money(summary['sales']) if summary['converted_count'] or not summary['order_count'] else None,
@@ -1034,9 +1040,10 @@ def export_profit(scope=Depends(query_scope), user: User = Depends(admin), db: S
     rows = [(s['shop_name'], s['order_count'], *[Decimal(s[k]) if s[k] is not None else None
              for k in ('sales', 'settlement', 'cost', 'ad_cost', 'other_cost', 'net_profit')],
              '部分核算' if s['partial'] else '已核算', s['order_count'] + s['erp_only_count'], s['erp_only_count'],
-             s['calculated_count'], s['pending_count'] + s['erp_only_count'], s['unit_count']) for s in summaries]
+             s['calculated_count'], s['pending_count'] + s['erp_only_count'], s['unit_count'],
+             Decimal(s['avg_profit_per_unit']) if s['avg_profit_per_unit'] is not None else None) for s in summaries]
     return export_workbook('店铺利润.xlsx', [('店铺利润', ['店铺', '已结算', '销售额', '结算金额',
-        '商品成本', '广告成本', '其他成本', '核算利润', '状态', '总订单', '未结算', '已核算', '待核算', '总销量'], rows)])
+        '商品成本', '广告成本', '其他成本', '核算利润', '状态', '总订单', '未结算', '已核算', '待核算', '总销量', '件均利润'], rows)])
 
 
 @router.get('/matrix')

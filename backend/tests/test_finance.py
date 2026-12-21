@@ -1310,6 +1310,20 @@ class FinanceTests(TestCase):
         self.assertEqual({s['shop_id']: s['unit_count'] for s in result['summaries']},
                          {self.shop: 9, other: 6})
         self.assertEqual(result['total']['unit_count'], 15)
+        self.assertIsNone(result['total']['avg_profit_per_unit'])
+
+        self.settings()
+        self.ok(self.upload('advertising', [['2026-10-20', '1', 'CNY']]))
+        self.ok(self.upload('platform', [bill('other', currency='CNY')], shop=other))
+        self.ok(self.request('PUT', '/finance/sku-costs', json={
+            'items': [{'shop_id': other, 'base_sku': 'Y1AA001'}], 'unit_cost': '5'}))
+        result = self.ok(self.query([self.shop, other]))
+        shops = {s['shop_id']: s for s in result['summaries']}
+        self.assertEqual(shops[self.shop]['calculated_unit_count'], 5)
+        self.assertEqual(shops[self.shop]['avg_profit_per_unit'], '7.84')
+        self.assertEqual(shops[other]['avg_profit_per_unit'], '-1.67')
+        self.assertEqual(result['total']['calculated_unit_count'], 11)
+        self.assertEqual(result['total']['avg_profit_per_unit'], '2.65')
 
     def test_pending_order_cost_total_across_pages_and_filters(self):
         self.ok(self.upload('erp', [erp(quantity=2), erp('waiting', quantity=3),
@@ -1347,7 +1361,10 @@ class FinanceTests(TestCase):
         workbook=load_workbook(BytesIO(response.content))
         self.assertEqual(workbook.active['H3'].value,12)
         self.assertEqual(workbook.active['I1'].value, '状态')
-        self.assertEqual(workbook.active.max_column, 14)
+        self.assertEqual(workbook.active.max_column, 15)
+        self.assertEqual(workbook.active['O1'].value, '件均利润')
+        self.assertEqual(workbook.active['O2'].value, 12)
+        self.assertEqual(workbook.active['O3'].value, 12)
         self.assertEqual(workbook.active['N1'].value, '总销量')
         self.assertEqual(workbook.active['N3'].value, 1)
         self.assertEqual(workbook.active['E1'].value, '商品成本')
