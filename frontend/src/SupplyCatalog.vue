@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SupplyConfirmDialog from './SupplyConfirmDialog.vue'
 import { categorySiteLabel } from './category-sites'
 import { shippingInsuranceError, shippingInsuranceSelection } from './tiktok-export'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -32,7 +33,7 @@ const canAdmin = computed(() => !!context.value?.can_admin)
 const tabs = computed(() => [
   { key: 'templates', label: '货盘模板' }, ...(canViewMaterials.value ? [{ key: 'materials', label: '货盘素材' }] : []),
   ...workspaceTabs,
-  ...(canManage.value ? [{ key: 'users', label: '用户与代理' }, { key: 'statistics', label: '数据统计' }] : []),
+  ...(canManage.value ? [{ key: 'template-titles', label: '模板标题库' }, { key: 'users', label: '用户与代理' }, { key: 'statistics', label: '数据统计' }] : []),
   ...(canAdmin.value ? [{ key: 'settings', label: 'AI 设置' }] : []),
 ])
 const templates = ref<any[]>([]), catalogs = ref<any[]>([]), materials = ref<any[]>([]), materialTotal = ref(0), materialPage = ref(1), materialPageSize = ref(20)
@@ -77,7 +78,11 @@ const showStrategy = ref(false), strategyEditing = ref<number | null>(null), str
 const strategyOptions = ref<any>(null), optionsLoading = ref(false), strategyError = ref(''), dialogError = ref('')
 const personalTitlesSite = ref<TitleSite>('MY')
 const personalTitleSearch = ref(''), personalTitlePage = ref(1), personalTitlePageSize = ref(20)
-const personalTitlesDialog = ref<{ template: { id: number; name: string }; site: TitleSite; mode: PersonalTitleDialogMode } | null>(null)
+const personalTitlesDialog = ref<{ shared: boolean; pick: boolean; template: { id: number; name: string }; site: TitleSite; mode: PersonalTitleDialogMode } | null>(null)
+const managingTitles = computed(() => tab.value === 'template-titles' && canManage.value)
+const titleWorkspace = computed(() => managingTitles.value || tab.value === 'my-titles')
+const syncSelection = ref<number[]>([])
+const strategySync = ref(false)
 const personalTitleCount = ref<number | null>(null), titleCountError = ref(''), titleCountRevision = ref(0)
 const strategyCatalogs = computed(() => catalogs.value.filter(catalog => catalog.site === strategyForm.value.title_site))
 const usageMaterial = ref<any>(null), usage = ref<SupplyUsageTask[]>([]), usageLoading = ref(false), jobDetail = ref<any>(null)
@@ -92,6 +97,36 @@ const matchedTitleTemplates = computed(() => {
   const search = personalTitleSearch.value.trim().toLocaleLowerCase()
   return publicTemplates.value.filter(item => item.name.toLocaleLowerCase().includes(search))
 })
+const allMatched = computed(() => matchedTitleTemplates.value.length > 0 &&
+  matchedTitleTemplates.value.every(item => syncSelection.value.includes(item.id)))
+const syncDialog = ref<{ ids: number[]; enabled: boolean; site: TitleSite } | null>(null)
+watch([tab, personalTitlesSite, personalTitleSearch, () => props.token], () => {
+  syncSelection.value = []
+  syncDialog.value = null
+})
+function openSyncDialog(enabled: boolean) {
+  dialogError.value = ''
+  syncDialog.value = { ids: [...syncSelection.value], enabled, site: personalTitlesSite.value }
+}
+function closeSyncDialog() {
+  if (!busy.value) syncDialog.value = null
+}
+function titleStats(item: any) { return item.title_stats?.[personalTitlesSite.value] }
+function lastChange(item: any) {
+  const change = item.title_changes?.[personalTitlesSite.value]
+  return change ? `${change.updated_by} · ${supplyTime(change.updated_at)}` : '—'
+}
+async function setSync(ids: number[], enabled: boolean, site = personalTitlesSite.value) {
+  const label = enabled ? '开启' : '关闭'
+  await action('sync-titles', async () => {
+    const { data } = await api.put('/supply/title-sync-settings', { site, template_ids: ids, enabled }, { headers: headers.value })
+    syncDialog.value = null
+    syncSelection.value = []
+    titleCountRevision.value++
+    await loadTemplates()
+    notice.value = `${titleMarket(site).siteName} · 已${label}同步，更新 ${data.changed} 个模板`
+  })
+}
 const personalTitlePages = computed(() => Math.max(1, Math.ceil(matchedTitleTemplates.value.length / personalTitlePageSize.value)))
 const visibleTitleTemplates = computed(() => {
   const start = (personalTitlePage.value - 1) * personalTitlePageSize.value
@@ -135,20 +170,20 @@ async ([open, mode, templateId, site], _, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   try {
-    const { data } = await api.get(`/supply/templates/${templateId}/my-titles`, {
-      headers: headers.value, params: { site, page_size: 1 }, signal: controller.signal,
+    const { data } = await api.get(`/supply/templates/${templateId}/title-availability`, {
+      headers: headers.value, params: { site }, signal: controller.signal,
     })
-    if (!controller.signal.aborted) personalTitleCount.value = data.total
+    if (!controller.signal.aborted) { personalTitleCount.value = data.available_count; strategySync.value = data.sync_enabled }
   } catch (e) {
     if (!controller.signal.aborted) titleCountError.value = fail(e, '加载个人标题数量失败')
   }
 })
-function openPersonalTitles(template: { id: number; name: string }, site: TitleSite, mode: PersonalTitleDialogMode) {
-  personalTitlesDialog.value = { template, site, mode }
+function openPersonalTitles(template: { id: number; name: string }, site: TitleSite, mode: PersonalTitleDialogMode, pick = false) {
+  personalTitlesDialog.value = { template, site, mode, shared: managingTitles.value, pick }
 }
 function refreshPersonalTitles() {
   titleCountRevision.value++
-  if (tab.value === 'my-titles') void refreshVisibleTemplates()
+  if (titleWorkspace.value) void refreshVisibleTemplates()
 }
 function startJobPolling() {
   if (pollTimer !== undefined) clearInterval(pollTimer)
@@ -169,7 +204,7 @@ function fail(e: any, fallback = '请求失败，请重试') {
 function clearManagementCache() {
   templatesScope.invalidate()
   closeUsage(); statisticsScope.invalidate(); usersScope.invalidate(); usersLoading.value=false
-  materialRequest++; listingRequest++; jobRequest++; managerRequest++; agentRequest++
+  materialRequest++; listingRequest++; jobRequest++; jobsLoading.value=false; managerRequest++; agentRequest++
   showListingPicker.value=false; listingCandidates.value=[]; listingSelectedIds.value=[]; listingTotal.value=0
   managers.value=[]; users.value=[]; agents.value=[]; statistics.value=null; materials.value=[]; jobs.value=[]
   templates.value=[]; templateGroups.value=[]; activeTemplateGroupId.value=null; selectedMaterialIds.value=[]; materialTotal.value=0; jobTotal.value=0
@@ -239,7 +274,7 @@ async function loadTemplates() {
   const request = templatesScope.start()
   const [templateResponse, groupResponse] = await Promise.all([
     api.get('/supply/templates', { headers: headers.value, signal: request.signal,
-      params: { include_title_counts: tab.value === 'my-titles' || undefined } }),
+      params: { include_title_counts: titleWorkspace.value || undefined } }),
     api.get('/supply/template-groups', { headers: headers.value, signal: request.signal }),
   ])
   if (stopped || !request.isCurrent()) return
@@ -249,7 +284,7 @@ async function loadTemplates() {
 }
 async function refreshVisibleTemplates() {
   templateClock.value = Date.now()
-  if (stopped || !props.token || document.hidden || !['templates', 'my-titles'].includes(tab.value) || loading.value || busy.value) return
+  if (stopped || !props.token || document.hidden || !['templates', 'my-titles', 'template-titles'].includes(tab.value) || loading.value || busy.value) return
   try { await loadTemplates() }
   catch (e: any) {
     if (!stopped && !axios.isCancel(e)) error.value = fail(e, '刷新模板失败')
@@ -291,8 +326,45 @@ function refreshVisibleMaterials() {
     && !loading.value && !materialsLoading.value && canViewMaterials.value) void loadMaterials(false, true)
 }
 async function loadStrategies() { strategies.value = list((await api.get('/supply/strategies', { headers: headers.value })).data) }
-async function loadJobs(silent = false) {
-  if (jobsLoading.value || stopped) return
+const selectedJobs = ref(new Set<number>())
+const deletableJob = (row: { state: string }) => ['completed', 'failed', 'cancelled'].includes(row.state)
+const pageJobIds = computed<number[]>(() => jobs.value.filter(deletableJob).map(row => row.id))
+const pageJobCount = computed(() => pageJobIds.value.filter(id => selectedJobs.value.has(id)).length)
+const pageChecked = computed(() => pageJobCount.value > 0 && pageJobCount.value === pageJobIds.value.length)
+watch([tab, jobsScope, () => props.token], () => selectedJobs.value.clear())
+
+function togglePageJobs() {
+  const checked = pageChecked.value
+  for (const id of pageJobIds.value) {
+    if (checked) selectedJobs.value.delete(id)
+    else selectedJobs.value.add(id)
+  }
+}
+
+function requestJobDeletion(ids: number[]) {
+  if (!ids.length || busy.value) return
+  const scope = jobsScope.value
+  pendingAction.value = {
+    title: ids.length === 1 ? '删除生成记录' : '批量删除生成记录',
+    summary: ids.length === 1 ? `确定删除任务 #${ids[0]} 的生成记录吗？` : `确定删除选中的 ${ids.length} 条生成记录吗？`,
+    confirmLabel: '确认删除',
+    run: () => action('delete-job-records', async () => {
+      try {
+        const { data } = await api.post('/supply/jobs/batch-delete', { ids, scope }, { headers: headers.value })
+        for (const id of ids) selectedJobs.value.delete(id)
+        notice.value = `已删除 ${data.deleted} 条生成记录`
+      } catch (e: any) {
+        if ([404, 409].includes(e.response?.status)) selectedJobs.value.clear()
+        throw e
+      } finally {
+        await loadJobs()
+      }
+    }),
+  }
+}
+
+async function loadJobs(silent = false): Promise<void> {
+  if (stopped || (silent && jobsLoading.value)) return
   const request=++jobRequest
   jobsLoading.value = true
   try {
@@ -300,9 +372,13 @@ async function loadJobs(silent = false) {
     if (stopped || request!==jobRequest) return
     jobs.value = list(data)
     jobTotal.value = data.total ?? jobs.value.length
+    if (jobPage.value > jobPages.value) {
+      jobPage.value = jobPages.value
+      return loadJobs()
+    }
     if (jobDetail.value) jobDetail.value = { ...jobDetail.value, ...jobs.value.find(item => item.id === jobDetail.value.id) }
   } catch (e: any) { if (!stopped && (!silent || [401,403].includes(e.response?.status))) error.value = fail(e, '加载生成记录失败') }
-  finally { jobsLoading.value = false }
+  finally { if (request === jobRequest) jobsLoading.value = false }
 }
 async function loadManagers() {
   const request = ++managerRequest
@@ -375,7 +451,7 @@ watch(tab, value => {
   if (value === 'settings') void action('load-settings', loadSettings)
   if (value === 'jobs') void loadJobs()
   if (value === 'materials') refreshVisibleMaterials()
-  if (value === 'my-titles') void refreshVisibleTemplates()
+  if (titleWorkspace.value) void refreshVisibleTemplates()
 }, { flush: 'sync' })
 async function toggleListing(row: any) {
   await action(`material-${row.id}`, async () => {
@@ -544,9 +620,27 @@ async function saveStrategy() {
     showStrategy.value = false; await loadStrategies(); notice.value = '策略已保存。'
   })
 }
-async function deleteStrategy(row: any) {
-  if (!confirm(`删除策略“${row.name}”？历史任务会保留。`)) return
-  await action('delete-strategy', async () => { await api.delete(`/supply/strategies/${row.id}`, { headers: headers.value }); await loadStrategies() })
+const pendingAction = ref<{
+  title: string; summary: string; effect?: string; confirmLabel: string; run: () => Promise<void>
+} | null>(null)
+watch([tab, () => props.token], () => { pendingAction.value = null })
+
+async function confirmAction() {
+  const pending = pendingAction.value
+  if (!pending || busy.value) return
+  await pending.run()
+  if (pendingAction.value === pending) pendingAction.value = null
+}
+
+function deleteStrategy({ id, name }: { id: number; name: string }) {
+  pendingAction.value = {
+    title: '删除生成策略', summary: `确定删除策略“${name}”吗？`,
+    effect: '删除后无法恢复，历史生成任务会保留。', confirmLabel: '确认删除',
+    run: () => action('delete-strategy', async () => {
+      await api.delete(`/supply/strategies/${id}`, { headers: headers.value })
+      await loadStrategies()
+    }),
+  }
 }
 async function submitStrategy(row: any) {
   await action(`submit-${row.id}`, async () => {
@@ -554,9 +648,15 @@ async function submitStrategy(row: any) {
     submissionKeys.complete(); jobPage.value=1; jobsScope.value='own'; await loadJobs(); tab.value = 'jobs'; notice.value = '任务已提交，后台完成后可在这里下载 Excel。'
   })
 }
-async function cancelJob(row: any) {
-  if (!confirm(`取消生成任务 #${row.id}？取消后不会自动恢复。`)) return
-  await action(`cancel-${row.id}`, async () => { await api.post(`/supply/jobs/${row.id}/cancel`, {}, { headers: headers.value }); await loadJobs() })
+function cancelJob({ id }: { id: number }) {
+  pendingAction.value = {
+    title: '取消生成任务', summary: `确定取消生成任务 #${id} 吗？`,
+    effect: '取消后任务不会自动恢复。', confirmLabel: '确认取消任务',
+    run: () => action(`cancel-${id}`, async () => {
+      await api.post(`/supply/jobs/${id}/cancel`, {}, { headers: headers.value })
+      await loadJobs()
+    }),
+  }
 }
 async function viewJob(row: any) {
   await action('job-detail', async () => { jobDetail.value = (await api.get(`/supply/jobs/${row.id}`, { headers: headers.value })).data })
@@ -586,8 +686,8 @@ async function downloadJob(row: any) {
 }
 async function exportPersonalTitles(template: { id: number; name: string }, site: TitleSite) {
   await action(`export-titles-${template.id}`, async () => {
-    await downloadSupplyWorkbook(`/supply/templates/${template.id}/my-titles/export`,
-      `个人标题_${site}_${template.name}.xlsx`, { site })
+    await downloadSupplyWorkbook(`/supply/templates/${template.id}/${managingTitles.value ? 'template-titles' : 'my-titles'}/export`,
+      `${managingTitles.value ? '模板标题' : '个人标题'}_${site}_${template.name}.xlsx`, { site })
   })
 }
 function editAgent(row?: any) { agentForm.value = { id: row?.id || null, name: row?.name || '' }; dialogError.value = ''; showAgent.value = true }
@@ -625,12 +725,17 @@ async function saveUser() {
     showUser.value = false; userForm.value.password = ''; await loadUsers(); notice.value = '货盘用户已保存。'
   })
 }
-async function toggleUser(row: any) {
-  if (row.is_active && !confirm(`停用“${row.name}”？该用户未完成任务会取消，并禁止下载。`)) return
-  await action(`user-${row.id}`, async () => {
-    await api.patch(`/supply/users/${row.id}`, { is_active: !row.is_active }, { headers: headers.value })
-    await loadUsers(); notice.value = row.is_active ? '账号已停用。' : '账号已恢复；到期时间不变。'
+function toggleUser({ id, name, is_active }: { id: number; name: string; is_active: boolean }) {
+  const run = () => action(`user-${id}`, async () => {
+    await api.patch(`/supply/users/${id}`, { is_active: !is_active }, { headers: headers.value })
+    await loadUsers()
+    notice.value = is_active ? '账号已停用。' : '账号已恢复；到期时间不变。'
   })
+  if (!is_active) return run()
+  pendingAction.value = {
+    title: '停用用户', summary: `确定停用用户“${name}”吗？`,
+    effect: '该用户未完成的任务将被取消，停用期间无法下载文件。', confirmLabel: '确认停用', run,
+  }
 }
 async function renew() {
   if (!Number.isInteger(renewMonths.value) || renewMonths.value < 1) { dialogError.value = '续期月数必须为正整数'; return }
@@ -755,7 +860,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
         <div class="supply-section-heading"><p>每个链接 5–9 个素材 SKU，每次生成 10–50 个商品组。同一账号每个 SKU 累计最多用于 3 个成功商品链接，含历史记录；重复下载 Excel 不计次。</p><button class="primary" :disabled="!!busy" @click="editStrategy()">新增策略</button></div>
         <div class="supply-table-wrap"><table><thead><tr><th>策略</th><th>产品模板</th><th>站点</th><th>类目库/店铺类型</th><th>类目</th><th>售价</th><th>生成数量</th><th>标题方式</th><th>侵权筛选</th><th>操作</th></tr></thead><tbody><tr v-for="row in strategies" :key="row.id"><td>{{row.name}}</td><td>{{templateLabel(row.template_id)}}</td><td>{{titleMarket(row.title_site || 'MY').siteName}}</td><td>{{strategyCatalogLabel(row.category_catalog_id)}}</td><td>{{row.category_name}}</td><td>{{row.price}}</td><td>{{row.sku_count}} SKU × {{row.link_count}} 链接</td><td>{{row.title_mode==='my_titles'?'我的标题':'词库生成'}}</td><td>{{infringementLabels[row.infringement_filter || 'include']}}</td><td><div class="supply-actions"><button class="primary" :disabled="!!busy || myActiveJob" @click="submitStrategy(row)">{{busy===`submit-${row.id}`?'提交中…':'生成表格'}}</button><button :disabled="!!busy" @click="editStrategy(row)">编辑</button><button class="danger" :disabled="!!busy" @click="deleteStrategy(row)">删除</button></div></td></tr></tbody></table></div><p v-if="myActiveJob" class="supply-help">你有一个未完成任务，完成或取消后可再次提交。</p><p v-if="!strategies.length" class="empty">尚未配置策略，创建策略后即可生成表格。</p>
       </section>
-      <section v-else-if="tab==='my-titles'" class="supply-title-workspace" aria-label="我的标题">
+      <section v-else-if="titleWorkspace" class="supply-title-workspace" :aria-label="managingTitles ? '模板标题库' : '我的标题'">
         <div class="supply-title-filters">
           <div class="supply-title-sites" role="group" aria-label="标题站点">
             <button v-for="market in titleMarkets" :key="market.site" type="button"
@@ -765,24 +870,32 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
           </div>
           <input v-model="personalTitleSearch" type="search" aria-label="搜索模板名称" placeholder="搜索模板名称" />
         </div>
+        <p v-if="managingTitles" class="supply-help">维护本站点的共享标题。保存后，开启同步的用户将在下一次生成或矩阵预览时使用最新内容。</p>
+        <div v-else class="supply-actions sync-batch">
+          <button class="primary" :disabled="!!busy || !syncSelection.length" @click="openSyncDialog(true)">批量开启同步</button>
+          <button class="secondary" :disabled="!!busy || !syncSelection.length" @click="openSyncDialog(false)">批量关闭同步</button>
+          <span>已选 {{syncSelection.length}} 个模板</span>
+        </div>
         <div class="supply-table-wrap supply-title-templates">
           <table :aria-label="`${titleMarket(personalTitlesSite).siteName}标题模板`">
-            <colgroup>
-              <col class="title-thumbnail-column" /><col class="title-template-column" /><col class="title-category-column" />
-              <col class="title-count-column" /><col class="title-operations-column" />
-            </colgroup>
             <thead><tr>
+              <th v-if="!managingTitles"><input type="checkbox" aria-label="全选所有匹配模板（含其他页）" title="全选所有匹配模板（含其他页）"
+                :checked="allMatched" :indeterminate="!!syncSelection.length && !allMatched" :disabled="!!busy || !matchedTitleTemplates.length"
+                @change="syncSelection=allMatched ? [] : matchedTitleTemplates.map(t=>t.id)" /></th>
               <th scope="col" class="title-thumbnail-cell">缩略图</th>
-              <th scope="col">模板</th>
-              <th scope="col">模板分类</th>
-              <th scope="col" class="title-count-cell">标题数量</th>
+              <th scope="col">模板 / 分类</th>
+              <th v-if="!managingTitles" scope="col">个人标题</th>
+              <th scope="col">模板标题</th>
+              <th v-if="managingTitles" scope="col">最近更新</th>
+              <template v-else><th scope="col">可用</th><th scope="col">整库同步</th></template>
               <th scope="col">操作</th>
             </tr></thead>
             <tbody>
-              <tr v-if="loading"><td colspan="5" class="empty" role="status">正在加载模板…</td></tr>
-              <tr v-else-if="!matchedTitleTemplates.length"><td colspan="5" class="empty">{{personalTitleSearch.trim() ? '没有匹配的模板。' : '暂无公开模板。'}}</td></tr>
+              <tr v-if="loading"><td :colspan="managingTitles ? 5 : 8" class="empty" role="status">正在加载模板…</td></tr>
+              <tr v-else-if="!matchedTitleTemplates.length"><td :colspan="managingTitles ? 5 : 8" class="empty">{{personalTitleSearch.trim() ? '没有匹配的模板。' : '暂无公开模板。'}}</td></tr>
               <template v-else>
                 <tr v-for="item in visibleTitleTemplates" :key="item.id">
+                  <td v-if="!managingTitles"><input v-model="syncSelection" type="checkbox" :value="item.id" :disabled="!!busy" :aria-label="`选择模板 ${item.name}`" /></td>
                   <td class="title-thumbnail-cell">
                     <button v-if="item.cover_url" class="title-template-thumbnail" type="button" :aria-label="`查看 ${item.name} 的封面`"
                       @click="preview={url:item.cover_url,name:item.name,kind:'template'}">
@@ -790,9 +903,16 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
                     </button>
                     <span v-else class="title-thumbnail-empty" aria-label="暂无封面">—</span>
                   </td>
-                  <td><strong>{{item.name}}</strong></td>
-                  <td class="title-template-category">{{item.group_name || '未分类'}}</td>
-                  <td class="title-count-cell">{{item.personal_title_counts ? (item.personal_title_counts[personalTitlesSite] ?? 0) : '—'}}</td>
+                  <td class="title-name"><strong>{{item.name}}</strong><small>{{item.group_name || '未分类'}}</small></td>
+                  <td v-if="!managingTitles">{{titleStats(item)?.personal_count ?? '—'}}</td>
+                  <td>{{titleStats(item)?.template_count ?? '—'}}<template v-if="managingTitles && titleStats(item)"> / {{titleStats(item).template_limit}}</template></td>
+                  <td v-if="managingTitles">{{lastChange(item)}}</td>
+                  <template v-else>
+                    <td><strong>{{titleStats(item)?.available_count ?? '—'}}</strong><small v-if="titleStats(item)?.sync_enabled && titleStats(item).overlap">去重 {{titleStats(item).overlap}}</small></td>
+                    <td><button class="sync-toggle" role="switch" :aria-checked="!!titleStats(item)?.sync_enabled"
+                      :aria-label="`${item.name} 整库同步`" :disabled="!!busy || !titleStats(item)"
+                      @click="setSync([item.id], !titleStats(item).sync_enabled)"></button></td>
+                  </template>
                   <td>
                     <div class="supply-actions supply-title-row-actions">
                       <button type="button" :aria-label="`查看 ${item.name} 的标题`"
@@ -803,6 +923,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
                         @click="openPersonalTitles(item, personalTitlesSite, 'import')">Excel 导入</button>
                       <button type="button" :aria-label="`为 ${item.name} 手动添加标题`"
                         @click="openPersonalTitles(item, personalTitlesSite, 'manual')">手动添加</button>
+                      <button v-if="!managingTitles" type="button" @click="openPersonalTitles(item, personalTitlesSite, 'list', true)">从模板库导入</button>
                     </div>
                   </td>
                 </tr>
@@ -819,12 +940,35 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
         </footer>
       </section>
       <section v-else-if="tab==='jobs'">
-        <div class="supply-section-heading"><p>后台处理期间可以离开页面；完成后下载 Excel，文件保留 7 天。</p><div class="supply-actions supply-job-controls"><select v-if="canManage" v-model="jobsScope" aria-label="任务范围" @change="jobPage=1;loadJobs()"><option value="own">我的任务</option><option value="company">公司任务</option></select><button class="secondary" :disabled="jobsLoading" @click="loadJobs()">刷新记录</button></div></div>
-        <div class="supply-table-wrap"><table><thead><tr><th>任务</th><th>策略</th><th v-if="canManage">用户 / 代理</th><th>状态</th><th>来源</th><th>进度</th><th>时间</th><th>是否已下载</th><th>文件 / 操作</th></tr></thead><tbody><tr v-for="row in jobs" :key="row.id"><td>#{{row.id}}</td><td class="supply-strategy-name">{{row.strategy_name || '—'}}</td><td v-if="canManage">{{row.user_name || '—'}}<small>{{row.agent_name || '内部使用'}}</small></td><td><span :class="['supply-tag',row.state]">{{supplyJobLabels[row.state] || row.state}}</span><small v-if="row.error" class="error">{{row.error}}</small></td><td><span class="supply-tag">{{supplyJobSourceLabels[row.source] || supplyJobSourceLabels.unknown}}</span></td><td>{{supplyStageLabels[row.stage] || row.stage || '等待处理'}}<small>{{progressLabel(row)}}</small></td><td>{{supplyTime(row.created_at)}}<small v-if="row.completed_at">完成：{{supplyTime(row.completed_at)}}</small></td><td>
+        <div class="supply-section-heading jobs-heading">
+          <p>后台处理期间可以离开页面；完成后下载 Excel，文件保留 7 天。</p>
+          <div class="supply-actions supply-job-controls">
+            <select v-if="canManage" v-model="jobsScope" aria-label="任务范围" :disabled="!!busy || jobsLoading" @change="jobPage=1;loadJobs()">
+              <option value="own">我的任务</option><option value="company">公司任务</option>
+            </select>
+            <template v-if="selectedJobs.size">
+              <span>已选 {{selectedJobs.size}} 条</span>
+              <button :disabled="!!busy" @click="selectedJobs.clear()">清空已选</button>
+            </template>
+            <button class="job-batch-delete" :disabled="!!busy || jobsLoading || !selectedJobs.size || selectedJobs.size > 1000"
+              @click="requestJobDeletion([...selectedJobs])">批量删除</button>
+            <button class="secondary" :disabled="jobsLoading || !!busy" @click="loadJobs()">刷新记录</button>
+          </div>
+        </div>
+        <p v-if="selectedJobs.size > 1000" role="alert" class="error">单次最多删除 1000 条生成记录，请减少勾选。</p>
+        <div class="supply-table-wrap"><table><thead><tr>
+          <th class="job-check"><input type="checkbox" aria-label="全选本页已结束的任务" title="全选本页已结束的任务"
+            :checked="pageChecked" :indeterminate="pageJobCount > 0 && !pageChecked"
+            :disabled="!!busy || jobsLoading || !pageJobIds.length" @change="togglePageJobs" /></th>
+          <th>任务</th><th>策略</th><th v-if="canManage">用户 / 代理</th><th>状态</th><th>来源</th><th>进度</th><th>时间</th><th>是否已下载</th><th>文件 / 操作</th></tr></thead><tbody><tr v-for="row in jobs" :key="row.id">
+          <td class="job-check"><input type="checkbox" v-model="selectedJobs" :value="row.id" :aria-label="`选择生成记录 #${row.id}`"
+            :title="deletableJob(row) ? undefined : '任务结束后可删除'" :disabled="!!busy || jobsLoading || !deletableJob(row)" /></td>
+          <td>#{{row.id}}</td><td class="supply-strategy-name">{{row.strategy_name || '—'}}</td><td v-if="canManage">{{row.user_name || '—'}}<small>{{row.agent_name || '内部使用'}}</small></td><td><span :class="['supply-tag',row.state]">{{supplyJobLabels[row.state] || row.state}}</span><small v-if="row.error" class="error">{{row.error}}</small></td><td><span class="supply-tag">{{supplyJobSourceLabels[row.source] || supplyJobSourceLabels.unknown}}</span></td><td>{{supplyStageLabels[row.stage] || row.stage || '等待处理'}}<small>{{progressLabel(row)}}</small></td><td>{{supplyTime(row.created_at)}}<small v-if="row.completed_at">完成：{{supplyTime(row.completed_at)}}</small></td><td>
           <span class="supply-tag" :class="row.downloaded ? 'downloaded' : 'not-downloaded'">
             {{row.downloaded ? '已下载' : '未下载'}}
           </span>
-        </td><td><div class="supply-actions"><button v-if="canDownload(row)" class="primary" :disabled="!!busy" @click="downloadJob(row)">{{busy===`download-${row.id}`?'下载中…':'下载 Excel'}}</button><span v-else>{{supplyFileStatus(row)}}</span><button :disabled="!!busy" @click="viewJob(row)">详情</button><button v-if="unfinishedSupplyJob(row)" class="danger" :disabled="!!busy" @click="cancelJob(row)">取消</button></div><small v-if="row.output_expires_at">到期：{{supplyTime(row.output_expires_at)}}</small></td></tr></tbody></table></div><p v-if="!jobs.length" class="empty">暂无生成记录。</p><footer class="supply-pagination"><span>共 {{jobTotal}} 条</span><label>每页<select v-model.number="jobPageSize" :disabled="jobsLoading" @change="jobPage=1;loadJobs()"><option :value="30">30</option><option :value="50">50</option><option :value="100">100</option></select>条</label><button :disabled="jobsLoading || jobPage===1" @click="jobPage--;loadJobs()">上一页</button><span>{{jobPage}} / {{jobPages}}</span><button :disabled="jobsLoading || jobPage>=jobPages" @click="jobPage++;loadJobs()">下一页</button></footer>
+        </td><td><div class="supply-actions"><button v-if="canDownload(row)" class="primary" :disabled="!!busy" @click="downloadJob(row)">{{busy===`download-${row.id}`?'下载中…':'下载 Excel'}}</button><span v-else>{{supplyFileStatus(row)}}</span><button :disabled="!!busy" @click="viewJob(row)">详情</button><button v-if="unfinishedSupplyJob(row)" class="danger" :disabled="!!busy" @click="cancelJob(row)">取消</button>
+          <button v-else-if="deletableJob(row)" class="danger" :disabled="!!busy || jobsLoading" @click="requestJobDeletion([row.id])">删除</button></div><small v-if="row.output_expires_at">到期：{{supplyTime(row.output_expires_at)}}</small></td></tr></tbody></table></div><p v-if="!jobs.length" class="empty">暂无生成记录。</p><footer class="supply-pagination"><span>共 {{jobTotal}} 条</span><label>每页<select v-model.number="jobPageSize" :disabled="jobsLoading" @change="jobPage=1;loadJobs()"><option :value="30">30</option><option :value="50">50</option><option :value="100">100</option></select>条</label><button :disabled="jobsLoading || jobPage===1" @click="jobPage--;loadJobs()">上一页</button><span>{{jobPage}} / {{jobPages}}</span><button :disabled="jobsLoading || jobPage>=jobPages" @click="jobPage++;loadJobs()">下一页</button></footer>
       </section>
       <section v-else-if="tab==='users' && canManage">
         <div class="supply-section-heading"><h3>货盘管理</h3></div>
@@ -913,13 +1057,34 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
     <div v-if="showStrategy" class="modal-backdrop" @click.self="!busy && (showStrategy=false)"><section v-dialog-focus="{close:()=>{showStrategy=false},busy:!!busy}" class="modal-card supply-dialog supply-strategy-dialog" role="dialog" aria-modal="true" aria-labelledby="supply-strategy-title"><button class="modal-close" :disabled="!!busy" aria-label="关闭策略" @click="showStrategy=false">×</button><h2 id="supply-strategy-title">{{strategyEditing?'编辑':'新增'}}生成策略</h2><form @submit.prevent="saveStrategy"><div class="supply-form-grid"><label>策略名称<input v-model="strategyForm.name" required maxlength="100"/></label><label>公开产品模板<TemplateSelect v-model="strategyForm.template_id" required :templates="publicTemplates"/></label><label>站点<select v-model="strategyForm.title_site" required><option v-for="market in titleMarkets" :key="market.site" :value="market.site">{{market.siteName}} · {{market.languageName}}</option></select></label><label>标题方式<select v-model="strategyForm.title_mode"><option value="word_library">词库生成</option><option value="my_titles">从我的标题选用</option></select></label><label>类目库 / 店铺类型<select v-model="strategyForm.category_catalog_id" required @change="loadStrategyOptions()"><option :value="null" disabled>请选择类目库</option><option v-for="row in strategyCatalogs" :key="row.id" :value="row.id">{{row.name}}（{{catalogLabel(row.template_type)}} · {{categorySiteLabel(row.site)}}）</option></select></label><div class="supply-field"><span>商品类目</span><SearchableSelect v-model="strategyForm.category_name" :options="strategyOptions?.categories || []" value-key="name" label-key="name" :disabled="optionsLoading" placeholder="请选择商品类目" @change="strategyForm.attributes={}"/></div><label>售价<input v-model="strategyForm.price" type="number" step="0.01" min="0.01" max="999999" required/></label><label>库存<input v-model.number="strategyForm.stock" type="number" min="0" max="999999" step="1" required/></label><label v-if="strategyOptions?.capabilities?.supports_cod !== false">货到付款（COD）<select v-model="strategyForm.cod"><option value="Y">Y</option><option value="N">N</option></select></label><label v-if="strategyOptions?.capabilities?.supports_shipping_insurance">运输保险（Shipping insurance）<select v-model="strategyForm.shipping_insurance" required><option v-for="value in strategyOptions.shipping_insurance_options" :key="value" :value="value">{{value}}</option></select><small>仅适用于 Tokopedia，默认 Optional。</small></label><label>每个链接素材 SKU 数<input v-model.number="strategyForm.sku_count" type="number" min="5" max="9" step="1" required/></label><label>侵权筛选<select v-model="strategyForm.infringement_filter"><option value="exclude">过滤侵权</option><option value="include">不过滤侵权</option><option value="only">全部侵权</option></select></label><label>链接数量<input v-model.number="strategyForm.link_count" type="number" min="10" max="50" step="1" required/></label></div><p class="supply-help">预计 {{expectedRows.toLocaleString()}} 个数据行 / 最多 4,994 行。每个素材按 {{selectedTemplate?.sizes?.length || 1}} 个尺码展开。</p><p class="supply-help">过滤侵权：仅使用不侵权素材；不过滤侵权：允许两种状态；全部侵权：仅使用侵权素材。任务采用提交时的标记。</p><p v-if="optionsLoading" class="supply-help">正在加载类目与属性…</p><section v-if="categoryAttributes.length" class="supply-attributes"><h3>类目属性</h3><div class="supply-form-grid"><label v-for="field in categoryAttributes" :key="field.field"><span>{{field.label || field.field}}<b v-if="field.required" class="required"> *</b></span><input v-model="strategyForm.attributes[field.field]" type="text" maxlength="500" :required="field.required" :placeholder="field.options?.length?'填写模板支持值':'按商品实际信息填写'"/><small v-if="field.options?.length">支持值：{{field.options.join('、')}}</small><small v-if="field.input_mode==='multiple'">多个值用逗号分隔。</small></label></div></section>
       <div v-if="strategyForm.title_mode==='my_titles' && selectedTemplate" class="supply-actions supply-title-availability">
         <span v-if="titleCountError" class="error" role="alert">{{titleCountError}}</span>
-        <span v-else-if="personalTitleCount===null">正在加载个人标题数量…</span>
-        <span v-else aria-live="polite">可用 {{personalTitleCount}} 条标题<span v-if="titleShortage">，生成前还需补充 {{titleShortage}} 条</span></span>
+        <span v-else-if="personalTitleCount===null">正在加载可用标题数量…</span>
+        <span v-else aria-live="polite">{{strategySync ? '个人 + 模板（去重后）' : '个人标题'}} · 可用 {{personalTitleCount}} 条标题<span v-if="titleShortage">，生成前还需补充 {{titleShortage}} 条</span></span>
         <button type="button" :disabled="!!busy" @click="openPersonalTitles(selectedTemplate,strategyForm.title_site,'manual')">添加标题</button>
       </div>
       <p v-if="strategyForm.title_mode==='word_library'" class="supply-help">提交前请管理员在“标题词库 → 对应站点 → 模板配置”中完善产品分类、性别、年龄及确认属性。站点兜底标题保存后即可使用，未设置时使用英文兜底。</p><p v-if="strategyError || dialogError" class="error" role="alert">{{strategyError || dialogError}}</p><div class="modal-actions"><button type="button" class="ghost" :disabled="!!busy" @click="showStrategy=false">取消</button><button class="primary" :disabled="!!busy || optionsLoading || !strategyOptions">{{busy==='strategy'?'保存中…':'保存策略'}}</button></div></form></section></div>
+    <SupplyConfirmDialog v-if="pendingAction" :title="pendingAction.title" :summary="pendingAction.summary"
+      :effect="pendingAction.effect" :confirm-label="pendingAction.confirmLabel" danger :busy="!!busy"
+      @cancel="pendingAction=null" @confirm="confirmAction" />
+    <div v-if="syncDialog" class="modal-backdrop" @click.self="closeSyncDialog">
+      <section v-dialog-focus="{ close: closeSyncDialog, busy: !!busy }" class="modal-card sync-confirm"
+        role="dialog" aria-modal="true" aria-labelledby="sync-title" aria-describedby="sync-summary sync-effect">
+        <button class="modal-close" :disabled="!!busy" aria-label="关闭弹窗" @click="closeSyncDialog">×</button>
+        <h2 id="sync-title">{{syncDialog.enabled ? '批量开启同步' : '批量关闭同步'}}</h2>
+        <p id="sync-summary">已选择{{titleMarket(syncDialog.site).siteName}}站点的 <strong>{{syncDialog.ids.length}}</strong> 个模板。</p>
+        <p id="sync-effect">{{syncDialog.enabled
+          ? '开启后，将从个人标题和模板标题中去重抽取。'
+          : '关闭后，将只使用个人标题，已导入的标题会保留。'}}</p>
+        <p v-if="dialogError" class="error" role="alert">{{dialogError}}</p>
+        <div class="modal-actions">
+          <button class="secondary" :disabled="!!busy" @click="closeSyncDialog">取消</button>
+          <button class="primary" :disabled="!!busy" @click="setSync(syncDialog.ids, syncDialog.enabled, syncDialog.site)">
+            {{busy ? '提交中…' : syncDialog.enabled ? '确认开启' : '确认关闭'}}
+          </button>
+        </div>
+      </section>
+    </div>
     <SupplyPersonalTitles v-if="personalTitlesDialog" :api="api" :headers="headers"
-      :template="personalTitlesDialog.template" :site="personalTitlesDialog.site" :mode="personalTitlesDialog.mode" :failure="fail"
+      :shared="personalTitlesDialog.shared" :pick="personalTitlesDialog.pick" :template="personalTitlesDialog.template" :site="personalTitlesDialog.site" :mode="personalTitlesDialog.mode" :failure="fail"
       @close="personalTitlesDialog=null" @changed="refreshPersonalTitles" />
     <div v-if="templateEditing" class="modal-backdrop" @click.self="!busy && (templateEditing=null)"><section v-dialog-focus="{close:()=>{templateEditing=null},busy:!!busy}" class="modal-card supply-dialog" role="dialog" aria-modal="true" aria-labelledby="supply-fallback-title"><button class="modal-close" :disabled="!!busy" aria-label="关闭" @click="templateEditing=null">×</button><h2 id="supply-fallback-title">{{templateEditing.name}} · 兜底基础标题</h2><p>货盘按策略所选站点的词库生成标题，失败时优先使用对应语言的兜底标题；未设置时使用下方兜底标题。站点兜底标题在“标题词库 → 对应站点 → 模板配置”中维护。</p><form @submit.prevent="saveFallback"><label>货盘兜底标题<textarea v-model="fallbackTitle" rows="4" :minlength="SUPPLY_TITLE_MINIMUM" :maxlength="SUPPLY_TITLE_MAXIMUM" required placeholder="Printed Long Sleeve Nursing Maxi Dress"></textarea></label><p v-if="dialogError" class="error" role="alert">{{dialogError}}</p><div class="modal-actions"><button class="primary" :disabled="!!busy">保存货盘兜底标题</button></div></form></section></div>
     <div v-if="showAgent" class="modal-backdrop" @click.self="!busy && (showAgent=false)"><section v-dialog-focus="{close:()=>{showAgent=false},busy:!!busy}" class="modal-card supply-dialog" role="dialog" aria-modal="true" aria-labelledby="supply-agent-title"><button class="modal-close" :disabled="!!busy" aria-label="关闭" @click="showAgent=false">×</button><h2 id="supply-agent-title">{{agentForm.id?'编辑':'新增'}}代理</h2><form @submit.prevent="saveAgent"><label>代理名称<input v-model="agentForm.name" maxlength="100" required/></label><p v-if="dialogError" class="error" role="alert">{{dialogError}}</p><div class="modal-actions"><button class="primary" :disabled="!!busy">保存代理</button></div></form></section></div>
@@ -985,15 +1150,26 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
 .supply-title-sites{display:inline-flex;gap:4px;padding:4px;background:var(--erp-surface-subtle);border:1px solid var(--erp-border);border-radius:10px}
 .supply-title-sites button{min-height:34px;padding:6px 15px;border-radius:7px;color:var(--erp-muted);font-size:13px;white-space:nowrap}
 .supply-title-sites button[aria-pressed=true]{background:var(--erp-surface,#fff);color:var(--erp-primary);box-shadow:0 1px 3px #1623381a;font-weight:650}
-.supply-title-templates table{table-layout:fixed}
-.title-template-column{width:22%}
-.title-category-column{width:24%}
-.title-count-column{width:16%}
-.title-thumbnail-column{width:90px}
-.supply-title-templates :is(.title-count-cell,.title-thumbnail-cell){text-align:center}
-.title-count-cell{font-variant-numeric:tabular-nums}
-.supply-title-templates tbody td{vertical-align:middle}
-.supply-title-templates strong,.title-template-category{overflow-wrap:anywhere}
+.sync-batch{margin:12px 0;color:var(--erp-muted);font-size:13px}
+.sync-confirm{position:relative;width:min(420px,calc(100vw - 32px));padding:24px;border-radius:16px}
+.sync-confirm h2{margin:0 36px 18px 0;font-size:19px}
+.sync-confirm p{margin:8px 0;font-size:14px;line-height:1.65}
+.sync-confirm strong{color:var(--erp-primary)}
+.sync-confirm #sync-effect{color:var(--erp-muted)}
+.sync-confirm .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:22px}
+.sync-batch button{min-height:32px;padding:6px 12px;border-radius:7px}
+.sync-batch .primary{background:var(--erp-primary);color:white}
+.sync-batch .secondary{background:#e2e8f0;color:#334155}
+.sync-batch button:disabled{opacity:.65;cursor:not-allowed}
+.supply-title-templates table{table-layout:auto;min-width:790px}
+.supply-title-templates input[type=checkbox]{width:16px;height:16px;vertical-align:middle;margin:0}
+.supply-title-templates th{white-space:nowrap}
+.supply-title-templates tbody td{vertical-align:middle;font-variant-numeric:tabular-nums}
+.supply-title-templates .title-name{min-width:100px;max-width:250px;overflow-wrap:anywhere}
+.supply-title-templates small{display:block;font-size:12px;color:var(--erp-muted);margin-top:3px;white-space:normal}
+.supply-title-templates .sync-toggle{display:inline-flex;align-items:center;vertical-align:middle;border:none;background:none;padding:6px}
+.sync-toggle:before{content:"";width:30px;height:18px;border-radius:12px;background:radial-gradient(circle at 9px 9px,white 6px,transparent 7px),#94a3b8}
+.sync-toggle[aria-checked=true]:before{background:radial-gradient(circle at 21px 9px,white 6px,transparent 7px),var(--erp-primary)}
 .title-template-thumbnail{display:inline-block;width:44px;height:44px;padding:0;border:1px solid var(--erp-border);border-radius:7px;overflow:hidden;vertical-align:middle;cursor:zoom-in}
 .title-template-thumbnail img{display:block;width:100%;height:100%;object-fit:cover}
 .title-thumbnail-empty{color:var(--erp-muted)}
@@ -1003,12 +1179,10 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
 .supply-title-templates .supply-title-row-actions button:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
 .supply-title-workspace .supply-pagination{margin-top:0}
 @media(max-width:1050px){
-  .title-category-column{width:22%}.title-thumbnail-column{width:68px}.title-count-column{width:88px}
   .supply-table-wrap.supply-title-templates :is(th,td){padding:10px}
   .supply-title-templates .supply-title-row-actions{gap:0 10px}
 }
 @media(max-width:670px){
-  .title-template-column{width:auto}.title-category-column{width:19%}.title-thumbnail-column{width:34px}.title-count-column{width:48px}.title-operations-column{width:30%}
   .title-template-thumbnail{width:24px;height:27px;border-radius:4px}
   .supply-table-wrap.supply-title-templates :is(th,td){padding:9px 5px;min-width:0}
   .supply-table-wrap.supply-title-templates th{font-size:12px;white-space:normal}
@@ -1058,7 +1232,11 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
 .supply-ai-dialog label{display:block;color:inherit}
 .supply-ai-dialog input{padding:12px;border-color:var(--erp-control-border);border-radius:10px}
 .supply-catalog{min-width:0}.supply-section-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}.supply-section-heading h3{margin:0}.supply-section-heading p{color:#64748b;margin:6px 0}.supply-tabs{overflow-x:auto}.supply-tabs button{flex-shrink:0;white-space:nowrap}.supply-message,.supply-notice{padding:12px 16px;border-radius:8px;margin:12px 0}.supply-message{background:#fff1f2}.supply-notice{background:#effaf3;color:#166534}.supply-filters{display:flex;flex-wrap:wrap;align-items:end;gap:12px;background:#fff;border:1px solid #e2e8f0;padding:16px;border-radius:12px;margin-bottom:18px}.supply-filters label{min-width:140px;flex:1;margin:0}.supply-catalog label,.supply-field{display:flex;flex-direction:column;gap:8px;color:#475569;font-size:13px}.supply-catalog input,.supply-catalog select,.supply-catalog textarea{border:1px solid #d8dfeb;border-radius:7px;background:white;padding:9px 11px;width:100%;font:inherit;color:#0f172a;box-sizing:border-box}.supply-catalog input[type=checkbox]{width:auto;accent-color:var(--erp-primary)}.supply-catalog input:focus,.supply-catalog select:focus,.supply-catalog textarea:focus{outline:2px solid #a5b4fc;outline-offset:1px}.supply-catalog button:disabled{opacity:.5;cursor:not-allowed}.supply-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.supply-actions button{font-size:12px;padding:8px 11px;white-space:nowrap}.supply-check{flex-direction:row!important;align-items:center;white-space:nowrap}.supply-material-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}.supply-material{position:relative;overflow:hidden;background:white;border:1px solid #e2e8f0;border-radius:12px}.supply-image{width:100%;height:220px;border:0!important;border-radius:0!important;background:#f4f6fa!important;padding:0!important}.supply-image img{width:100%;height:100%;object-fit:contain}.supply-select{position:absolute;left:10px;top:10px;background:white;border-radius:5px;padding:7px}.supply-material-body{padding:14px;display:flex;flex-direction:column;gap:9px}.supply-material-body b{font-size:14px;overflow-wrap:anywhere}.supply-material small,.supply-table-wrap small{font-size:12px;color:#64748b;display:block}.supply-tags{display:flex;gap:7px;flex-wrap:wrap}.supply-tag{display:inline-flex;padding:4px 8px;background:#f1f5f9;border-radius:6px;color:#64748b;white-space:nowrap;font-size:12px}.supply-tag.completed{background:#eaf9ef;color:#167144}.supply-tag.failed{background:#fff0f0;color:#b42318}.supply-tag.retry_wait{background:#fff6df;color:#9a6700}.supply-tag.running,.supply-tag.queued{background:#eef2ff;color:#465fe0}.supply-usage-button{padding:0!important;text-align:left!important;color:var(--erp-primary)!important;font-size:12px;border:0!important;background:transparent!important}.supply-pagination{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:20px;color:#64748b;font-size:13px}.supply-pagination label{flex-direction:row;align-items:center}.supply-pagination select{width:75px}.supply-template-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}.supply-card{border:1px solid #e2e8f0;border-radius:12px;padding:20px;background:#fff}.supply-card p{color:#64748b;font-size:13px;line-height:1.6}.supply-fallback{min-height:44px;overflow-wrap:anywhere}.supply-table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:10px;background:white;margin:14px 0 24px}.supply-table-wrap table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}.supply-table-wrap th{background:#f8fafc;color:#64748b;font-weight:500;padding:12px 16px;white-space:nowrap}.supply-table-wrap td{padding:14px 16px;border-top:1px solid #eef1f5;vertical-align:top;min-width:85px}.supply-table-wrap small{margin-top:7px;max-width:250px;overflow-wrap:anywhere}.supply-help{color:#64748b;font-size:13px;line-height:1.7}.supply-email{overflow-wrap:anywhere}.supply-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:26px}.supply-metrics article{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.supply-metrics span{font-size:13px;color:#64748b}.supply-metrics b{font-size:28px}.supply-settings{max-width:620px;margin-bottom:24px}.supply-settings label{margin:16px 0}.supply-dialog{position:relative;width:min(560px,calc(100vw - 32px));max-height:90vh;overflow:auto;padding:28px}.supply-dialog p{color:#64748b;line-height:1.65;font-size:13px}.supply-dialog p.error{color:#b42318}.supply-dialog form>label{margin-top:16px}.supply-strategy-dialog,.supply-wide-dialog{width:min(900px,calc(100vw - 32px))}.supply-form-grid,.supply-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.supply-attributes{border-top:1px solid #e2e8f0;padding-top:8px;margin:20px 0}.supply-attributes small{line-height:1.6;color:#64748b;overflow-wrap:anywhere}.supply-image-dialog{text-align:center}.supply-image-dialog img{max-width:100%;max-height:70vh;object-fit:contain}.supply-detail-grid{font-size:13px;color:#64748b}.supply-link-preview{border-top:1px solid #e2e8f0;padding:16px 0}.supply-link-images{display:flex;gap:8px;overflow:auto}.supply-link-images img{width:100px;height:100px;object-fit:contain;background:#f8fafc}.required{color:#dc2626}@media(max-width:800px){.supply-section-heading{flex-wrap:wrap}.supply-form-grid,.supply-detail-grid{grid-template-columns:1fr}.supply-metrics{grid-template-columns:repeat(2,1fr)}.supply-dialog{padding:24px 18px}.supply-pagination{flex-wrap:wrap;justify-content:center}.supply-material-grid{grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}}
-.supply-job-controls{flex-wrap:nowrap}
+.supply-section-heading.jobs-heading,.supply-actions.supply-job-controls{flex-wrap:wrap}
+.supply-job-controls button.job-batch-delete{background:#b42318;color:white;border:0;border-radius:8px;padding:0 14px}
+.supply-job-controls button.job-batch-delete:disabled{opacity:.45;cursor:not-allowed}
+.supply-table-wrap .job-check{width:42px;min-width:42px;text-align:center}
+.job-check input[type=checkbox]{width:16px;height:16px;margin:0;vertical-align:middle}
 .supply-job-controls select,.supply-job-controls button{height:36px;box-sizing:border-box;margin:0;font-size:13px}
 .supply-job-controls select{width:auto;min-width:120px}
 .supply-template-grid{grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr))}

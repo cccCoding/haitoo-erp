@@ -106,6 +106,64 @@ class SupplyMysqlTests(unittest.TestCase):
             titles = db.scalars(select(SupplyPersonalTitle).where(SupplyPersonalTitle.template_id == template_id)).all()
             self.assertEqual(len(titles), 1)
 
+    def test_concurrent_template_import_and_streaming_selection(self):
+        from app.models import ProductTemplate
+        from app.supply_catalog import (SyncInput, PersonalTitleBatch, CopyTitlesInput, add_shared, copy_shared,
+                                        shared_titles, sync_titles)
+        from app.supply_personal_titles import choose_titles
+
+        with self.sessions.begin() as db:
+            template = ProductTemplate(company_id=self.company_id, name="模板标题测试", supply_public=True)
+            db.add(template)
+            db.flush()
+            key = template.id
+        with self.sessions() as db:
+            user = db.get(User, self.user_ids[0])
+            add_shared(key, "MY", PersonalTitleBatch(rows=[
+                {"row": i, "title": f"Gaun Wanita Lengan Panjang Motif Bunga {i}"} for i in range(1, 512)
+            ]), user, db)
+            version = shared_titles(key, "MY", page=1, page_size=20, user=user, db=db)["version"]
+            sync_titles(SyncInput(template_ids=[key], site="MY", enabled=True), user, db)
+        barrier = threading.Barrier(2)
+
+        def copy_titles(_):
+            with self.sessions() as db:
+                user = db.get(User, self.user_ids[0])
+                barrier.wait(timeout=10)
+                return copy_shared(key, "MY", CopyTitlesInput(all_version=version), user, db)["added"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(copy_titles, range(2))), [0, 511])
+        with self.sessions() as db:
+            user = db.get(User, self.user_ids[0])
+            result = choose_titles(db, user, dict(template_id=key, title_mode="my_titles", link_count=30))
+            self.assertEqual(result["available_count"], 511)
+            self.assertEqual({t["title_origin"] for t in result["titles"]}, {"personal"})
+
+    def test_concurrent_personal_additions_respect_last_slot(self):
+        from app.models import ProductTemplate
+        from app.supply_catalog import PersonalTitleBatch, add_personal_titles
+
+        with self.sessions.begin() as db:
+            template = ProductTemplate(company_id=self.company_id, name="标题上限并发测试", supply_public=True)
+            db.add(template)
+            db.flush()
+            key = template.id
+        barrier = threading.Barrier(2)
+
+        def attempt(index):
+            with self.sessions() as db:
+                user = db.get(User, self.user_ids[0])
+                payload = PersonalTitleBatch(rows=[{"row": 1, "title": f"Gaun Wanita Motif Lengan Panjang {index}"}])
+                barrier.wait(timeout=10)
+                try:
+                    return add_personal_titles(key, "MY", payload, user, db)["added"]
+                except HTTPException as exc:
+                    return exc.status_code
+
+        with patch("app.supply_personal_titles.PERSONAL_LIMIT", 1), ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(attempt, range(2))), [1, 422])
+
     def test_parallel_matrix_and_manual_submissions_allow_one_active_task(self):
         from app.hub_v5 import listing
         from app.hub_v5.models import MatrixCompany, MatrixItem, MatrixRun

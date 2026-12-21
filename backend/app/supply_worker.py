@@ -294,7 +294,8 @@ def prepare_job(db, job):
         if parameters["title_mode"] == MY_TITLES:
             title_context = {}
             for link, selected in zip(links, selection["titles"], strict=True):
-                link.update(title=selected["title"], title_source=MY_TITLES)
+                link.update(title=selected["title"], title_source=MY_TITLES,
+                            title_origin=selected.get("title_origin", "personal"))
             job.stage = "excel"
             links_done = len(links)
         else:

@@ -36,7 +36,7 @@ export const supplyStageLabels: Record<string, string> = {
 export function unfinishedSupplyJob(job: { state: string }): boolean {
   return ['queued', 'running', 'retry_wait'].includes(job.state)
 }
-export function supplyTitleDiagnostics(link: { title?: string; title_source?: string; title_warnings?: unknown }) {
+export function supplyTitleDiagnostics(link: { title?: string; title_source?: string; title_origin?: string; title_warnings?: unknown }) {
   const warnings = [...new Set(Array.isArray(link.title_warnings)
     ? link.title_warnings.filter((value): value is string => typeof value === 'string' && !!value.trim()) : [])]
   const failurePrefix = 'AI 标题生成失败：'
@@ -46,7 +46,7 @@ export function supplyTitleDiagnostics(link: { title?: string; title_source?: st
   return {
     isFallback,
     sourceLabel: isFallback ? '兜底标题' : link.title_source === 'ai' ? 'AI 生成' :
-      link.title_source === 'my_titles' ? '我的标题' : link.title ? '标题来源未记录' : '等待生成',
+      link.title_source === 'my_titles' ? (link.title_origin === 'template' ? '模板标题' : '个人标题') : link.title ? '标题来源未记录' : '等待生成',
     error: reasons.join('；') || (isFallback ? '历史记录未保存具体失败原因' : ''),
     warnings: warnings.filter(value => !value.startsWith(failurePrefix)),
   }

@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, PositiveInt, field_validator
-from sqlalchemy import case, func, insert, or_, select, update
+from sqlalchemy import case, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from .credentials import decrypt_secret, encrypt_secret
 from .database import get_db
 from .models import (Company, MaterialAsset, OperatorGroup, ProductTemplate, Role, SupplyAgent, SupplyAudit,
                      SupplyJob, SupplyJobMaterial, SupplyPersonalTitle, SupplyStrategy, SupplyTemplateCount, TemplateGroup,
+                     SupplyTemplateTitle, SupplyTitleSyncSetting,
                      TiktokCategoryCatalog, User)
 from .security import current_user, hash_password
 from .tiktok_export import catalog_listing_options
@@ -384,17 +385,13 @@ def templates(include_title_counts: bool = False, user=Depends(supply_actor), db
         query = query.where(ProductTemplate.supply_public.is_(True))
     groups = {group.id: group.name for group in db.scalars(select(TemplateGroup).where(
         or_(TemplateGroup.company_id == user.company_id, TemplateGroup.is_platform.is_(True)))).all()}
-    title_counts = {}
+    templates_with_counts = db.execute(query.order_by(ProductTemplate.id)).all()
     if include_title_counts:
-        counts = select(SupplyPersonalTitle.template_id, SupplyPersonalTitle.site, func.count(SupplyPersonalTitle.id)).join(
-            ProductTemplate, ProductTemplate.id == SupplyPersonalTitle.template_id).where(
-            SupplyPersonalTitle.company_id == user.company_id, SupplyPersonalTitle.user_id == user.id,
-            ProductTemplate.company_id == user.company_id, ProductTemplate.supply_public.is_(True)
-        ).group_by(SupplyPersonalTitle.template_id, SupplyPersonalTitle.site)
-        for template_id, site, count in db.execute(counts):
-            title_counts.setdefault(template_id, {})[site] = count
+        ids = [item.id for item, _, _ in templates_with_counts if item.supply_public]
+        counts = personal_titles.availability(db, user, ids)
+        changes = library_changes(db, user, ids) if is_manager(user) else {}
     items = []
-    for item, material_count, updated_at in db.execute(query.order_by(ProductTemplate.id)).all():
+    for item, material_count, updated_at in templates_with_counts:
         snapshot = template_snapshot(item)
         row = {"id": item.id, "name": item.name, "cover_url": item.cover_url,
             "group_id": item.group_id if item.group_id in groups else None, "group_name": groups.get(item.group_id),
@@ -404,7 +401,11 @@ def templates(include_title_counts: bool = False, user=Depends(supply_actor), db
             "sizes": sizes(snapshot), "material_count": material_count,
             "counts_updated_at": timestamp(updated_at)}
         if include_title_counts and item.supply_public:
-            row["personal_title_counts"] = title_counts.get(item.id, {})
+            row["title_stats"] = counts[item.id]
+            row["personal_title_counts"] = {site: stats["personal_count"] for site, stats in counts[item.id].items()
+                                            if stats["personal_count"]}
+            if is_manager(user):
+                row["title_changes"] = changes.get(item.id, {})
         items.append(row)
     return items
 
@@ -432,16 +433,18 @@ personal_title_path = "/templates/{template_id}/my-titles"
 
 
 @router.get(personal_title_path)
-def list_personal_titles(template_id: int, site: personal_titles.TitleSite | None = None,
+def list_personal_titles(template_id: int, site: personal_titles.TitleSite | None = None, search: str = "",
     page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=500),
     user=Depends(supply_actor), db: Session = Depends(get_db)):
     personal_titles.public_template(db, user, template_id)
     scope = personal_titles.title_scope(user, template_id, site)
     if site is None:
         del scope["site"]
-    total = db.scalar(select(func.count(SupplyPersonalTitle.id)).filter_by(**scope))
-    rows = db.scalars(select(SupplyPersonalTitle).filter_by(**scope)
-                      .order_by(SupplyPersonalTitle.id.desc()).offset((page - 1) * page_size).limit(page_size))
+    query = select(SupplyPersonalTitle).filter_by(**scope)
+    if search.strip():
+        query = query.where(SupplyPersonalTitle.title.contains(search.strip(), autoescape=True))
+    total = db.scalar(query.with_only_columns(func.count(SupplyPersonalTitle.id)))
+    rows = db.scalars(query.order_by(SupplyPersonalTitle.id.desc()).offset((page - 1) * page_size).limit(page_size))
     return {"items": [personal_titles.title_payload(row) for row in rows], "total": total,
             "page": page, "page_size": page_size}
 
@@ -473,7 +476,8 @@ def preview_personal_title_import(template_id: int, site: personal_titles.TitleS
     content = file.file.read(personal_titles.MAX_BYTES + 1)
     rows = personal_titles.parse_excel(content, file.filename or "")
     results, additions = personal_titles.classify_rows(db, personal_titles.title_scope(user, template_id, site), rows)
-    return {"rows": results, "valid": len(additions)}
+    return {"rows": results, "valid": len(additions),
+            "capacity": personal_titles.title_capacity(db, personal_titles.title_scope(user, template_id, site))}
 
 
 @router.post(personal_title_path)
@@ -483,6 +487,7 @@ def add_personal_titles(template_id: int, site: personal_titles.TitleSite, paylo
     personal_titles.public_template(db, user, template_id)
     rows = [(row.row, row.title, None) for row in payload.rows]
     results, additions = personal_titles.classify_rows(db, personal_titles.title_scope(user, template_id, site), rows)
+    personal_titles.require_capacity(db, personal_titles.title_scope(user, template_id, site), len(additions))
     db.add_all(additions)
     commit_unique(db, "标题重复，请刷新后重试")
     return {"rows": results, "added": len(additions)}
@@ -517,6 +522,265 @@ def delete_personal_title(template_id: int, title_id: int, site: personal_titles
     db.delete(owned_personal_title(db, user, template_id, site, title_id))
     db.commit()
     return {"deleted": True}
+
+
+shared_title_path = "/templates/{template_id}/template-titles"
+
+
+class SyncInput(Input):
+    site: personal_titles.TitleSite
+    template_ids: list[PositiveInt] = Field(min_length=1, max_length=10000)
+    enabled: bool
+
+
+class TitleReference(Input):
+    id: PositiveInt
+    version: str = Field(min_length=64, max_length=64)
+
+
+class CopyTitlesInput(Input):
+    selected: list[TitleReference] = Field(default_factory=list, max_length=10000)
+    all_version: int | None = Field(default=None, ge=0)
+
+
+@router.put("/title-sync-settings")
+def sync_titles(payload: SyncInput, user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user)
+    ids = set(payload.template_ids)
+    visible = set(db.scalars(select(ProductTemplate.id).where(ProductTemplate.id.in_(ids),
+        ProductTemplate.company_id == user.company_id, ProductTemplate.supply_public.is_(True))))
+    if visible != ids:
+        raise HTTPException(404, "部分模板已不可用，请刷新后重试")
+    existing = {row.template_id: row for row in db.scalars(select(SupplyTitleSyncSetting).filter_by(
+        company_id=user.company_id, user_id=user.id, site=payload.site).where(SupplyTitleSyncSetting.template_id.in_(ids)))}
+    changed = []
+    for key in ids:
+        setting = existing.get(key)
+        if bool(setting and setting.enabled) == payload.enabled:
+            continue
+        if not setting:
+            setting = SupplyTitleSyncSetting(**personal_titles.title_scope(user, key, payload.site))
+            db.add(setting)
+        setting.enabled = payload.enabled
+        changed.append(key)
+    if changed:
+        audit(db, user, "title_sync", "user", user.id, dict(site=payload.site, enabled=payload.enabled, ids=changed))
+    db.commit()
+    return {"changed": len(changed)}
+
+
+@router.get("/templates/{template_id}/title-availability")
+def title_availability(template_id: int, site: personal_titles.TitleSite,
+                       user=Depends(supply_actor), db: Session = Depends(get_db)):
+    personal_titles.public_template(db, user, template_id)
+    return personal_titles.availability(db, user, [template_id], [site])[template_id][site]
+
+
+def library_changes(db, user, ids):
+    # 每次实际修改与审计同事务提交。即使删除最后一条也保留版本和操作者。
+    latest = select(func.max(SupplyAudit.id)).where(
+        SupplyAudit.company_id == user.company_id, SupplyAudit.target_id.in_(ids),
+        SupplyAudit.target_type.in_(("template_titles_MY", "template_titles_ID"))
+    ).group_by(SupplyAudit.target_id, SupplyAudit.target_type)
+    changes = {}
+    for row, name in db.execute(select(SupplyAudit, User.name).outerjoin(User, User.id == SupplyAudit.user_id)
+                                .where(SupplyAudit.id.in_(latest))):
+        changes.setdefault(row.target_id, {})[row.details["site"]] = dict(
+            version=row.id, updated_at=timestamp(row.created_at), updated_by=name or "已删除用户")
+    return changes
+
+
+def library_version(db, user, template_id, site):
+    return library_changes(db, user, [template_id]).get(template_id, {}).get(site, {}).get("version", 0)
+
+
+def library_audit(db, user, template_id, site, action, count=1):
+    audit(db, user, action, f"template_titles_{site}", template_id, dict(site=site, count=count))
+
+
+@router.get(shared_title_path)
+def shared_titles(template_id: int, site: personal_titles.TitleSite, search: str = "", hide_owned: bool = False,
+                  page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=500),
+                  user=Depends(supply_actor), db: Session = Depends(get_db)):
+    personal_titles.public_template(db, user, template_id)
+    model = SupplyTemplateTitle
+    scope = personal_titles.shared_scope(user, template_id, site)
+    owned = personal_titles.already_owned(user)
+    filters = []
+    if search.strip():
+        filters.append(model.title.contains(search.strip(), autoescape=True))
+    if hide_owned:
+        filters.append(~owned)
+    total = db.scalar(select(func.count(model.id)).filter_by(**scope).where(*filters))
+    query = select(model, owned).filter_by(**scope).where(*filters).order_by(model.id.desc())
+    items = [{**personal_titles.title_payload(row), "owned": bool(has_title)}
+             for row, has_title in db.execute(query.offset((page - 1) * page_size).limit(page_size))]
+    stats = personal_titles.availability(db, user, [template_id], [site])[template_id][site]
+    return dict(items=items, total=total, page=page, page_size=page_size, **stats,
+                version=library_version(db, user, template_id, site))
+
+
+@router.get(shared_title_path + "/import-template")
+def shared_workbook(template_id: int, user=Depends(supply_actor), db: Session = Depends(get_db)):
+    require_manager(user)
+    return personal_title_import_template(template_id, user, db)
+
+
+@router.get(shared_title_path + "/export")
+def export_shared(template_id: int, site: personal_titles.TitleSite,
+                  user=Depends(supply_actor), db: Session = Depends(get_db)):
+    require_manager(user)
+    template = personal_titles.public_template(db, user, template_id)
+    titles = db.scalars(select(SupplyTemplateTitle.title).filter_by(**personal_titles.shared_scope(user, template_id, site))
+                        .order_by(SupplyTemplateTitle.id.desc()).execution_options(yield_per=500))
+    filename = quote(f"模板标题_{site}_{template.name}.xlsx", safe="")
+    return Response(personal_titles.title_workbook(titles, "模板标题"), media_type=personal_titles.WORKBOOK_CONTENT_TYPE,
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                             "Cache-Control": "private, no-store"})
+
+
+@router.post(shared_title_path + "/import-preview")
+def preview_shared(template_id: int, site: personal_titles.TitleSite, file: UploadFile = File(...),
+                   user=Depends(supply_actor), db: Session = Depends(get_db)):
+    require_manager(user)
+    personal_titles.public_template(db, user, template_id)
+    rows = personal_titles.parse_excel(file.file.read(personal_titles.MAX_BYTES + 1), file.filename or "")
+    results, additions = personal_titles.classify_rows(
+        db, personal_titles.shared_scope(user, template_id, site), rows, SupplyTemplateTitle)
+    return {"rows": results, "valid": len(additions),
+            "capacity": personal_titles.title_capacity(
+                db, personal_titles.shared_scope(user, template_id, site), SupplyTemplateTitle)}
+
+
+@router.post(shared_title_path)
+def add_shared(template_id: int, site: personal_titles.TitleSite, payload: PersonalTitleBatch,
+               user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user, manager=True)
+    personal_titles.public_template(db, user, template_id)
+    rows = [(row.row, row.title, None) for row in payload.rows]
+    results, additions = personal_titles.classify_rows(
+        db, personal_titles.shared_scope(user, template_id, site), rows, SupplyTemplateTitle)
+    personal_titles.require_capacity(db, personal_titles.shared_scope(user, template_id, site),
+                                     len(additions), SupplyTemplateTitle)
+    for row in additions:
+        row.created_by = row.updated_by = user.id
+    if additions:
+        db.add_all(additions)
+        library_audit(db, user, template_id, site, "add_titles", len(additions))
+    commit_unique(db, "标题重复，请刷新后重试")
+    return {"rows": results, "added": len(additions)}
+
+
+def managed_title(db, user, template_id, site, title_id):
+    lock_actor(db, user, manager=True)
+    personal_titles.public_template(db, user, template_id)
+    row = db.scalar(select(SupplyTemplateTitle).filter_by(
+        **personal_titles.shared_scope(user, template_id, site), id=title_id))
+    if not row:
+        raise HTTPException(404, "模板标题不存在")
+    return row
+
+
+@router.patch(shared_title_path + "/{title_id}")
+def edit_shared(template_id: int, title_id: int, site: personal_titles.TitleSite, payload: PersonalTitleInput,
+                user=Depends(supply_actor), db: Session = Depends(get_db)):
+    row = managed_title(db, user, template_id, site, title_id)
+    try:
+        title, value = personal_titles.validate_title(payload.title)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if title != row.title:
+        row.title, row.title_digest, row.updated_by = title, value, user.id
+        library_audit(db, user, template_id, site, "edit_title")
+    commit_unique(db, "标题重复")
+    return personal_titles.title_payload(row)
+
+
+@router.delete(shared_title_path + "/{title_id}")
+def delete_shared(template_id: int, title_id: int, site: personal_titles.TitleSite,
+                  user=Depends(supply_actor), db: Session = Depends(get_db)):
+    db.delete(managed_title(db, user, template_id, site, title_id))
+    library_audit(db, user, template_id, site, "delete_title")
+    db.commit()
+    return {"deleted": True}
+
+
+class DeleteTitlesInput(Input):
+    selected: list[TitleReference] = Field(min_length=1, max_length=10000)
+
+
+def delete_selected_titles(db, user, template_id, site, payload, *, shared):
+    lock_actor(db, user, manager=shared)
+    personal_titles.public_template(db, user, template_id)
+    model = SupplyTemplateTitle if shared else SupplyPersonalTitle
+    scope = (personal_titles.shared_scope if shared else personal_titles.title_scope)(user, template_id, site)
+    expected = {ref.id: ref.version for ref in payload.selected}
+    ids = list(expected)
+    # 在同一事务内核对所有页的记录，任何一条已变更或不属于该库时整批取消。
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        query = select(model.id, model.title).filter_by(**scope).where(model.id.in_(batch)).with_for_update()
+        rows = db.execute(query).all()
+        if len(rows) != len(batch) or any(digest(title) != expected[key] for key, title in rows):
+            raise HTTPException(409, "所选标题已变更或不可用，本次未删除任何标题，请重新选择。")
+    for start in range(0, len(ids), 500):
+        db.execute(delete(model).filter_by(**scope).where(model.id.in_(ids[start:start + 500])))
+    if shared:
+        library_audit(db, user, template_id, site, "delete_titles", len(ids))
+    else:
+        audit(db, user, "delete_personal_titles", "template", template_id, dict(site=site, count=len(ids)))
+    db.commit()
+    return {"deleted": len(ids)}
+
+
+@router.post(personal_title_path + "/batch-delete")
+def delete_personal_batch(template_id: int, site: personal_titles.TitleSite, payload: DeleteTitlesInput,
+                          user=Depends(supply_actor), db: Session = Depends(get_db)):
+    return delete_selected_titles(db, user, template_id, site, payload, shared=False)
+
+
+@router.post(shared_title_path + "/batch-delete")
+def delete_shared_batch(template_id: int, site: personal_titles.TitleSite, payload: DeleteTitlesInput,
+                        user=Depends(supply_actor), db: Session = Depends(get_db)):
+    return delete_selected_titles(db, user, template_id, site, payload, shared=True)
+
+
+@router.post(personal_title_path + "/import-template-titles")
+def copy_shared(template_id: int, site: personal_titles.TitleSite, payload: CopyTitlesInput,
+                user=Depends(supply_actor), db: Session = Depends(get_db)):
+    if bool(payload.selected) == (payload.all_version is not None):
+        raise HTTPException(422, "请选择部分标题或全部导入")
+    lock_actor(db, user)
+    personal_titles.public_template(db, user, template_id)
+    versions = {ref.id: ref.version for ref in payload.selected}
+    if not versions and payload.all_version != library_version(db, user, template_id, site):
+        raise HTTPException(409, "模板标题库已更新，请刷新后再导入")
+    model = SupplyTemplateTitle
+    source = personal_titles.shared_scope(user, template_id, site)
+    destination = personal_titles.title_scope(user, template_id, site)
+    query = select(model.id, model.title, personal_titles.already_owned(user)).filter_by(**source)
+    if versions:
+        query = query.where(model.id.in_(versions))
+    duplicate = valid = 0
+    new_ids = []
+    with db.execute(query.execution_options(yield_per=500)) as rows:
+        for identity, title, owned in rows:
+            if versions and versions[identity] != digest(title):
+                continue
+            valid += 1
+            if owned:
+                duplicate += 1
+            else:
+                new_ids.append(identity)
+    personal_titles.require_capacity(db, destination, len(new_ids))
+    for start in range(0, len(new_ids), 500):
+        batch = select(model.title, model.title_digest).filter_by(**source).where(model.id.in_(new_ids[start:start + 500]))
+        db.execute(insert(SupplyPersonalTitle), [dict(**destination, title=title, title_digest=value)
+                                               for title, value in db.execute(batch)])
+    result = dict(added=len(new_ids), duplicate=duplicate, invalid=len(versions) - valid if versions else 0)
+    audit(db, user, "copy_titles", "template", template_id, dict(site=site, **result))
+    db.commit()
+    return result
 
 
 @router.get("/materials")
@@ -717,8 +981,17 @@ def submit_job(payload: JobInput, user=Depends(supply_actor), db: Session = Depe
     return job_payload(job)
 
 
+def visible_job(user):
+    # 审计记录按账号标记删除，原任务继续用于 SKU 额度、统计和矩阵执行。
+    removed = select(SupplyAudit.id).where(
+        SupplyAudit.company_id == user.company_id, SupplyAudit.user_id == user.id,
+        SupplyAudit.action == "delete_job_record", SupplyAudit.target_type == "job",
+        SupplyAudit.target_id == SupplyJob.id).exists()
+    return (SupplyJob.company_id == user.company_id) & ~removed
+
+
 def accessible_job(db, user, identity, lock=False):
-    query = select(SupplyJob).where(SupplyJob.id == identity, SupplyJob.company_id == user.company_id)
+    query = select(SupplyJob).where(SupplyJob.id == identity, visible_job(user))
     if not is_manager(user):
         query = query.where(SupplyJob.user_id == user.id)
     item = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
@@ -752,7 +1025,7 @@ def matrix_source_job_ids(db, company_id, rows):
 def jobs(page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
     scope: Literal["own", "company"] = "own",
     user=Depends(supply_actor), db: Session = Depends(get_db)):
-    query = select(SupplyJob.id).where(SupplyJob.company_id == user.company_id)
+    query = select(SupplyJob.id).where(visible_job(user))
     if scope == "company":
         require_manager(user)
     else:
@@ -777,6 +1050,29 @@ def jobs(page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
     return {"items": [{**job_payload(item), "downloaded": (item.id, "download") in audits,
                       "source": sources.get(item.id, "unknown")} for item in items],
         "total": total, "page": page, "page_size": page_size}
+
+
+class DeleteJobRecordsInput(Input):
+    ids: list[PositiveInt] = Field(min_length=1, max_length=1000)
+    scope: Literal["own", "company"] = "own"
+
+
+@router.post("/jobs/batch-delete")
+def delete_job_records(payload: DeleteJobRecordsInput, user=Depends(supply_actor), db: Session = Depends(get_db)):
+    lock_actor(db, user, manager=payload.scope == "company")
+    ids = sorted(set(payload.ids))
+    query = select(SupplyJob.id, SupplyJob.state).where(visible_job(user), SupplyJob.id.in_(ids))
+    if payload.scope == "own":
+        query = query.where(SupplyJob.user_id == user.id)
+    rows = db.execute(query.order_by(SupplyJob.id).with_for_update()).all()
+    if len(rows) != len(ids):
+        raise HTTPException(404, "所选记录已删除或不可访问，本次未删除任何记录，请刷新后重选。")
+    if any(row.state not in {"completed", "failed", "cancelled"} for row in rows):
+        raise HTTPException(409, "仅可删除已结束的生成记录，请先取消未结束的任务。")
+    for identity in ids:
+        audit(db, user, "delete_job_record", "job", identity)
+    db.commit()
+    return {"deleted": len(ids)}
 
 
 @router.get("/jobs/{identity}")

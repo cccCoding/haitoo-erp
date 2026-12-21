@@ -7,16 +7,86 @@ import type { PersonalTitleDialogMode } from './supply-catalog'
 import { SUPPLY_TITLE_MAXIMUM } from './supply-title-rules'
 import { titleMarket, type TitleSite } from './title-markets'
 
-type Title = { id: number; title: string }
+type Title = { id: number; title: string; owned?: boolean; version: string }
 type InputRow = { row: number; title: string }
 type ReportRow = InputRow & { status: 'valid' | 'duplicate' | 'invalid' | 'added'; reason: string | null }
 
 const props = defineProps<{
   api: AxiosInstance; headers: Record<string, string>; template: { id: number; name: string };
-  site: TitleSite; mode: PersonalTitleDialogMode; failure: (error: unknown) => string;
+  shared?: boolean; pick?: boolean; site: TitleSite; mode: PersonalTitleDialogMode; failure: (error: unknown) => string;
 }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
-const path = computed(() => `/supply/templates/${props.template.id}/my-titles`)
+const base = `/supply/templates/${props.template.id}`
+const path = computed(() => `${base}/${props.shared || props.pick ? 'template-titles' : 'my-titles'}`)
+const library = computed(() => props.shared || props.pick ? '模板标题库' : '个人标题')
+const search = ref(''), applied = ref('')
+const hideOwned = ref(!!props.pick)
+const selection = ref(new Map<number,string>())
+const libraryStats = ref({ template_count: 0, personal_count: 0, personal_limit: 0, overlap: 0, version: 0 })
+const remaining = computed(() => Math.max(0, libraryStats.value.personal_limit - libraryStats.value.personal_count))
+const allNew = computed(() => libraryStats.value.template_count - libraryStats.value.overlap)
+const capacity = ref<{ used: number; limit: number; remaining: number } | null>(null)
+const selectable = computed(() => titles.value.filter(t => !props.pick || !t.owned))
+const pageSelected = computed(() => selectable.value.length > 0 && selectable.value.every(t => selection.value.has(t.id)))
+const partiallySelected = computed(() => !pageSelected.value && selectable.value.some(t => selection.value.has(t.id)))
+function toggleSelected(items: Title[], checked: boolean) {
+  error.value = ''
+  for (const item of items) {
+    if (checked) selection.value.set(item.id, item.version)
+    else selection.value.delete(item.id)
+  }
+}
+const selectingAll = ref(false)
+async function selectAllTitles() {
+  if (busy.value || loading.value) return
+  if (total.value === titles.value.length) {
+    toggleSelected(selectable.value, true)
+    return
+  }
+  selectingAll.value = true
+  await act(async () => {
+    // 全部分页读取成功再更新勾选，仅保留 ID 和版本。
+    const matches = new Map<number, string>()
+    const size = 500
+    for (let current = 1; ; current++) {
+      const { data } = await props.api.get(path.value, {
+        ...config.value, params: { ...config.value.params, search: applied.value || undefined,
+          hide_owned: true, page: current, page_size: size },
+      })
+      if (data.version !== libraryStats.value.version || data.overlap !== libraryStats.value.overlap) {
+        await loadTitles()
+        error.value = '标题库已更新，请重新选择。'
+        return
+      }
+      for (const item of data.items) {
+        if (!item.owned) matches.set(item.id, item.version)
+      }
+      if (current * size >= data.total) break
+    }
+    if (!matches.size) {
+      notice.value = '搜索结果中的标题已全部存在于个人库。'
+      return
+    }
+    const next = applied.value ? new Map(selection.value) : new Map<number, string>()
+    for (const [id, version] of matches) next.set(id, version)
+    selection.value = next
+  })
+  selectingAll.value = false
+  if (error.value || notice.value) listBody.value?.scrollTo({ top: 0 })
+}
+
+async function copyTitles() {
+  if (!selection.value.size || selection.value.size > remaining.value) return
+  await act(async () => {
+    const payload = { selected: Array.from(selection.value, ([id, version]) => ({ id, version })) }
+    const { data } = await props.api.post(`${base}/my-titles/import-template-titles`, payload, config.value)
+    selection.value.clear()
+    notice.value = `已导入 ${data.added} 条，跳过重复 ${data.duplicate} 条，已变更或删除 ${data.invalid} 条`
+    emit('changed')
+    await loadTitles()
+  })
+  listBody.value?.scrollTo({ top: 0 })
+}
 const market = computed(() => titleMarket(props.site))
 const modeLabel = { list: '查看标题', manual: '手动添加', import: 'Excel 导入' }
 const titles = ref<Title[]>([])
@@ -45,10 +115,17 @@ async function loadTitles() {
   loading.value = true
   try {
     const { data } = await props.api.get(path.value, {
-      ...config.value, params: { ...config.value.params, page: page.value, page_size: pageSize.value },
+      ...config.value, params: { ...config.value.params, page: page.value, page_size: pageSize.value,
+        search: applied.value || undefined, hide_owned: hideOwned.value || undefined },
     })
     if (request !== listRequest) return
     total.value = data.total
+    if (props.pick) libraryStats.value = data
+    for (const item of data.items) {
+      if ((props.pick && item.owned) || selection.value.get(item.id) !== item.version) {
+        selection.value.delete(item.id)
+      }
+    }
     const lastPage = Math.max(1, Math.ceil(total.value / pageSize.value))
     if (page.value > lastPage) {
       page.value = lastPage
@@ -68,7 +145,15 @@ function showReport(rows: ReportRow[]) {
   reportPage.value = 1
 }
 
-onMounted(() => { if (props.mode === 'list') void loadTitles() })
+onMounted(async () => {
+  if (props.mode === 'list') return loadTitles()
+  try {
+    const { data } = await props.api.get(`${base}/title-availability`, config.value)
+    const used = props.shared ? data.template_count : data.personal_count
+    const limit = props.shared ? data.template_limit : data.personal_limit
+    capacity.value ??= { used, limit, remaining: Math.max(0, limit - used) }
+  } catch (e) { error.value = props.failure(e) }
+})
 
 async function act(work: () => Promise<void>) {
   if (busy.value) return
@@ -120,6 +205,7 @@ async function previewImport() {
   body.append('file', file.value)
   await act(async () => {
     const { data } = await props.api.post(`${path.value}/import-preview`, body, config.value)
+    capacity.value = data.capacity
     showReport(data.rows)
     previewReady.value = true
   })
@@ -143,6 +229,10 @@ async function addRows(rows: InputRow[]) {
         const pending = new Set(results.filter(row => row.status !== 'added').map(row => row.row))
         manualText.value = rows.filter(row => pending.has(row.row)).map(row => row.title).join('\n')
       }
+    }
+    if (capacity.value) {
+      capacity.value.used += data.added
+      capacity.value.remaining = Math.max(0, capacity.value.limit - capacity.value.used)
     }
     submissionCompleted.value = props.mode === 'import' || data.added > 0
     notice.value = `已添加 ${data.added} 条标题`
@@ -179,19 +269,52 @@ async function saveEdit(row: Title) {
   await act(async () => {
     const { data } = await props.api.patch(`${path.value}/${row.id}`, { title: editTitleText.value }, config.value)
     titles.value = titles.value.map(item => item.id === row.id ? data : item)
+    selection.value.delete(row.id)
     editing.value = null
     notice.value = '标题已保存'
+    emit('changed')
   })
 }
 
-async function remove(row: Title) {
-  if (!window.confirm('删除此标题？')) return
+function applySearch() {
+  const term = search.value.trim()
+  if (!props.pick && term !== applied.value) selection.value.clear()
+  applied.value = term
+  setPage(1)
+}
+
+const pendingDelete = ref<{ id: number; version: string }[] | null>(null)
+
+function requestDelete(row?: Title) {
+  if (props.pick || busy.value || loading.value || editing.value !== null) return
+  pendingDelete.value = row ? [{ id: row.id, version: row.version }]
+    : Array.from(selection.value, ([id, version]) => ({ id, version }))
+}
+
+function cancelDelete() {
+  if (!busy.value) pendingDelete.value = null
+}
+
+async function confirmDelete() {
+  const selected = pendingDelete.value
+  if (!selected?.length) return
   await act(async () => {
-    await props.api.delete(`${path.value}/${row.id}`, config.value)
-    editing.value = null
-    emit('changed')
-    await loadTitles()
-    notice.value = '标题已删除'
+    try {
+      const { data } = await props.api.post(`${path.value}/batch-delete`, { selected }, config.value)
+      for (const item of selected) selection.value.delete(item.id)
+      emit('changed')
+      await loadTitles()
+      notice.value = `已删除 ${data.deleted} 条标题`
+    } catch (e: any) {
+      if (e.response?.status === 409) {
+        selection.value.clear()
+        await loadTitles()
+      }
+      throw e
+    } finally {
+      pendingDelete.value = null
+      listBody.value?.scrollTo({ top: 0 })
+    }
   })
 }
 </script>
@@ -203,28 +326,59 @@ async function remove(row: Title) {
       role="dialog" aria-modal="true" aria-labelledby="supply-personal-title-heading">
       <header class="title-dialog-header">
         <div>
-          <h2 id="supply-personal-title-heading">{{template.name}} · {{modeLabel[mode]}}</h2>
+          <h2 id="supply-personal-title-heading">{{template.name}} · {{pick ? '从模板库导入' : library + ' · ' + modeLabel[mode]}}</h2>
           <p>{{market.siteName}}<span aria-hidden="true"> · </span>{{market.languageName}}</p>
         </div>
-        <button type="button" class="title-close" :disabled="busy" aria-label="关闭我的标题" @click="emit('close')">×</button>
+        <button type="button" class="title-close" :disabled="busy" aria-label="关闭标题窗口" @click="emit('close')">×</button>
       </header>
 
+      <form v-if="mode==='list'" class="library-options" @submit.prevent="applySearch">
+        <input type="search" v-model="search" aria-label="搜索标题" placeholder="搜索标题关键词" :disabled="busy" />
+        <button class="secondary" :disabled="busy">搜索</button>
+        <template v-if="!pick">
+          <span>已选 {{selection.size}} 条</span>
+          <button type="button" class="secondary" :disabled="busy || !selection.size" @click="selection.clear()">清空已选</button>
+          <button type="button" class="delete-titles" :disabled="busy || loading || !selection.size || editing !== null"
+            @click="requestDelete()">批量删除</button>
+        </template>
+        <div v-if="pick" class="pick-stats">
+          <span>模板库 <b>{{libraryStats.template_count}}</b> 条</span>
+          <span>个人库已有 <b>{{libraryStats.overlap}}</b> 条</span>
+          <span>未导入 <b>{{allNew}}</b> 条</span>
+          <span>个人库剩余额度 <b>{{remaining}}</b> 条</span>
+        </div>
+        <small v-if="pick && allNew > remaining" class="title-feedback-error">未导入标题数超过个人库剩余额度，请按需勾选或使用整库同步。</small>
+      </form>
       <div ref="listBody" class="title-dialog-body">
         <p v-if="error" class="title-feedback title-feedback-error" role="alert">{{error}}</p>
         <p v-if="notice" class="title-feedback title-feedback-success" role="status">{{notice}}</p>
 
+        <p v-if="mode!=='list' && capacity && !submissionCompleted" class="title-help">
+          {{library}}已用 {{capacity.used}} / {{capacity.limit}} 条，去重后还可添加 {{capacity.remaining}} 条。
+        </p>
+        <p v-if="previewReady && capacity && validRows.length > capacity.remaining" class="title-feedback title-feedback-error" role="alert">
+          有效标题超出剩余额度 {{validRows.length - capacity.remaining}} 条，请减少后重新上传。
+        </p>
         <template v-if="mode==='list'">
           <div v-if="loading" class="title-empty" role="status">正在加载标题…</div>
           <div v-else-if="!titles.length && !error" class="title-empty">
-            <strong>还没有标题</strong>
-            <p>可在模板列表的操作列添加标题。</p>
+            <strong>{{pick || applied ? '没有符合条件的标题' : '还没有标题'}}</strong>
+            <p v-if="!pick && !applied">可在模板列表的操作列添加标题。</p>
           </div>
-          <div v-else-if="titles.length" class="title-table">
-            <table aria-label="个人标题列表">
-              <thead><tr><th scope="col">商品标题</th><th scope="col">操作</th></tr></thead>
+          <div v-else-if="titles.length" class="title-table" :class="{ 'pick-table': pick }">
+            <table :aria-label="library + '列表'">
+              <thead><tr>
+                <th class="title-select" scope="col">
+                  <input type="checkbox" aria-label="全选本页" title="全选本页" :checked="pageSelected"
+                    :indeterminate="partiallySelected" :disabled="busy || editing !== null || !selectable.length" @change="toggleSelected(selectable,!pageSelected)" />
+                </th>
+                <th scope="col">商品标题</th>
+                <th v-if="pick" scope="col" class="import-status">状态</th>
+                <th v-else scope="col">操作</th>
+              </tr></thead>
               <tbody>
-                <tr v-for="row in titles" :key="row.id">
-                  <td v-if="editing===row.id" colspan="2">
+                <tr v-for="row in titles" :key="row.id" :class="{ owned: pick && row.owned, selected: pick && selection.has(row.id) }">
+                  <td v-if="editing===row.id" colspan="3">
                     <form class="title-edit" @submit.prevent="saveEdit(row)">
                       <div class="title-edit-field">
                         <textarea v-model="editedTitle" class="title-textarea" aria-label="商品标题"
@@ -242,10 +396,17 @@ async function remove(row: Title) {
                     </form>
                   </td>
                   <template v-else>
+                    <td class="title-select">
+                      <input type="checkbox" :aria-label="'选择标题 ' + row.title" :checked="selection.has(row.id)"
+                        :disabled="busy || (pick && row.owned)" @change="toggleSelected([row],!selection.has(row.id))" />
+                    </td>
                     <td class="title-list-text">{{row.title}}</td>
-                    <td><div class="title-row-actions">
+                    <td v-if="pick" class="import-status">
+                      <span :class="row.owned ? 'owned-badge' : 'available-badge'">{{row.owned ? '已有' : '可导入'}}</span>
+                    </td>
+                    <td v-else><div class="title-row-actions">
                       <button class="title-action-link" type="button" :disabled="busy" @click="edit(row)">编辑</button>
-                      <button class="title-action-link title-delete" type="button" :disabled="busy" @click="remove(row)">删除</button>
+                      <button class="title-action-link title-delete" type="button" :disabled="busy || editing !== null" @click="requestDelete(row)">删除</button>
                     </div></td>
                   </template>
                 </tr>
@@ -274,7 +435,7 @@ async function remove(row: Title) {
           </div>
           <p class="title-help">在「商品标题」列填写{{market.languageName}}标题，一行一条。支持 .xlsx 文件。</p>
           <div class="title-form-actions">
-            <button v-if="previewReady" class="primary" type="button" :disabled="busy || !validRows.length"
+            <button v-if="previewReady" class="primary" type="button" :disabled="busy || !validRows.length || (!!capacity && validRows.length > capacity.remaining)"
               @click="addRows(validRows.map(({row,title})=>({row,title})))">添加 {{validRows.length}} 条有效标题</button>
             <button v-else class="primary" type="button" :disabled="busy || !file" @click="previewImport">预览导入</button>
           </div>
@@ -299,18 +460,72 @@ async function remove(row: Title) {
           </div>
         </div>
       </div>
-      <TitlePagination v-if="mode==='list'" class="title-list-pagination" label="个人标题"
+      <TitlePagination v-if="mode==='list'" class="title-list-pagination" :label="library"
         :page="page" :page-size="pageSize" :sizes="pageSizes" :total="total" :disabled="busy || loading"
         @page="setPage" @page-size="setPageSize" />
+      <footer v-if="pick" class="title-complete-actions">
+        <small v-if="selection.size > remaining" role="alert" class="title-feedback-error">请少选 {{selection.size - remaining}} 条</small>
+        <button class="select-all" :disabled="busy || loading || !allNew || !total || (titles.length === total && !selectable.length)"
+          :title="applied ? '选中所有页符合搜索条件的未导入标题' : '选中所有页的未导入标题'" @click="selectAllTitles">
+          {{selectingAll ? '选择中…' : '选中全部'}}
+        </button>
+        <button class="clear-picked" :disabled="busy || !selection.size" @click="selection.clear()">清空已选</button>
+        <button type="button" class="toggle-owned" :disabled="busy || loading" @click="hideOwned = !hideOwned; setPage(1)">
+          {{hideOwned ? '显示已有' : '隐藏已有'}}
+        </button>
+        <button class="primary" :disabled="busy || loading || !selection.size || selection.size > remaining" @click="copyTitles()">导入选中（{{selection.size}}）</button>
+      </footer>
       <footer v-if="submissionCompleted" class="title-complete-actions">
         <button v-if="mode==='manual' && manualText" class="secondary" type="button" :disabled="busy" @click="reviseManualTitles">修改未添加的标题</button>
         <button ref="finishButton" class="primary" type="button" :disabled="busy" @click="emit('close')">完成</button>
       </footer>
     </section>
+    <div v-if="pendingDelete" class="modal-backdrop" @click.self="cancelDelete">
+      <section v-dialog-focus="{ close: cancelDelete, busy }" class="modal-card title-delete-confirm"
+        role="alertdialog" aria-modal="true" aria-labelledby="delete-heading" aria-describedby="delete-details">
+        <h2 id="delete-heading">确认删除 {{pendingDelete.length}} 条标题？</h2>
+        <div id="delete-details">
+          <strong>{{market.siteName}} · {{template.name}} · {{library}}</strong>
+          <p>{{shared ? '所有开启同步的用户将不再从模板库使用这些标题，已导入的个人副本会保留。' : '仅删除你的个人标题，模板标题库不受影响。'}}此操作无法撤销。</p>
+        </div>
+        <footer class="title-actions">
+          <button class="secondary" :disabled="busy" @click="cancelDelete">取消</button>
+          <button class="delete-titles" :disabled="busy" @click="confirmDelete">{{busy ? '删除中…' : '确认删除'}}</button>
+        </footer>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.title-table .title-select{width:36px;padding-right:0}
+.library-options,.title-delete-confirm{font-size:14px}
+.title-delete-confirm{width:min(440px,calc(100vw - 32px));padding:24px;overflow-wrap:anywhere}
+.title-delete-confirm h2{margin:0 0 16px;font-size:19px}
+.title-delete-confirm p{color:var(--erp-muted);line-height:1.65;margin:8px 0 22px}
+.title-delete-confirm .title-actions{justify-content:flex-end}
+button.delete-titles{background:#b42318;color:white;border:1px solid transparent;border-radius:8px;padding:8px 14px}
+button.delete-titles:hover:not(:disabled){background:#912018}
+button.delete-titles:disabled{opacity:.45;cursor:not-allowed}
+.library-options{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 24px 0}
+.library-options input[type=search]{flex:1;min-width:130px;height:42px;margin:0;padding:0 12px;border:1px solid var(--erp-control-border);border-radius:10px;font:inherit;color:var(--erp-text)}
+.library-options input[type=search]:focus{border-color:var(--erp-primary);outline:2px solid var(--erp-primary-soft)}
+.library-options small{width:100%;color:var(--erp-muted)}
+.personal-titles label:has(input[type=checkbox]){display:inline-flex;gap:6px;align-items:center;white-space:nowrap;margin:0}
+.personal-titles input[type=checkbox]{width:16px;height:16px;margin:0}
+.pick-stats{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;color:var(--erp-muted);font-size:13px}
+.pick-stats b{color:var(--erp-text);font-variant-numeric:tabular-nums}
+.pick-table tr.owned{color:var(--erp-muted);background:var(--erp-surface-subtle)}
+.pick-table tr.selected{background:var(--erp-primary-soft)}
+.pick-table input[type=checkbox]{vertical-align:middle;accent-color:var(--erp-primary);cursor:pointer}
+.pick-table input:disabled{cursor:not-allowed}
+.pick-table .import-status{width:84px;text-align:center;white-space:nowrap}
+.import-status span{display:inline-block;min-width:50px;border-radius:5px;padding:2px 6px;font-size:12px}
+.owned-badge{color:var(--erp-muted);background:#e9edf3}
+.available-badge{color:#166534;background:#dcfce7}
+.title-complete-actions button:disabled{opacity:.5;cursor:not-allowed}
+.title-complete-actions :is(.select-all,.clear-picked,.toggle-owned){color:var(--erp-primary)}
+.title-complete-actions .toggle-owned{margin-right:auto}
 .personal-titles-backdrop{background:rgba(20,32,53,.36)}
 .personal-titles{width:min(740px,calc(100vw - 32px));max-height:90dvh;padding:0;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--erp-border);border-radius:16px;box-shadow:0 20px 64px #0f1f3a30}
 .title-dialog-header{display:flex;flex:none;align-items:flex-start;justify-content:space-between;gap:16px;padding:20px 24px 16px;border-bottom:1px solid var(--erp-border)}
@@ -332,7 +547,7 @@ async function remove(row: Title) {
 .title-table th{background:var(--erp-surface-subtle);color:var(--erp-muted);white-space:nowrap;font-weight:600}
 .title-table td{border-top:1px solid var(--erp-border)}
 .title-list-text{white-space:pre-wrap;overflow-wrap:anywhere}
-.title-table :is(th,td):last-child:not([colspan]){width:112px}
+.title-table:not(.pick-table) :is(th,td):last-child:not([colspan]){width:112px}
 .title-row-actions{display:flex;align-items:center;gap:3px;justify-content:flex-start}
 .title-action-link{padding:4px 7px;font-size:13px;color:var(--erp-primary);white-space:nowrap}
 .title-action-link:hover:not(:disabled){background:var(--erp-primary-soft)}
@@ -370,12 +585,13 @@ async function remove(row: Title) {
 .title-result.duplicate{color:#854d0e;background:#fef9e7}
 .title-result.invalid{color:#991b1b;background:#fef2f2}
 @media(max-width:560px){
+  .library-options{padding:12px 16px 0}
   .title-dialog-header,.title-dialog-body{padding:16px}
   .personal-titles .title-list-pagination,.title-complete-actions{padding:10px 16px}
   .title-dialog-header h2{font-size:18px}
   .title-entry{padding:12px}
   .title-table th,.title-table td{padding:8px}
-  .title-table :is(th,td):last-child:not([colspan]){width:88px}
+  .title-table:not(.pick-table) :is(th,td):last-child:not([colspan]){width:88px}
   .title-report .title-table :is(th,td):last-child{width:108px}
   .title-action-link{padding:4px 5px}
 }

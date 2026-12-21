@@ -991,6 +991,35 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         self.assertIn("4,994", response.text)
         self.image_mock.assert_not_called()
 
+    def test_delete_job_records_is_atomic_and_per_viewer(self):
+        path = "/supply/jobs"
+        def remove(ids, uid=4, scope="own"):
+            return self.request("POST", path + "/batch-delete", uid=uid, json={"ids": ids, "scope": scope})
+
+        first = self.submit()
+        with self.sessions.begin() as db:
+            db.get(SupplyJob, first).state = "completed"
+        second = self.submit(key="delete-second-job")
+        other = self.submit(uid=7, key="delete-other-job")
+        self.assertEqual(remove([]).status_code, 422)
+        self.assertEqual(remove([first, other]).status_code, 404)
+        self.assertEqual(remove([first], scope="company").status_code, 403)
+        self.assertEqual(remove([first], uid=3).status_code, 404)
+        self.assertEqual(remove([first, second]).status_code, 409)
+        self.assertEqual(self.request("GET", path, uid=4).json()["total"], 2)
+        self.assertEqual(self.request("POST", f"{path}/{second}/cancel", uid=4).status_code, 200)
+        self.assertEqual(remove([second, first, first]).json(), {"deleted": 2})
+        self.assertEqual(self.request("GET", path, uid=4).json()["total"], 0)
+        for suffix in ("", "/title-diagnostics", "/download"):
+            self.assertEqual(self.request("GET", f"{path}/{first}{suffix}", uid=4).status_code, 404)
+        self.assertEqual(remove([first]).status_code, 404)
+        self.assertEqual(self.request("GET", path + "?scope=company", uid=3).json()["total"], 3)
+        self.assertEqual(remove([first], uid=3, scope="company").json(), {"deleted": 1})
+        self.assertEqual(self.request("GET", path + "?scope=company&page_size=1", uid=3).json()["total"], 2)
+        with self.sessions() as db:
+            self.assertEqual(db.get(SupplyJob, first).state, "completed")
+            self.assertEqual(db.get(SupplyJob, other).state, "queued")
+
     def test_job_download_status_uses_historical_company_job_downloads(self):
         identity = self.submit()
         other = self.submit(uid=7, key="other-user-download-status")

@@ -1648,6 +1648,62 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             self.assertEqual([link["title"] for link in job.checkpoint["links"]], chosen)
             self.assertEqual({link["title_source"] for link in job.checkpoint["links"]}, {"my_titles"})
 
+    def test_mixed_titles_confirm_and_worker_use_frozen_origins(self):
+        site = {"site": "MY"}
+        path = "/supply/templates/1/template-titles"
+        settings = {"template_ids": [1], "site": "MY", "enabled": True}
+        rows = [{"row": i, "title": f"Gaun Wanita Motif Bunga dengan Lengan Panjang {i}"} for i in range(1, 12)]
+        self.request("POST", path, params=site, json={"rows": rows[:10]})
+        self.request("POST", "/supply/templates/1/my-titles", params=site, json={"rows": rows[:3]})
+        self.request("PUT", "/supply/title-sync-settings", json=settings)
+        args = {"tasks": ["listing.catalog"], "strategies": {"MY": self.create_strategy(uid=1, title_mode="my_titles")}}
+        preview = self.direct_manual_preview(**args)
+        self.request("PUT", "/supply/title-sync-settings", json={**settings, "enabled": False})
+        self.assertEqual(self.direct_manual_run(preview).status_code, 409)
+        self.request("PUT", "/supply/title-sync-settings", json=settings)
+        preview = self.direct_manual_preview(**args)
+        item = self.request("GET", path, params=site).json()["items"][0]
+        url = f"{path}/{item['id']}"
+        self.request("PATCH", url, params=site, json={"title": item["title"] + " Baru"})
+        self.assertEqual(self.direct_manual_run(preview).status_code, 409)
+        preview = self.direct_manual_preview(**args)
+        data = preview["batches"][0]["strategies"]["MY"]
+        self.assertEqual(data["available_count"], 10)
+        self.assertEqual(data["title_origins"].count("personal"), 3)
+        self.request("POST", path, params=site, json={"rows": rows[10:]})
+        created = self.direct_manual_run(preview)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.request("DELETE", url, params=site)
+        item_id, credentials = self.claim(created.json()["items"][0])
+        self.bind(item_id, credentials)
+        job_id = self.ar("POST", f"/agent/items/{item_id}/listing-preparations", json=credentials).json()["job_id"]
+        self.prepare_supply(job_id)
+        with self.sessions() as db:
+            links = db.get(SupplyJob, job_id).checkpoint["links"]
+            self.assertEqual([link["title"] for link in links], data["selected_titles"])
+            self.assertEqual([link["title_origin"] for link in links], data["title_origins"])
+
+    def test_scheduled_listing_uses_latest_shared_titles(self):
+        from app.hub_v5.worker import schedule_plan
+
+        now = datetime.now(timezone.utc)
+        strategy = self.create_strategy(uid=1, title_mode="my_titles")
+        plan = self.plan(listing=True, strategies={"MY": strategy}, scheduled=True,
+                         time=now.astimezone(timezone(timedelta(hours=8))).strftime("%H:%M"))
+        self.request("PUT", "/supply/title-sync-settings", json={"template_ids": [1], "site": "MY", "enabled": True})
+        rows = [{"row": i, "title": f"Gaun Wanita Motif Bunga dengan Lengan Panjang {i}"} for i in range(1, 11)]
+        self.request("POST", "/supply/templates/1/template-titles", params={"site": "MY"}, json={"rows": rows})
+        with self.sessions() as db:
+            db.get(MatrixPlan, plan["id"]).updated_at = now.replace(tzinfo=None) - timedelta(minutes=1)
+            db.get(HubAgent, 1).last_seen_at = now.replace(tzinfo=None)
+            db.commit()
+            schedule_plan(db, plan["id"], now)
+            event = db.scalar(select(MatrixFire).where(MatrixFire.plan_id == plan["id"]))
+            self.assertEqual(event.status, "created", event.reason)
+            selection = db.get(MatrixRun, event.run_id).frozen["strategies"]["MY"]["title_selection"]
+            self.assertEqual({t["title_origin"] for t in selection["titles"]}, {"template"})
+            self.assertEqual({t["title"] for t in selection["titles"]}, {r["title"] for r in rows})
+
     def test_scheduled_personal_title_shortage_is_recorded(self):
         from app.hub_v5.worker import schedule_plan
 

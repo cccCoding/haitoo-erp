@@ -125,3 +125,9 @@ test('Download status distinguishes expiry, completion, and unfinished states', 
   assert.equal(supplyTime(null), '—')
   assert.equal(supplyTime('not a date'), '—')
 })
+
+test('混合抽取保留来源，旧版我的标题沿用个人来源', () => {
+  const personal = { title: 'Gaun Wanita', title_source: 'my_titles' }
+  assert.equal(supplyTitleDiagnostics(personal).sourceLabel, '个人标题')
+  assert.equal(supplyTitleDiagnostics({ ...personal, title_origin: 'template' }).sourceLabel, '模板标题')
+})
