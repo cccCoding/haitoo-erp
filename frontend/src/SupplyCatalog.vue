@@ -887,7 +887,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
               <th v-if="!managingTitles" scope="col">个人标题</th>
               <th scope="col">模板标题</th>
               <th v-if="managingTitles" scope="col">最近更新</th>
-              <template v-else><th scope="col">可用</th><th scope="col">整库同步</th></template>
+              <template v-else><th scope="col">可用</th><th scope="col">同步模板标题</th></template>
               <th scope="col">操作</th>
             </tr></thead>
             <tbody>
@@ -910,7 +910,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
                   <template v-else>
                     <td><strong>{{titleStats(item)?.available_count ?? '—'}}</strong><small v-if="titleStats(item)?.sync_enabled && titleStats(item).overlap">去重 {{titleStats(item).overlap}}</small></td>
                     <td><button class="sync-toggle" role="switch" :aria-checked="!!titleStats(item)?.sync_enabled"
-                      :aria-label="`${item.name} 整库同步`" :disabled="!!busy || !titleStats(item)"
+                      :aria-label="`${item.name} 同步模板标题`" :disabled="!!busy || !titleStats(item)"
                       @click="setSync([item.id], !titleStats(item).sync_enabled)"></button></td>
                   </template>
                   <td>
