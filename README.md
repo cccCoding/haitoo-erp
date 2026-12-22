@@ -445,7 +445,7 @@ Docker 内部网络开放端口，只有边缘 Nginx 映射宿主机的 80 和 4
 2. 在腾讯 DNS 为 `.env` 中的 `ERP_DOMAIN`、`ADMIN_DOMAIN`、`API_DOMAIN` 创建 A
    记录，全部指向服务器公网 IP。
 
-3. 从腾讯云 SSL 下载包含这三个域名的 SAN 或通配符证书，在服务器保存为：
+3. 准备覆盖三个域名的有效证书和私钥，在服务器保存为普通文件：
 
    ```text
    /opt/haitoo/certs/fullchain.pem
@@ -469,10 +469,17 @@ Docker 内部网络开放端口，只有边缘 Nginx 映射宿主机的 80 和 4
    sudo ./deploy/tencent.sh exec edge nginx -s reload
    ```
 
-   入口配置通过 Docker DNS 动态解析上游容器。模板只在容器创建时生成
-   Nginx 配置，修改入口模板或相关环境变量后需重建 `edge`：
+   入口通过 Docker DNS 动态解析上游容器，单独恢复入口不会启动业务服务或触发迁移。
+   如果上游也停止了，需要单独检查其状态和数据库迁移版本。恢复已有入口可执行：
 
    ```bash
+   sudo ./deploy/tencent.sh up -d --no-deps --no-recreate edge
+   ```
+
+   修改模板、挂载或相关环境变量时先用临时容器检查配置，再重建入口（可能短暂中断）：
+
+   ```bash
+   sudo ./deploy/tencent.sh run --rm --no-deps edge nginx -t
    sudo ./deploy/tencent.sh up -d --no-deps --force-recreate edge
    ```
 
@@ -481,6 +488,37 @@ Docker 内部网络开放端口，只有边缘 Nginx 映射宿主机的 80 和 4
 
 `VITE_API_URL` 会在前端构建阶段写入产物，因此两套环境切换 API 域名后都必须带
 `--build` 重建前端。Cloudflare R2 与 Tunnel 相互独立；腾讯云入口仍可继续使用 R2。
+
+### 腾讯云 Certbot 无停机续期
+
+适用于宿主机通过 Certbot 管理的一张三域名 SAN 证书，使用支持 `reconfigure` 的
+Certbot、systemd 的 `certbot.timer` 和 Ubuntu 系统工具。HTTP-01 不适用于通配符。
+三个域名的公网 80 端口须能直达入口。宿主机 `/var/lib/haitoo/acme` 仅保存验证文件，
+容器只读挂载到 `/var/www/acme`。仅 `/.well-known/acme-challenge/` 直接提供文件，
+其他 HTTP 请求继续跳转 HTTPS。请勿将证书或私钥放入验证目录。
+
+入口运行且挂载生效后，在项目根目录使用 `certbot certificates` 中的证书名称和
+实际 `TLS_CERT_DIR` 配置续期。安装脚本会执行测试续期，保存 Webroot 设置，
+安装并执行部署钩子，启用定时器。项目路径、域名、证书目录或钩子代码变更后需重新安装。
+定时任务以 root 身份调用项目部署入口，项目目录和部署脚本只允许受信任的管理员写入。
+
+```bash
+sudo certbot certificates
+sudo bash deploy/configure-certbot.sh erp.example.com /opt/haitoo/certs
+sudo certbot renew --cert-name erp.example.com --dry-run --run-deploy-hooks
+sudo systemctl list-timers --all certbot.timer
+```
+
+部署钩子只处理配置的证书，验证证书链、域名和密钥后更新文件，执行 `nginx -t`
+与平滑重载，核对本机 443 端口返回的证书指纹。检查或重载失败时尝试恢复旧文件。
+演练使用当前正式证书执行钩子。若签发成功但部署失败，修复原因后可直接重试钩子，
+无需重新签发。检查日志和公网证书有效期，不能只看定时器状态。
+
+```bash
+sudo journalctl -u certbot.service -n 80 --no-pager
+sudo env RENEWED_LINEAGE=/etc/letsencrypt/live/erp.example.com /etc/letsencrypt/renewal-hooks/deploy/haitoo-edge
+openssl s_client -connect erp.example.com:443 -servername erp.example.com </dev/null 2>/dev/null | openssl x509 -noout -dates
+```
 
 ## 印花贴合模型配置
 

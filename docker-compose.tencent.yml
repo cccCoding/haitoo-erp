@@ -20,10 +20,8 @@ services:
     volumes:
       - ./deploy/nginx/templates:/etc/nginx/templates:ro
       - ${TLS_CERT_DIR:-/opt/haitoo/certs}:/etc/nginx/certs:ro
-    depends_on:
-      - web
-      - admin-web
-      - api
+      - /var/lib/haitoo/acme:/var/www/acme:ro
+    # 入口独立启动。各上游经 Docker DNS 动态解析，恢复入口时不得触发数据库迁移。
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "nginx", "-t"]

@@ -20,7 +20,16 @@ server {
 server {
     listen 80;
     server_name ${ERP_DOMAIN} ${ADMIN_DOMAIN} ${API_DOMAIN};
-    return 301 https://$host$request_uri;
+    # server 级 return 会抢先执行，重定向仅适用于普通请求。
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
 }
 
 server {
