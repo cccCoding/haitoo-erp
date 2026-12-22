@@ -195,7 +195,7 @@ defineExpose({refresh})
 </script>
 <template>
 <section class="matrix-management">
-  <div class="panel mm-company">
+  <div v-if="tab!=='releases'" class="panel mm-company">
     <div class="mm-company-form">
       <label>公司总览
         <select v-model="companyId" :disabled="!enabledCompanies.length">
@@ -214,8 +214,7 @@ defineExpose({refresh})
   <p v-if="error" class="mm-feedback mm-error" role="alert">{{error}}</p>
   <p v-if="notice" class="mm-feedback mm-notice" role="status">{{notice}}</p>
   <template v-if="tab==='releases'">
-    <p class="mm-scope-note">连接器版本面向全平台，不随公司筛选；设备统计与设备管理按所选公司隔离。</p>
-    <ConnectorReleases ref="connectorReleases" :token="token" @unauthorized="emit('unauthorized')"/>
+    <ConnectorReleases :companies="enabledCompanies" ref="connectorReleases" :token="token" @unauthorized="emit('unauthorized')"/>
   </template>
   <p v-else-if="!enabledCompanies.length" class="panel mm-empty">暂无已开通 TK 矩阵的公司，请先在公司管理中启用 TK 矩阵。</p>
   <template v-else>
