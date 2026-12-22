@@ -947,9 +947,9 @@ class AgentRuntime:
             except Exception as exc:
                 self.state["erp_connected"] = False
                 self.matrix.enabled = False
-                if self.matrix.claim:
-                    self.matrix.lost_lease = True
                 revoked = isinstance(exc, ERPRequestError) and exc.status in {401, 409, 426}
+                if self.matrix.claim and isinstance(exc, ERPRequestError) and exc.status in {401, 403, 426}:
+                    self.matrix.lose_lease(execution_error(exc))
                 if self.execution and not self.execution.done() and not self.state["abort_requested"] and (revoked or time.monotonic() - self.last_heartbeat >= 60):
                     self.execution.cancel()
                 if isinstance(exc, ERPRequestError) and exc.status == 401:

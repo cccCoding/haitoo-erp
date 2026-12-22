@@ -47,7 +47,13 @@ class MatrixRuntime:
         self.install_uuid=host.config.setdefault('install_uuid',str(uuid.uuid4()));save_config(host.config)
         host.state['matrix_hub_identity']=host.config.get('matrix_hub_identity')
         self.attention_claim=None
-        self.claim=None;self.stop_requested=False;self.lost_lease=False;self.enabled=False;self.updater=None;self.plugin=None;self.next_heartbeat=0
+        self.claim=None;self.stop_requested=False;self.lost_lease=False;self.enabled=False;self.updater=None;self.plugin=None
+        self._worker = None
+        self._lease_lock = asyncio.Lock()
+        self._ready = asyncio.Event()
+        self._ready.set()
+        self._reporting = False
+        self._deadline = self._wall_deadline = math.inf
         self.last_sync_version=int(time.time())
         self.local_pilot_environment=os.environ.get('HAITOO_MATRIX_MY_LOCAL_PILOT_ENV', '').strip()
         self.typed_shop_profiles=False
@@ -114,6 +120,15 @@ class MatrixRuntime:
             raise RuntimeError('当前连接器的本土店能力限于指定的验收环境')
         return True
 
+    async def _device_heartbeat(self, payload):
+        try:
+            return await self.client.post('/hub-v5/agent/heartbeat', json=payload)
+        except ERPRequestError as error:
+            # 设备身份冲突须停止；心跳之后的其他命令冲突不代表任务失效。
+            if self.claim and error.status == 409:
+                self.lose_lease(execution_error(error))
+            raise
+
     async def heartbeat(self, process_commands=True):
         if not self.client:return
         self.plugin=load_plugin(self.root,keys(),*target())
@@ -125,7 +140,7 @@ class MatrixRuntime:
                 'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True,'manual_flash_recheck':True,
                 'products_only':True,'collection_steps':True}}
         try:
-            result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
+            result=await self._device_heartbeat(payload)
         except ERPRequestError as error:
             if error.status != 422 or not (self.typed_shop_profiles or self.report_tasks() or self.local_report_exports): raise
             self.typed_shop_profiles=False
@@ -136,7 +151,7 @@ class MatrixRuntime:
             self.local_report_exports=False
             payload.pop('my_local_pilot_environment', None)
             payload['capabilities']=self.capabilities()
-            result=await self.client.post('/hub-v5/agent/heartbeat',json=payload)
+            result=await self._device_heartbeat(payload)
         self.typed_shop_profiles=result.get('typed_shop_profiles') is True
         self.settlement_exports=result.get('settlement_exports') is True
         self.order_exports=result.get('order_exports') is True
@@ -154,10 +169,7 @@ class MatrixRuntime:
         self.host.state['matrix_status']='在线；任务权限由 ERP 后台控制' if self.enabled else '请在 ERP 设备管理中配置 Hub 团队身份' if not identity else '公司矩阵尚未启用'
         if self.attention_claim:
             await self.renew_attention()
-        if self.claim:
-            result=await self.client.post(self.path('renew'),json=self.credentials())
-            self.stop_requested=result['stop_requested'];self.next_heartbeat=time.monotonic()
-        elif not result['paused']:
+        if not result['paused']:
             self.host.state['matrix_paused']=False
         self.host.state['matrix_paused']=result.get('paused',self.host.state.get('matrix_paused',False))
         if not process_commands:
@@ -201,19 +213,96 @@ class MatrixRuntime:
         await self.client.post(f"/hub-v5/agent/environment-syncs/{row['id']}/commit",json={})
         return True
 
+    def _set_deadline(self, started, seconds):
+        # 从发出请求时算起，避免响应延迟或电脑休眠让本地租约虚增。
+        self._deadline = started[0] + seconds
+        self._wall_deadline = started[1] + seconds
+
+    def _remaining(self):
+        return min(self._deadline - time.monotonic(), self._wall_deadline - time.time())
+
+    def lose_lease(self, reason):
+        if self.lost_lease:
+            return
+        self.lost_lease = True
+        self._ready.set()
+        logger.warning('矩阵任务 %s 停止：%s', self.host.state.get('matrix_active_item'), reason)
+        if self._worker and self._worker is not asyncio.current_task():
+            self._worker.cancel()
+
+    @staticmethod
+    def _temporary(error):
+        return isinstance(error, (httpx.TransportError, asyncio.TimeoutError)) or (
+            isinstance(error, ERPRequestError) and error.status in {408, 429, 500, 502, 503, 504})
+
+    async def _renew_loop(self):
+        delay = 15
+        try:
+            while not self._reporting and not self.lost_lease:
+                await asyncio.sleep(min(delay, max(0, self._remaining())))
+                async with self._lease_lock:
+                    if self._reporting or self.lost_lease:
+                        return
+                    remaining = self._remaining()
+                    if remaining <= 0:
+                        self.lose_lease('租约到期')
+                        return
+                    started = time.monotonic(), time.time()
+                    try:
+                        result = await asyncio.wait_for(
+                            self.client.post(self.path('renew'), json=self.credentials()), min(8, remaining))
+                    except Exception as error:
+                        if not self._temporary(error):
+                            raise
+                        self._ready.clear()
+                        delay = 5
+                        logger.warning('任务续约失败，5 秒后重试：%s', execution_error(error))
+                        continue
+                    if self._remaining() <= 0:
+                        self.lose_lease('续约响应到达时已超过本地期限')
+                        return
+                    if result['stop_requested']:
+                        self.stop_requested = True
+                        self._ready.set()
+                        self._worker.cancel()
+                        return
+                    self._set_deadline(started, result['lease_seconds'])
+                    if not self._ready.is_set():
+                        logger.info('任务续约已恢复')
+                    self._ready.set()
+                    delay = 15
+        except Exception as error:
+            self.lose_lease(execution_error(error))
+
     async def check_stop(self):
-        if self.lost_lease:raise RuntimeError('租约已失效，禁止继续操作')
-        if self.stop_requested or self.host.state.get('stop'):raise asyncio.CancelledError()
-        if time.monotonic()-self.next_heartbeat>=15:
+        await self._ready.wait()
+        if self.lost_lease or self._remaining() <= 0:
+            self.lose_lease('租约到期')
+            raise RuntimeError('租约已失效，禁止继续操作')
+        if self.stop_requested or self.host.state.get('stop'):
+            raise asyncio.CancelledError()
+
+    async def _report(self, payload):
+        # 与在途续约串行。响应丢失时只重发原结果，绝不改报失败。
+        async with self._lease_lock:
+            self._reporting = True
+        for attempt in range(3):
+            remaining = self._remaining()
+            if self.lost_lease or remaining <= 0:
+                self.lose_lease('上报前租约已失效')
+                return
             try:
-                result=await self.client.post(self.path('renew'),json=self.credentials());self.stop_requested=result['stop_requested'];self.next_heartbeat=time.monotonic()
-            except Exception:self.lost_lease=True;raise
-            if self.stop_requested:raise asyncio.CancelledError()
+                await asyncio.wait_for(self.client.post(self.path('report'), json=payload), min(10, remaining))
+                return
+            except Exception as error:
+                if not self._temporary(error) or attempt == 2:
+                    raise
+                logger.warning('矩阵结果上报失败，将重试原结果：%s', execution_error(error))
+                await asyncio.sleep(min(5, max(0, self._remaining())))
 
     async def progress(self,stage,message):
-        await self.check_stop()
         self.host.state['status']=message
-        await self.client.post(self.path('events'),json={**self.credentials(),'source_id':str(uuid.uuid4()),'stage':stage,'message':message})
+        await self.upload_request('POST', self.path('events'),json={**self.credentials(),'source_id':str(uuid.uuid4()),'stage':stage,'message':message})
 
     async def upload_request(self, method, path, **kwargs):
         async def send():
@@ -391,11 +480,27 @@ class MatrixRuntime:
         items=[i for i in result['items'] if fresh or i['result'].get('retransmit_only')]
         if not items:return False
         item=items[0]
+        started = time.monotonic(), time.time()
         self.claim=await self.client.post(f"/hub-v5/agent/items/{item['id']}/claim",json={})
-        self.stop_requested,self.lost_lease=False,False;self.next_heartbeat=time.monotonic()
+        self.stop_requested = self.lost_lease = self._reporting = False
+        self._ready.set()
+        self._set_deadline(started, self.claim.get('lease_seconds', 90))
         self.host.state['matrix_active_item']=item['id']
-        try:await self.execute()
-        finally:self.claim=None;self.host.state['matrix_active_item']=None
+        try:
+            await self.check_stop()
+            self._worker = asyncio.create_task(self.execute())
+            renewal = asyncio.create_task(self._renew_loop())
+            try:
+                await self._worker
+            except asyncio.CancelledError:
+                if not (self.lost_lease or self.stop_requested):
+                    raise
+            finally:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
+        finally:
+            self._worker = self.claim = None
+            self.host.state['matrix_active_item'] = None
         return True
 
     async def try_next(self):
@@ -442,8 +547,9 @@ class MatrixRuntime:
         orders_only = tasks == [orders.TASK]
         both_reports = tasks == [REPORTS_TASK]
         report_only = settlement_only or orders_only or both_reports
-        journal_path=self.journal();journal=json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+        journal_path = self.journal()
         try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
             if item['result'].get('retransmit_only'):
                 if not journal.get('collection'):raise RuntimeError('本机没有固定采集包，不能重传；请在原设备核对')
                 part_size = journal.get('collection_part_size')
@@ -453,7 +559,7 @@ class MatrixRuntime:
                 if collect_reports and not report_skip_reason and not (item['result'].get('order_sync') and item['result'].get('settlement_sync', {}).get('complete')):
                     status = 'partial_success'
                 message = f'{report_skip_reason}，已跳过订单和结算单采集' if report_skip_reason else '仅重传原采集包完成'
-                await self.client.post(self.path('report'),json={**self.credentials(),'status':status,'message':message})
+                await self._report({**self.credentials(),'status':status,'message':message})
                 return
             environment=claim['environment']
             is_local=self.local_execution(environment, ['shop.collect'] if collection_only else tasks)
@@ -465,7 +571,7 @@ class MatrixRuntime:
             ) if saved}
             if collection_only and item.get('shop_id') and set(selected_steps) <= cached:
                 failures = await self.execute_collection_steps(selected_steps, journal, **profile_args)
-                await self.client.post(self.path('report'), json={**self.credentials(), 'status': 'failed' if failures else 'succeeded',
+                await self._report({**self.credentials(), 'status': 'failed' if failures else 'succeeded',
                     'message': '；'.join(failures)[:500] if failures else '所选采集步骤已保存'})
                 return
             await self.progress('checking_environment','正在检查目标 HubStudio 环境的访问权限')
@@ -496,7 +602,7 @@ class MatrixRuntime:
                         download_session = await browser.new_browser_cdp_session() if set(selected_steps) & {'orders', 'settlements'} else None
                         collection_report_phase = True
                         failures = await self.execute_collection_steps(selected_steps, journal, page, login_session, **profile_args)
-                        await self.client.post(self.path('report'), json={**self.credentials(), 'status': 'failed' if failures else 'succeeded',
+                        await self._report({**self.credentials(), 'status': 'failed' if failures else 'succeeded',
                             'message': '；'.join(failures)[:500] if failures else '所选采集步骤已保存'})
                         return
                     if report_only:
@@ -519,7 +625,7 @@ class MatrixRuntime:
                         else:
                             await self.check_stop()
                             await self.sync_settlement_reports(page, site, login_session, **report_args)
-                        await self.client.post(self.path('report'), json={
+                        await self._report({
                             **self.credentials(), 'status': 'succeeded', 'message': '报表同步完成',
                         })
                         return
@@ -671,7 +777,7 @@ class MatrixRuntime:
                     if partial_listing:
                         status = 'partial_success'
                         failures.insert(0, partial_listing)
-                    await self.client.post(self.path('report'),json={**self.credentials(),
+                    await self._report({**self.credentials(),
                         'status':status,
                         'message':'；'.join(failures)[:500] if failures else '全部必需步骤及数据确认完成'})
                 except BaseException:
@@ -689,7 +795,7 @@ class MatrixRuntime:
                     # async_playwright 上下文退出时断开CDP，不调用浏览器关闭接口。
         except BaseException as exc:
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
-            if not self.lost_lease:
+            if not self.lost_lease and not self._reporting:
                 if isinstance(exc, DuplicateUploadError) and listing_pending and not submitted:
                     listing_issue = 'duplicate_file'
                 if (submitted and not listing_finalized) or listing_issue == 'duplicate_file':
@@ -702,7 +808,7 @@ class MatrixRuntime:
                 report = {**self.credentials(), 'status':status, 'message':message}
                 if listing_issue:
                     report['listing_issue'] = listing_issue
-                try:await self.client.post(self.path('report'),json=report)
+                try:await self._report(report)
                 except Exception as report_exc:
                     logger.error('矩阵结果报告未送达 item=%s；原始结果=%s；报告错误=%s',item['id'],message,execution_error(report_exc))
             logger.warning('矩阵环境项结束 item=%s detail=%s',item['id'],execution_error(exc,1500))
