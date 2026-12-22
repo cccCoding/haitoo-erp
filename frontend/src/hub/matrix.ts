@@ -261,3 +261,5 @@ export function historyDuration(item:any,now=Date.now()){
  const duration=seconds>=3600?`${Math.floor(seconds/3600)}小时${Math.floor(seconds%3600/60)}分`:seconds>=60?`${Math.floor(seconds/60)}分${seconds%60}秒`:`${seconds}秒`
  return `${item.status==='running'?'已执行':'耗时'} ${duration}`
 }
+
+export type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}

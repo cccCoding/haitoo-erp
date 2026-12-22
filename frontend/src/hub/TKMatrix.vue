@@ -8,6 +8,8 @@ import {
  historyTaskName as taskNames,label,matrixRequestError,matrixTime,mixedAnalysisPeriod,needsVerification,percent,
  productShare,runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,viewPeriod,
 } from './matrix'
+import MatrixEnvironmentSwitch from './MatrixEnvironmentSwitch.vue'
+import type {ShopEnvironment} from './matrix'
 import AgentUpdateHelp from './AgentUpdateHelp.vue'
 import {updateRecovery} from './update-recovery'
 import AgentConnectionBanner from './AgentConnectionBanner.vue'
@@ -51,7 +53,6 @@ const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
 const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
 const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
 type ShopTab=(typeof detailTabs)[number]['id']
-type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}
 const shopTabs=computed(()=>props.readOnly?detailTabs.filter(entry=>entry.id==='products'):detailTabs)
 const shopDetailKey=computed(()=>tab.value==='environments'&&typeof route.query.shop_detail==='string'?route.query.shop_detail:'')
 const shopTab=computed(()=>shopTabs.value.find(entry=>entry.id===route.query.shop_tab)?.id??shopTabs.value[0].id)
@@ -75,7 +76,7 @@ function setTab(value:string){
  void router.replace({query:listQuery(value)})
 }
 function shopDetailLocation(row:ShopEnvironment){
- return {query:{...listQuery(),shop_detail:`${row.id}:${row.container_code}`}}
+ return {query:{...route.query,shop_detail:`${row.id}:${row.container_code}`}}
 }
 function backToEnvironments(){
  const target={query:listQuery()}
@@ -614,6 +615,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
           <span>环境编号 {{shopEnvironment.container_code}}</span>
           <span><template v-if="shopEnvironment.site">{{shopEnvironment.site}} · </template>{{shopTypeLabel(shopEnvironment.shop_type)}}</span>
         </p>
+        <MatrixEnvironmentSwitch v-if="canReadEnvironment" :key="shopDetailKey" :api="api" :token="token"
+          :current-id="shopEnvironment?.id" @select="row=>router.replace(shopDetailLocation(row))" @unauthorized="emit('unauthorized')"/>
       </div>
     </header>
     <p v-if="!canReadEnvironment && localDeviceError" class="mx-shop-empty">连接本机设备后即可查看店铺详情</p>
@@ -880,7 +883,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-shop-detail{margin-top:16px}
 .mx-shop-detail:has(.order-status-filter details[open]){overflow:visible}
 .mx-shop-heading{display:flex;align-items:flex-start;justify-content:flex-start;gap:12px;height:auto;min-height:0;padding:12px 20px 4px;border:0;background:transparent}
-.mx-shop-identity{display:flex;align-items:baseline;flex-wrap:wrap;min-width:0;gap:2px 14px;padding:4px 0}
+.mx-shop-identity{display:flex;align-items:center;flex-wrap:wrap;min-width:0;align-self:center;gap:4px 10px;padding:0}
 .mx-shop-heading h2{margin:0;font-size:21px;line-height:26px;overflow-wrap:anywhere}
 .mx-shop-heading h2:focus{outline:none}
 .mx-shop-identity-meta{display:flex;flex-wrap:wrap;gap:2px 10px;min-width:0;margin:0;color:var(--erp-muted);font-size:12px;line-height:18px;overflow-wrap:anywhere}
