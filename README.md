@@ -158,18 +158,27 @@ Compose 会先运行 `migrate` 服务，将数据库升级到代码要求的 Ale
 
 更新前备份数据库并保留原环境文件、密钥和数据卷。只构建和更新实际改动的服务，保留构建缓存；涉及数据库版本检查的后端服务应使用与迁移一致的代码。需要停写、数据清理或历史回填的发布，按该次发布单独提供的步骤执行，不能直接套用普通重启流程。迁移失败时停止后续启动操作，先修复问题。
 
-本机测试环境执行迁移并查看数据库版本：
+已有环境的 MySQL 须已运行且完成初始化。以下两个命令都只构建和替换 `migrate`，不启动依赖，不重启 API、Worker 或入口。部署期间不要并行执行其他发布操作。
+
+- `sync-migrate` 用于修复旧迁移容器。它分别从运行中的 API 和新迁移镜像只读查询数据库版本并与各自的 Alembic head 核对。版本不一致、无法连接或迁移正在运行时停止。成功后正式容器为 `Created`，未执行迁移或默认数据初始化。只修复容器时执行此命令即可。
+- `migrate` 用于备份后的正式升级，会写入数据库。它重新创建正式迁移容器，等待执行结束并返回退出码，成功时为 `Exited (0)`。旧的 `run --rm migrate` 简写也走此流程。不要用 `start migrate` 重用旧镜像。全新环境仍使用完整启动流程初始化数据库。
+
+本机测试环境只同步容器或正式升级，按需二选一：
 
 ```bash
-./deploy/local.sh run --rm migrate
-./deploy/local.sh run --rm --no-deps api alembic current
+./deploy/local.sh sync-migrate
+# 正式升级才执行
+# ./deploy/local.sh migrate
+./deploy/local.sh ps -a migrate
 ```
 
 腾讯云环境在服务器项目目录执行：
 
 ```bash
-sudo ./deploy/tencent.sh run --rm migrate
-sudo ./deploy/tencent.sh run --rm --no-deps api alembic current
+sudo ./deploy/tencent.sh sync-migrate
+# 正式升级才执行
+# sudo ./deploy/tencent.sh migrate
+sudo ./deploy/tencent.sh ps -a migrate
 ```
 
 迁移完成后，按实际改动更新对应服务并查看启动日志。API 提示“数据库版本不匹配”时，先确认运行镜像与迁移代码一致，再执行迁移；仅重启旧容器不会加载新镜像。更新后检查服务健康状态、错误日志和相关业务流程。

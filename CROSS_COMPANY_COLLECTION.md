@@ -36,14 +36,14 @@ MySQL 中按公司 ID 顺序锁定目标和来源公司，避免相互采集的�
 
 ```sh
 # 本机
-./deploy/local.sh build api migrate web admin-web submit-worker result-worker product-library-rankings-worker
-./deploy/local.sh run --rm migrate
+./deploy/local.sh build api web admin-web submit-worker result-worker product-library-rankings-worker
+./deploy/local.sh migrate
 ./deploy/local.sh up -d --no-build api web admin-web submit-worker result-worker product-library-rankings-worker
 
 # 腾讯云（本次未执行）
-./deploy/tencent.sh build api migrate web admin-web submit-worker result-worker product-library-rankings-worker
-./deploy/tencent.sh run --rm migrate
-./deploy/tencent.sh up -d --no-build api web admin-web submit-worker result-worker product-library-rankings-worker
+sudo ./deploy/tencent.sh build api web admin-web submit-worker result-worker product-library-rankings-worker
+sudo ./deploy/tencent.sh migrate
+sudo ./deploy/tencent.sh up -d --no-build api web admin-web submit-worker result-worker product-library-rankings-worker
 ```
 
 ERP TypeScript 已设置 `noEmit`，移除旧生成的 `router.js`，防止 Vite 优先使用过期路由。

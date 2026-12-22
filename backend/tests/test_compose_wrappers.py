@@ -120,5 +120,59 @@ printf '%s|%s|%s|%s' "${COMPOSE_FILE-unset}" "${COMPOSE_PROJECT_NAME-unset}" \
         self.assertEqual(self.args_file.read_text().splitlines()[-3:], ["logs", "-f", "api"])
 
 
+    def migration_stubs(self):
+        lock = self.bin / "flock"
+        lock.write_text('#!/bin/sh\nexit "${LOCK_STATUS:-0}"\n')
+        lock.chmod(0o755)
+        (self.bin / "docker").write_text("""#!/bin/sh
+shift 9
+echo "$*" >> "$TASK_ARGS_FILE"
+case "$1" in
+    ps) echo "$BUSY" ;;
+    exec) echo api-head ;;
+    run) echo "${HEAD_RESULT:-api-head}"; exit "${CHECK_STATUS:-0}" ;;
+    up) exit "${UP_STATUS:-0}" ;;
+esac
+""")
+
+    def test_sync_replaces_only_idle_migration_without_starting(self):
+        self.migration_stubs()
+        result = self.invoke("tencent.sh", "sync-migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.args_file.read_text()
+        self.assertEqual(calls.count("ps --status running -q migrate"), 2)
+        self.assertIn("build migrate\n", calls)
+        self.assertIn("exec -T api python -c", calls)
+        self.assertIn("run --rm --no-deps -T migrate python -c", calls)
+        self.assertTrue(calls.endswith("up --no-deps --no-build --force-recreate --no-start migrate\n"))
+        self.assertNotIn("app.db_migrate", calls)
+
+    def test_sync_refuses_busy_migration_and_inconsistent_versions(self):
+        self.migration_stubs()
+        for key, value in (("LOCK_STATUS", "1"), ("BUSY", "running"),
+                           ("CHECK_STATUS", "1"), ("HEAD_RESULT", "other-head")):
+            with self.subTest(key=key):
+                self.args_file.write_text("")
+                self.environment[key] = value
+                result = self.invoke("tencent.sh", "sync-migrate")
+                del self.environment[key]
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("up --", self.args_file.read_text())
+
+    def test_release_replaces_formal_container_and_propagates_error(self):
+        self.migration_stubs()
+        self.environment["UP_STATUS"] = "7"
+        for args in (("migrate",), ("run", "--rm", "migrate")):
+            result = self.invoke("tencent.sh", *args)
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertTrue(self.args_file.read_text().endswith(
+                "up --no-deps --no-build --force-recreate --exit-code-from migrate migrate\n"))
+
+    def test_custom_migration_command_is_preserved(self):
+        result = self.invoke("local.sh", "run", "--rm", "migrate", "alembic", "heads")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args_file.read_text().splitlines()[-5:],
+                         ["run", "--rm", "migrate", "alembic", "heads"])
+
 if __name__ == "__main__":
     unittest.main()
