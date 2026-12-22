@@ -46,6 +46,233 @@ class FlashSaleTests(MatrixTests):
             device.update_state = {**device.update_state, 'manual_flash_selection': True, 'manual_flash_recheck': True}
             db.commit()
 
+    def dashboard(self, **filters):
+        response = self.request('POST', '/hub-v5/flash-sales/dashboard', json=filters)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_dashboard(self):
+        self.assertEqual(self.dashboard()['shops'][0]['coverage'], 'missing')
+        missing = self.dashboard(grouped=True, include_empty=True, coverage='missing', search='env-1')
+        self.assertEqual(missing['matched_shops'], [self.env])
+        self.assertEqual(missing['total'], 0)
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        self.scan_flash(item, creds, [self.observation('soon'), self.observation('old', -100, 'expired')])
+        self.finish_flash(item, creds)
+        data = self.dashboard(page_size=1)
+        self.assertEqual(data['total'], 2)
+        self.assertEqual(data['shops'][0]['coverage'], 'risk')
+        self.assertEqual(data['items'][0]['external'], 'soon')
+        self.assertEqual(len(self.dashboard(selection=True, page_size=1)['items']), 2)
+        self.assertEqual(self.dashboard(status='soon', renewal='eligible')['total'], 1)
+        self.assertEqual(self.dashboard(status='expired')['total'], 0)
+        self.assertEqual(self.dashboard(search='env-1')['total'], 2)
+        self.assertEqual(self.dashboard(environment_ids=[])['shops'], [])
+        other = self.request('POST', '/hub-v5/flash-sales/dashboard', uid=5, json={'environment_ids':[self.env]})
+        self.assertEqual(other.json()['items'], [])
+        self.assertEqual(self.request('GET', '/hub-v5/flash-sales/history?sync=true').json()['items'][0]['done'], 1)
+        with patch('app.hub_v5.flash_dashboard.s.utcnow', return_value=datetime.utcnow()+timedelta(hours=2)):
+            self.assertEqual(self.dashboard()['shops'][0]['coverage'], 'gap')
+            self.assertEqual(self.dashboard(stale_hours=1)['shops'][0]['coverage'], 'gap')
+        with patch('app.hub_v5.flash_dashboard.s.utcnow', return_value=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(hours=49)):
+            self.assertEqual(self.dashboard()['shops'][0]['coverage'], 'gap')
+
+    def test_dashboard_scheduled_coverage(self):
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        self.scan_flash(item, creds, [self.observation('next', 80, 'scheduled')])
+        self.finish_flash(item, creds)
+        shop = self.dashboard()['shops'][0]
+        self.assertEqual((shop['coverage'], shop['scheduled'], shop['ongoing']), ('covered', 1, 0))
+        self.assertEqual(self.dashboard(coverage='active')['total'], 0)
+
+    def test_dashboard_expiry_windows(self):
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        self.scan_flash(item, creds, [self.observation(str(h), h) for h in (12, 24, 48, 72, 80)] + [
+            self.observation('older', -73, 'expired'), self.observation('past', -71, 'expired'),
+            self.observation('latest', -1, 'expired'), self.observation('terminated', -2, 'terminated')])
+        self.finish_flash(item, creds)
+        for hours, expected in [(6, 0), (24, 2), (72, 4)]:
+            data = self.dashboard(grouped=True, status='soon', hours=hours)
+            shop = data['shops'][0]
+            self.assertEqual((shop['due_24h'], shop['expired_72h']), (2, 2))
+            self.assertEqual((shop['soon'], data['total']), (expected, expected))
+
+        expired = self.dashboard(grouped=True, status='expired', order='desc')
+        self.assertEqual(expired['total'], expired['shops'][0]['expired_72h'])
+        self.assertEqual([a['external'] for a in expired['items']], ['latest', 'past'])
+
+    def test_dashboard_operation_history(self):
+        sync, _ = self.readonly_sync()
+        item, creds = self.claim(sync)
+        self.scan_flash(item, creds, [self.observation()])
+        self.finish_flash(item, creds)
+        renew, item, creds = self.flash_run()
+        self.scan_flash(item, creds, [self.observation()])
+        url = '/hub-v5/flash-sales/history?operation='
+        history = self.request('GET', url+'all').json()
+        self.assertEqual(history['total'], 2)
+        self.assertEqual([(r['id'], r['operation']) for r in history['items']],
+                         [(renew['id'], 'renew'), (sync['id'], 'sync')])
+        self.assertEqual(history['items'][0]['total'], 1)
+        self.assertEqual(history['items'][1]['counts'], {'succeeded': 1})
+        for operation, run in [('sync', sync), ('renew', renew)]:
+            filtered = self.request('GET', url+operation).json()
+            self.assertEqual(filtered['total'], 1)
+            self.assertEqual(filtered['items'][0]['id'], run['id'])
+        self.assertEqual(self.request('GET', url+'all&page=2').json(), {'total': 2, 'items': []})
+        self.assertEqual(self.request('GET', url+'all', uid=5).json()['items'], [])
+
+    def test_dashboard_renewal(self):
+        run, item, creds = self.flash_run()
+        self.scan_flash(item, creds, [self.observation()])
+        row = self.dashboard(renewal='running')['items'][0]
+        self.assertFalse(row['eligible'])
+        self.assertEqual(row['run_id'], run['id'])
+        history = self.request('GET', '/hub-v5/flash-sales/history').json()
+        self.assertEqual(history['items'][0]['total'], 1)
+
+    def set_activity(self, identity, status):
+        env = next(row for row in self.request('GET','/hub-v5/environments').json()['items'] if row['id']==identity)
+        response = self.request('PATCH', '/hub-v5/environments/overrides', json={
+            'environments':[{'id':identity, 'expected_revision':env['revision']}], 'activity_status':status})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_dashboard_activity_status(self):
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        self.scan_flash(item, creds, [self.observation()])
+        self.finish_flash(item, creds)
+        activity = self.dashboard()['items'][0]['id']
+        for status in ('inactive', 'closed', 'normal', 'unchecked'):
+            self.set_activity(self.env, status)
+            visible = status in ('normal', 'unchecked')
+            self.assertEqual(self.request('GET','/hub-v5/environments').json()['items'][0]['activity_status'], status)
+            result = self.dashboard(grouped=True, environment_ids=[self.env])
+            for key in ('groups','shops','options','items'):
+                self.assertEqual(len(result[key]), int(visible), key)
+            self.assertEqual(self.dashboard(selection=True, activity_ids=[activity])['total'], int(visible))
+            self.assertEqual(self.request('GET','/hub-v5/flash-sales/history?sync=true').json()['total'], int(visible))
+            self.assertEqual(self.request('GET',f'/hub-v5/environments/{self.env}/flash-sales').json()['total'], 1)
+
+    def test_dashboard_grouped_paging_and_selection(self):
+        run, _ = self.readonly_sync()
+        item, creds = self.claim(run)
+        self.scan_flash(item, creds, [self.observation(f'row-{i}', i) for i in range(24, 0, -1)] + [
+            self.observation('next', 48, 'scheduled'), self.observation('past', -1, 'expired'),
+            self.observation('ended', -2, 'terminated')])
+        self.finish_flash(item, creds)
+        params = dict(grouped=True, status='ongoing', page_size=50)
+        for size in (50, 100, 200):
+            result = self.dashboard(grouped=True, page_size=size, group_limits={str(i):40 for i in range(1, size+1)})
+            self.assertEqual(result['shop_total'], 1)
+        self.assertEqual(self.request('POST', '/hub-v5/flash-sales/dashboard',
+                                      json={'grouped':True, 'page_size':201}).status_code, 422)
+        first = self.dashboard(**params)
+        self.assertEqual((first['total'], first['shop_total'], len(first['items'])), (24, 1, 20))
+        self.assertEqual(first['items'][0]['external'], 'row-1')
+        group = first['groups'][0]
+        self.assertEqual(len(group['eligible_ids']), 24)
+        self.assertEqual(group['ids'], group['eligible_ids'])
+        self.assertEqual(self.dashboard(**params, page=2)['items'], [])
+        expanded = self.dashboard(grouped=True, group_limits={str(self.env):40})
+        self.assertEqual([r['status'] for r in expanded['items'][-3:]], ['scheduled','expired','terminated'])
+        filtered = self.dashboard(grouped=True, status='soon', hours=6, renewal='eligible')
+        self.assertEqual(filtered['groups'][0]['ids'], group['ids'][:6])
+        selection = self.dashboard(**params, selection=True, activity_ids=group['ids'])
+        self.assertEqual([r['id'] for r in selection['items']], group['ids'])
+
+    def test_dashboard_cross_shop_selection(self):
+        from app.hub_v5.flash_sales import COLLECT_TASK
+        ids = self.sync(1, [{'container_code':f'env-{i}', 'name':f'店铺{i}', 'site':'MY'}
+                            for i in range(1, 4)], version=int(datetime.now().timestamp())+10)
+        self.allow_manual_selection()
+        with self.sessions() as db:
+            device = db.get(MatrixDevice, 1)
+            device.capabilities = {**device.capabilities, TASK:['MY'], COLLECT_TASK:['MY']}
+            db.commit()
+        headers = {'Authorization':f'Bearer {self.tokens[1]}', 'X-Matrix-Install-UUID':str(UUID(int=1))}
+
+        def submit(path, payload):
+            preview = self.client.post('/hub-v5/'+path, json=payload, headers=headers).json()
+            self.assertFalse(preview['errors'], preview)
+            body = {'previews':[{'preview_token':b['preview_token'], 'expected_revision':b['revision']}
+                                for b in preview['batches']]}
+            result = self.client.post('/hub-v5/manual/runs', json=body, headers={**headers,'Idempotency-Key':str(uuid4())})
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()['items'][0]
+
+        sync = submit('manual/preview', {'environment_ids':ids, 'tasks':[COLLECT_TASK]})
+        self.assertEqual(len(sync['items']), 3)
+        for i, entry in enumerate(sync['items']):
+            item, creds = self.claim({'items':[entry]})
+            self.scan_flash(item, creds, [self.observation('same', i+1)] if i<2 else [])
+            self.finish_flash(item, creds)
+        result = self.client.post('/hub-v5/flash-sales/dashboard', json={'selection':True}, headers=headers).json()
+        self.assertEqual([s['coverage'] for s in result['shops']].count('gap'), 1)
+        self.assertEqual(result['total'], 2)
+        self.assertTrue(all(a['eligible'] for a in result['items']))
+        first, second = result['items']
+        self.assertNotEqual(first['shop'], second['shop'])
+        grouped = self.dashboard(grouped=True, page_size=1)
+        self.assertEqual(grouped['shop_total'], 2)
+        merged = dict(grouped=True, include_empty=True)
+        all_shops = self.dashboard(**merged)
+        self.assertEqual(all_shops['shop_total'], 3)
+        empty = all_shops['matched_shops'][-1]
+        self.assertEqual(self.dashboard(**merged, page_size=2, page=2)['groups'],
+                         [dict(shop=empty, ids=[], eligible_ids=[])])
+        self.assertEqual(self.dashboard(**merged, status='ongoing')['shop_total'], 2)
+        self.assertEqual(self.dashboard(**merged, coverage='active')['shop_total'], 2)
+        self.assertEqual(self.dashboard(**merged, coverage='gap')['matched_shops'], [empty])
+        self.assertEqual(self.dashboard(**merged, coverage='gap', renewal='eligible')['shop_total'], 0)
+        self.assertEqual(self.dashboard(**merged, search='same')['shop_total'], 2)
+        self.assertEqual(self.dashboard(**merged, search='不存在')['shop_total'], 0)
+        self.assertEqual(self.dashboard(**merged, coverage='gap', selection=True)['items'], [])
+        self.assertEqual(grouped['items'], [first])
+        self.assertEqual(self.dashboard(grouped=True, page_size=1, page=2)['items'], [second])
+        self.assertEqual(self.dashboard(grouped=True, search='不存在')['groups'], [])
+        self.assertEqual(self.dashboard(environment_ids=[second['shop']])['items'], [second])
+        self.assertEqual(self.dashboard(page=2, page_size=1)['items'], [second])
+        self.assertEqual(self.dashboard(order='desc')['items'][0], second)
+        foreign = self.client.post('/hub-v5/flash-sales/dashboard', json={}, headers={
+            **headers, 'X-Matrix-Install-UUID':str(UUID(int=2))}).json()
+        self.assertEqual(foreign['shops'], [])
+        run = submit('flash-sales/preview', {'activity_ids':[first['id'], second['id']]})
+        self.assertEqual({i['environment_id'] for i in run['items']}, {first['shop'], second['shop']})
+        self.assertEqual(self.dashboard(renewal='eligible')['total'], 0)
+        for entry in run['items']:
+            item, creds = self.claim({'items':[entry]})
+            records = self.scan_flash(item, creds, [self.observation('same')])
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]['environment_id'], entry['environment_id'])
+            self.step_flash(item, creds, records[0]['id'], 'skipped', error='测试跳过')
+            self.finish_flash(item, creds)
+        history = self.request('GET', '/hub-v5/flash-sales/history').json()['items'][0]
+        self.assertEqual(history['counts']['skipped'], 2)
+        url = '/hub-v5/flash-sales/history?operation=all'
+        scoped = self.request('GET', url+f"&environment_ids={first['shop']}").json()
+        self.assertEqual([(r['shops'], r['total']) for r in scoped['items']], [(1, 1), (1, 1)])
+        scoped = self.request('GET', url+f"&environment_ids={empty}").json()
+        self.assertEqual(scoped['total'], 1)
+        self.assertEqual(scoped['items'][0]['operation'], 'sync')
+        both = self.request('GET', url+f"&environment_ids={first['shop']}&environment_ids={second['shop']}").json()
+        self.assertEqual([r['shops'] for r in both['items']], [2, 2])
+        self.set_activity(first['shop'], 'inactive')
+        self.assertEqual(self.request('GET', url+f"&environment_ids={first['shop']}").json()['total'], 0)
+        history = self.request('GET', '/hub-v5/flash-sales/history').json()['items'][0]
+        self.assertEqual((history['shops'], history['counts']['skipped']), (1, 1))
+        url = f"/hub-v5/runs/{run['id']}"
+        detail = self.request('GET', url+'?flash_management=true&include_flash_results=true').json()
+        self.assertEqual([i['environment_id'] for i in detail['items']], [second['shop']])
+        events = self.request('GET', url+'/events?flash_management=true').json()
+        self.assertEqual({e['item_id'] for e in events}, {detail['items'][0]['id']})
+        self.assertEqual(len(self.request('GET', url).json()['items']), 2)
+        self.set_activity(second['shop'], 'closed')
+        self.assertEqual(self.request('GET', '/hub-v5/flash-sales/history').json()['total'], 0)
+
     def test_threshold_type_and_full_scan(self):
         run,item,creds=self.flash_run()
         now=datetime.now(timezone.utc)

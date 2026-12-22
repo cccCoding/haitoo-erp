@@ -78,6 +78,49 @@ export function matrixTime(value:string|null|undefined):string {
 }
 
 
+export function collectionTime(value:unknown, stamp?:string|null, now=Date.now()){
+ if(value==null)return null
+ const full=matrixTime(stamp)
+ if(!stamp||full==='—')return {text:'时间未知',title:'缺少独立采集时间',tone:''}
+ const hours=(now-Date.parse(stamp))/3_600_000
+ const tone=hours>72?'mx-expired':hours>24?'mx-stale':''
+ return {text:full.slice(5,16),title:`采集时间 ${full}（北京时间）`,tone}
+}
+
+type TimedSnapshot={
+ observed_at?:string|null;committed_at?:string|null
+ section_observed_at?:{products?:string|null;analysis?:string|null}
+}
+
+export function snapshotTime(value:unknown,snapshot:TimedSnapshot|null|undefined,section:'products'|'analysis',now=Date.now()){
+ const sources=[
+  [snapshot?.section_observed_at?.[section],'采集时间'],
+  [snapshot?.observed_at,'快照采集时间'],
+  [snapshot?.committed_at,'快照保存时间'],
+ ] as const
+ for(const [stamp,source] of sources){
+  if(!stamp||!Number.isFinite(Date.parse(stamp)))continue
+  const time=collectionTime(value,stamp,now)
+  const full=matrixTime(stamp)
+  return time && {...time,full,source,title:`${source} ${full}（北京时间）`}
+ }
+ return value==null?null:{text:'时间未知',full:'时间未知',source:'',title:'缺少采集时间',tone:''}
+}
+
+type OrderSnapshot={
+ orders_total?:number|null;orders?:number|null;observed_at?:string
+ section_observed_at?:{orders?:string|null};quality?:{previous_orders_total?:number|null}
+}
+export function environmentOrders(snapshot?:OrderSnapshot|null, summary?:{total:number;observed_at:string}|null){
+ const stamp=snapshot?.section_observed_at?.orders
+ // 旧快照的整包时间仅用于判断先后，不作为订单采集时间展示。
+ const compareAt=stamp??(snapshot?.quality?.previous_orders_total==null?snapshot?.observed_at:null)
+ if(summary && (snapshot?.orders_total==null||!compareAt||Date.parse(summary.observed_at)>=Date.parse(compareAt))){
+  return {count:summary.total,stamp:summary.observed_at,all:true}
+ }
+ return {count:snapshot?.orders_total??snapshot?.orders,stamp,all:snapshot?.orders_total!=null}
+}
+
 // 展示校验字段和原因，不回显可能包含凭据的 input 或整个响应体。
 export function matrixRequestError(error:unknown):string {
  const response=(error as {response?:{status?:number;data?:{detail?:unknown}}}|null)?.response

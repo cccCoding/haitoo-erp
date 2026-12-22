@@ -5,8 +5,8 @@ import axios from 'axios'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {
  analysisPeriodLabel,currentTaskSummary,deviceSetup,display,environmentSyncTargets,filterParams,gmvScope,gmvText,
- historyTaskName as taskNames,label,matrixRequestError,matrixTime,mixedAnalysisPeriod,needsVerification,percent,
- productShare,runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,viewPeriod,
+ historyTaskName as taskNames,label,matrixRequestError,collectionTime,snapshotTime,environmentOrders,mixedAnalysisPeriod,needsVerification,
+ runDisplayStatus,runEnvironmentScope,shopTypeLabel,sortMatrixRows,verificationItems,
 } from './matrix'
 import MatrixEnvironmentSwitch from './MatrixEnvironmentSwitch.vue'
 import type {ShopEnvironment} from './matrix'
@@ -15,6 +15,7 @@ import {updateRecovery} from './update-recovery'
 import AgentConnectionBanner from './AgentConnectionBanner.vue'
 import MatrixDevices from './MatrixDevices.vue'
 import MatrixRunViewer from './MatrixRunViewer.vue'
+import FlashDashboard from './FlashDashboard.vue'
 import FlashSalesPanel from './FlashSalesPanel.vue'
 import MatrixOrderAnalysis from './MatrixOrderAnalysis.vue'
 import MatrixOrderTrend from './MatrixOrderTrend.vue'
@@ -50,7 +51,7 @@ api.interceptors.response.use(response=>{
 })
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
-const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
+const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='flash-sales'?'flash-sales':!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
 const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
 type ShopTab=(typeof detailTabs)[number]['id']
 const shopTabs=computed(()=>props.readOnly?detailTabs.filter(entry=>entry.id==='products'):detailTabs)
@@ -156,7 +157,8 @@ const groupOptions=ref<string[]>([])
 const filters=ref({q:'',site:'',shop_type:'',group:'',ungrouped:false,collected:''}),selected=ref<number[]>([]),allFiltered=ref(false)
 const appliedFilters=ref({...filters.value}),selectedEnvs=new Map<number,any>()
 const hideAccountNames=ref(true)
-const viewer=createRunViewer(async id=>(await api.get(`/hub-v5/runs/${id}`,{...auth(),params:{include_flash_results:true}})).data,async(id,params)=>(await api.get(`/hub-v5/runs/${id}/events`,{...auth(),params})).data,()=>emit('unauthorized'))
+const flashScope=()=>tab.value==='flash-sales'?{flash_management:true}:{}
+const viewer=createRunViewer(async id=>(await api.get(`/hub-v5/runs/${id}`,{...auth(),params:{include_flash_results:true,...flashScope()}})).data,async(id,params)=>(await api.get(`/hub-v5/runs/${id}/events`,{...auth(),params:{...params,...flashScope()}})).data,()=>emit('unauthorized'))
 const {run,events,itemId:runItemId,more:logsMore,loading:logsLoading,error:logsError}=viewer
 const runView=ref<'overview'|'logs'>('overview'),logNotice=ref('')
 const dialog=ref(''),previewData=ref<any>(null),runPage=ref(1),runSize=ref(50),runTotal=ref(0)
@@ -233,23 +235,18 @@ const environmentSort=ref<{key:string;direction:'asc'|'desc'|null}>({key:'',dire
 const visibleRows=computed(()=>{
  const list=rows.value.map(row=>{
   const {snapshot}=row
-  const committedAt=snapshot?.committed_at ?? snapshot?.observed_at
-  const orderSummary=row.order_summary
-  const freshOrder=orderSummary && (snapshot?.orders_total==null || snapshot.quality?.previous_orders_total!=null || Date.parse(orderSummary.observed_at)>=Date.parse(snapshot.observed_at||''))
+  const orders=environmentOrders(snapshot,row.order_summary)
   return {
    ...row,
    environmentLabel:`${row.name} ${row.group??''}`,
    siteAndShopType:row.site?`${row.site} ${row.shop_type??''}`:null,
    accountLabel:row.account_names.map(accountNameText).join(' / '),
    currentTask:currentTaskSummary(row.current_tasks),
-   ordersCount:freshOrder?orderSummary.total:snapshot?.orders_total??snapshot?.orders,
-   ordersObservedAt:freshOrder?orderSummary.observed_at:null,
-   collectedAt:matrixTime(committedAt),
-   snapshot:snapshot?{
-    ...snapshot,
-    committed_at:committedAt,
-    zero_views_ratio:productShare(snapshot.zero_views,snapshot.active),
-   }:snapshot,
+   ordersCount:orders.count,
+   allOrders:orders.all,
+   productTime:snapshotTime(snapshot?.active,snapshot,'products'),
+   orderTime:collectionTime(orders.count,orders.stamp),
+   gmvTime:snapshotTime(snapshot?.gmv,snapshot,'analysis'),
   }
  })
  return sortMatrixRows(list,environmentSort.value.key,environmentSort.value.direction)
@@ -268,11 +265,7 @@ const environmentColumns=computed(()=>[
  {key:'activity_status',label:'活跃'},
  {key:'snapshot.active',label:'产品',title:'当前上架的产品数量'},
  {key:'ordersCount',label:'订单',title:'管理订单全部标签页的订单数量，历史快照显示近7天订单数。'},
- {key:'snapshot.zero_views_ratio',label:'零浏览占比',period:viewPeriod},
- {key:'snapshot.ctr',label:'点击率',period:analysisPeriod.value},
- {key:'snapshot.sell_through_rate',label:'动销率',period:analysisPeriod.value},
  {key:'snapshot.gmv',label:'GMV',period:analysisPeriod.value},
- {key:'snapshot.committed_at',label:'商品采集时间',title:'最近一次校验通过并保存的商品快照时间（UTC+8）'},
 ])
 function toggleEnvironmentSort(key:string){
  if(environmentSort.value.key!==key){environmentSort.value={key,direction:'asc'};return}
@@ -563,6 +556,7 @@ function retryListing(itemId:number,revision:string){
  void retryRun(`/hub-v5/run-items/${itemId}/resolve`,{action:'retry',revision})
 }
 async function download(){await perform(async()=>{const {data}=await api.get('/hub-v5/exports',{...auth(),params:filterParams(appliedFilters.value),responseType:'blob'});const url=URL.createObjectURL(data);const a=document.createElement('a');a.href=url;a.download=`店铺数据-${new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Hong_Kong'})}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)})}
+const activityLabels:Record<string,string>={normal:'正常',inactive:'关闭',closed:'封店',unchecked:'未检测'}
 const overrideSite=ref('keep'),overrideShopType=ref('keep'),overrideActivity=ref('keep')
 async function saveOverrides(){await perform(async()=>{if(allFiltered.value)throw Error();const targets=selected.value.map(id=>{const row=selectedEnvs.get(id)||rows.value.find(r=>r.id===id);if(!row)throw Error('所选环境已不可用，请重新选择');return {id,expected_revision:row.revision}});await api.patch('/hub-v5/environments/overrides',{environments:targets,...(overrideSite.value==='keep'?{}:{site:overrideSite.value||null}),...(overrideShopType.value==='keep'?{}:{shop_type:overrideShopType.value}),...(overrideActivity.value==='keep'?{}:{activity_status:overrideActivity.value})},auth());selectedEnvs.clear();selected.value=[];close();await loadRows()},dialogError)}
 
@@ -592,6 +586,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <nav class="mx-tabs" role="tablist" aria-label="矩阵页面">
         <button role="tab" :aria-selected="tab==='environments'" :class="{active:tab==='environments'}" @click="setTab('environments')">环境列表 <b>{{total}}</b></button>
         <button v-if="!readOnly" role="tab" :aria-selected="tab==='order-analysis'" :class="{active:tab==='order-analysis'}" @click="setTab('order-analysis')">订单分析</button>
+        <button v-if="!readOnly" role="tab" :aria-selected="tab==='flash-sales'" :class="{active:tab==='flash-sales'}" @click="setTab('flash-sales')">秒杀管理</button>
         <button role="tab" :aria-selected="tab==='automation'" :class="{active:tab==='automation'}" @click="setTab('automation')">自动运营</button>
       </nav>
     </template>
@@ -696,22 +691,15 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
         <td><span class="mx-tag">{{row.site||'未知'}}</span> · {{shopTypeLabel(row.shop_type)}}</td>
         <td>{{row.shop?.name||'待识别'}}<small>{{row.shop?.external_id}}</small></td>
         <td>{{row.accountLabel||'—'}}</td>
-        <td><span :class="{'mx-activity-normal':row.activity_status==='normal','mx-activity-closed':row.activity_status==='closed'}">{{row.activity_status==='normal'?'正常':row.activity_status==='closed'?'封店':'未检测'}}</span></td>
-        <td :title="row.snapshot?.observed_at">{{display(row.snapshot?.active)}}</td>
-        <td :title="row.ordersObservedAt?`订单采集 ${matrixTime(row.ordersObservedAt)}`:row.snapshot?.orders_total!=null?'管理订单－全部标签页显示数量':row.snapshot?.orders==null?'尚未采集订单数据':`近7天订单：${row.snapshot.window_start} — ${row.snapshot.window_end}`">{{display(row.ordersCount)}}</td>
-        <td title="零浏览商品数 ÷ 在售商品数">
-          {{percent(row.snapshot?.zero_views_ratio,1)}}
-          <small v-if="row.snapshot?.zero_views!=null">{{display(row.snapshot.zero_views)}} 件</small>
+        <td><span :class="{'mx-activity-normal':row.activity_status==='normal','mx-activity-closed':row.activity_status==='closed','mx-activity-inactive':row.activity_status==='inactive'}">{{activityLabels[row.activity_status]||'未检测'}}</span></td>
+        <td>{{display(row.snapshot?.active)}}
+          <small v-if="row.productTime" :class="row.productTime.tone" :title="row.productTime.title">{{row.productTime.text}}</small>
         </td>
-        <td>
-          {{percent(row.snapshot?.ctr)}}
-          <small v-if="row.snapshot?.impressions!=null||row.snapshot?.clicks!=null">曝光 {{display(row.snapshot.impressions)}} · 点击 {{display(row.snapshot.clicks)}}</small>
+        <td :title="row.allOrders?'管理订单－全部标签页显示数量':row.ordersCount==null?'尚未采集订单数据':`近7天订单：${row.snapshot.window_start} — ${row.snapshot.window_end}`">{{display(row.ordersCount)}}
+          <small v-if="row.orderTime" :class="row.orderTime.tone" :title="row.orderTime.title">{{row.orderTime.text}}</small>
         </td>
-        <td :title="row.snapshot?.sell_through_rate==null?'尚无商品销量数据':'有销量商品数 ÷ 已采集销量的商品数'">{{percent(row.snapshot?.sell_through_rate)}}</td>
-        <td :title="gmvScope(row.snapshot)">{{gmvText(row.snapshot)}}</td>
-        <td class="mx-recent-collection" :title="row.collectedAt==='—'?undefined:row.collectedAt">
-          <span class="mx-state" :class="{succeeded:row.collectedAt!=='—'}">{{row.collectedAt==='—'?'未采集':row.collectedAt.slice(5,16)}}</span>
-          <small v-if="row.snapshot?.stale">数据超过24小时</small>
+        <td :title="gmvScope(row.snapshot)">{{gmvText(row.snapshot)}}
+          <small v-if="row.gmvTime" :class="row.gmvTime.tone" :title="row.gmvTime.title">{{row.gmvTime.text}}</small>
           <small v-if="analysisPeriod===mixedAnalysisPeriod&&row.snapshot?.window_start">统计周期 {{analysisPeriodLabel([row.snapshot])}}</small>
         </td>
         <td class="mx-row-actions">
@@ -728,6 +716,11 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
     </div>
     <footer class="mx-pagination"><span>共 {{total}} 个环境<template v-if="environmentSort.direction&&pages>1"> · 当前页已排序</template></span><label>每页 <select v-model.number="size" @change="page=1;loadRows()"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label><button :disabled="page<=1||loading" @click="page--;loadRows()">上一页</button><span>{{page}} / {{pages}}</span><button :disabled="page>=pages||loading" @click="page++;loadRows()">下一页</button></footer>
   </section>
+  <template v-if="tab==='flash-sales'">
+    <FlashDashboard v-if="localDevice" :key="localIdentity" :api="api" :token="token" :viewing="!!dialog"
+      @open-run="(id,item)=>openRun({id},item)" @changed="loadRuns()" @unauthorized="emit('unauthorized')"/>
+    <div v-else class="mx-access-state">连接本机设备后可管理秒杀活动</div>
+  </template>
   <template v-if="tab==='order-analysis'">
     <MatrixOrderAnalysis v-if="localDevice" :key="localIdentity" :api="api" :token="token" @unauthorized="emit('unauthorized')"/>
     <div v-else class="mx-access-state">连接本机设备后可查看店铺订单分析</div>
@@ -740,7 +733,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-plan-table"><thead><tr><th>计划 / 设备</th><th>操作方案</th><th>店铺</th><th>执行时间（UTC+8）</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in plans" :key="p.id"><td><b :title="p.name">{{p.name}}</b><small :title="devices.find(d=>d.id===p.agent_id)?.name">{{devices.find(d=>d.id===p.agent_id)?.name||'设备不可用'}}</small></td><td><span :title="p.operation_name">{{p.operation_name}}</span></td><td>{{p.environment_ids.length}} 个</td><td>每日 {{p.times.join('、')}}<small>{{p.next_fire_at?`下次 ${timeText(p.next_fire_at)}`:'定时已暂停'}}</small></td><td><span class="mx-status-pill" :class="{enabled:p.scheduled}">{{p.scheduled?'已启用':'已暂停'}}</span><small v-if="p.last_fire">{{({created:'已创建运行',missed:'未执行',waiting_device:'未执行 · 待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'} as any)[p.last_fire.status]}}</small></td><td><div class="mx-auto-actions"><button :disabled="readOnly||busy||!config.enabled" @click="preview(p)">{{p.tasks?.includes('promotion.flash_sale.renew')?'立即检查':'立即运行'}}</button><button :disabled="readOnly||busy||!config.enabled" @click="togglePlan(p)">{{p.scheduled?'暂停':'启用'}}</button><button @click="edit(p)">{{readOnly?'查看':'编辑'}}</button></div></td></tr><tr v-if="!plans.length"><td colspan="6" class="mx-list-empty">{{operations.length?'暂无运营计划，点击右上角新建。':'先在左侧创建操作方案，再添加运营计划。'}}</td></tr></tbody></table></div>
     </section>
   </div>
-  <div v-if="tab!=='order-analysis'" class="mx-bottom">
+  <div v-if="tab!=='order-analysis'&&tab!=='flash-sales'" class="mx-bottom">
     <section class="mx-panel mx-runs-panel"><div class="mx-summary"><h2>全部运行记录 <small>{{runTotal}}</small></h2><button :disabled="busy" @click="perform(loadRuns)">刷新</button></div>
       <div class="mx-runs-scroll"><table class="mx-runs-table"><thead><tr><th>ID</th><th>运行 / 操作</th><th>设备</th><th>范围</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="r in runs" :key="r.id" :class="{'is-current':run?.id===r.id}"><td>#{{r.id}}</td><td><b>{{taskNames(r.tasks)}}</b><small>{{r.plan_name||'临时执行'}} · {{r.trigger==='scheduled'?'定时':'手动'}}</small></td><td>{{r.device_name||`设备 #${r.agent_id}`}}</td><td><span class="mx-run-scope">{{runEnvironmentScope(r.items)}}</span></td><td>{{timeText(r.created_at)}}</td><td><span class="mx-state" :class="runDisplayStatus(r)">{{label(runDisplayStatus(r))}}</span></td><td><div class="mx-row-actions"><button :disabled="busy" @click="openRun(r)">详情</button><button v-if="r.status==='queued'&&canManageRun(r)" :disabled="busy||r.stop_requested" :aria-label="`取消运行 #${r.id}`" @click="cancelQueuedRun(r)">{{r.stop_requested?'取消中…':'取消'}}</button></div></td></tr><tr v-if="!runs.length"><td colspan="7" class="mx-list-empty">暂无运行记录</td></tr></tbody></table></div>
       <footer class="mx-pagination"><span>共 {{runTotal}} 次运行</span><label>每页 <select v-model.number="runSize" :disabled="busy" @change="runPage=1;perform(loadRuns)"><option :value="25">25</option><option :value="50">50</option></select></label><button :disabled="busy||runPage<=1" @click="runPage--;perform(loadRuns)">上一页</button><span>{{runPage}} / {{runPages}}</span><button :disabled="busy||runPage>=runPages" @click="runPage++;perform(loadRuns)">下一页</button></footer>
@@ -803,7 +796,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       </details>
     </div><div class="mx-preview-env"><span v-for="e in batch.environments" :key="e.id">{{e.name}} / {{e.site||'未知'}} / {{shopTypeLabel(e.shop_type)}} / {{e.container_code}}<template v-if="e.strategy_name"> · {{e.strategy_name}}</template></span></div></section><p>{{previewData.tasks.includes('listing.catalog')?'本次执行将使用已冻结的环境和货盘参数，并向 TikTok 提交商品。':previewData.tasks.includes('promotion.flash_sale.renew')?'本次会终止并复制临期商家秒杀活动，创建72小时的新活动；自然到期活动可在店铺活动中手动续期。':'本次仅采集店铺数据，不提交商品。'}}</p><div class="mx-task-footer mx-task-footer-actions"><button :disabled="busy" @click="close">取消</button><button v-if="previewNeedsRefresh || previewData.errors.length" :disabled="busy" @click="refreshPreview">重新预览</button><button class="primary" :disabled="busy||previewNeedsRefresh||previewData.errors.length>0" @click="execute">{{busy?'提交中…':'确认创建运行'}}</button></div></template>
 
-<form v-if="dialog==='override'" class="mx-form" @submit.prevent="saveOverrides"><p>对已选 {{selectedCount}} 个环境设置站点、店铺类型或活跃状态，选择“不修改”将保留原值。共享环境的修改会同步影响其他使用者。</p><label>站点<select v-model="overrideSite"><option value="keep">不修改</option><option>MY</option><option>ID</option><option value="">清除人工覆盖</option></select></label><label>店铺类型<select v-model="overrideShopType"><option value="keep">不修改</option><option value="cross_border">跨境店</option><option value="local">本土店</option></select></label><label>活跃<select v-model="overrideActivity"><option value="keep">不修改</option><option value="normal">正常</option><option value="closed">封店</option><option value="unchecked">未检测</option></select></label><button class="primary" :disabled="busy||(overrideSite==='keep'&&overrideShopType==='keep'&&overrideActivity==='keep')">保存</button></form>
+<form v-if="dialog==='override'" class="mx-form" @submit.prevent="saveOverrides"><p>对已选 {{selectedCount}} 个环境设置站点、店铺类型或活跃状态，选择“不修改”将保留原值。共享环境的修改会同步影响其他使用者。</p><label>站点<select v-model="overrideSite"><option value="keep">不修改</option><option>MY</option><option>ID</option><option value="">清除人工覆盖</option></select></label><label>店铺类型<select v-model="overrideShopType"><option value="keep">不修改</option><option value="cross_border">跨境店</option><option value="local">本土店</option></select></label><label>活跃<select v-model="overrideActivity"><option value="keep">不修改</option><option v-for="(name,value) in activityLabels" :key="value" :value="value">{{name}}</option></select></label><button class="primary" :disabled="busy||(overrideSite==='keep'&&overrideShopType==='keep'&&overrideActivity==='keep')">保存</button></form>
 
 </section></div>
 </template>
@@ -933,6 +926,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .matrix td small{display:block;margin-top:2px;color:#929aaa;font-size:10px;line-height:16px}
 .matrix tr.selected{background:var(--erp-primary-soft)}
 .mx-activity-normal{color:#15803d;font-weight:600}
+.mx-activity-inactive{color:#8b5b16;font-weight:600}
 .mx-activity-closed{color:#dc2626;font-weight:600}
 .mx-tag{padding:3px 6px;border-radius:4px;background:var(--erp-fill);color:var(--erp-primary)}
 .mx-row-actions button{min-height:26px;padding:2px 5px;border:0;background:transparent;color:var(--erp-primary)}
@@ -997,7 +991,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-plan-shops{display:flex;flex-direction:column;gap:7px;font-size:12px}.mx-plan-shops>small{line-height:1.6}
 .mx-form textarea{resize:vertical}.mx-form small{max-height:90px;overflow:auto;overflow-wrap:anywhere;color:#8a92a2;font-size:11px}
 .mx-preview-env{display:flex;flex-direction:column;gap:8px;max-height:240px;overflow:auto;padding:12px;font-size:12px}
-.mx-recent-collection{white-space:nowrap}
+.matrix td small.mx-stale{color:#b45309}
+.matrix td small.mx-expired{color:#c53030}
 .mx-current-task{max-width:210px;padding-inline:5px;white-space:normal}.mx-state.succeeded{color:#31916a}.mx-state.awaiting_attention,.mx-state.failed{color:#b84a51}.mx-state.running{color:var(--erp-primary)}
 @media(max-width:1100px){.mx-bottom{grid-template-columns:1fr}}
 @media(max-width:700px){

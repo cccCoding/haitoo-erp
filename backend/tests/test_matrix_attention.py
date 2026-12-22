@@ -123,7 +123,7 @@ class AttentionChecksTests(FlashSaleTests):
         self.assertEqual(r.status_code,200,r.text)
         with self.sessions() as db:self.assertEqual(db.get(MatrixItem,item).status,'queued')
 
-    def test_manual_reselection_only_recovers_cancellations_before_any_step(self):
+    def test_manual_reselection_recovers_cancelled_rows_and_checks_version(self):
         old_item, records = self.attention_setup(stage='pending', count=3)
         safe, attempted, changed = [r['id'] for r in records]
         for rid in (safe, attempted, changed):
@@ -144,7 +144,7 @@ class AttentionChecksTests(FlashSaleTests):
                        'activities':[self.observation(r['external_id']) for r in records]}).json()
         self.assertEqual(scan['renewals'], [])
         self.assertEqual({r['id']:r['stage'] for r in scan['reviews']},
-                         {safe:'pending', attempted:'cancelled', changed:'pending'})
+                         {safe:'pending', attempted:'pending', changed:'pending'})
         with self.sessions() as db:
             self.assertEqual(db.get(MatrixFlashRenewal, safe).stage, 'cancelled')
             row = db.get(MatrixItem, old_item)
@@ -155,11 +155,55 @@ class AttentionChecksTests(FlashSaleTests):
                                json={**creds, 'outcome':'not-executed', 'message':'原活动仍进行中'})
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()['renewal']
-        self.assertIsNone(review(attempted))
+        self.assertEqual(review(attempted)['stage'], 'pending')
         self.assertIsNone(review(changed))
         resumed = review(safe)
         self.assertEqual((resumed['id'], resumed['item_id'], resumed['stage']), (safe, item, 'pending'))
         self.assertEqual(review(safe), resumed)
+
+    def test_cancelled_renewal_restarts_from_platform_state_even_with_old_draft(self):
+        old_item, (record,) = self.attention_setup(stage='pending')
+        rid = record['id']
+        info = self.request('GET', f'/hub-v5/run-items/{old_item}/attention', params={'renewal_id':rid}).json()
+        self.assertEqual(self.attention_decide(old_item, info, 'end', rid).status_code, 200)
+        with self.sessions() as db:
+            row = db.get(MatrixFlashRenewal, rid)
+            row.terminated, row.new_activity_id, row.evidence = True, 'old-draft', '上次核对'
+            row.starts_at = s.utcnow()
+            row.ends_at = row.starts_at + timedelta(hours=72)
+            previous = db.get(MatrixItem, old_item)
+            previous.result = {**previous.result, 'attention_recovery':{str(rid):True},
+                'flash_sale':{**previous.result['flash_sale'], 'preparations':{str(rid):{'promotion_name':'旧配置'}}}}
+            db.commit()
+        result = self.dashboard(grouped=True, renewal='eligible')
+        self.assertEqual(result['groups'][0]['eligible_ids'], [record['activity_id']])
+        self.assertEqual(result['items'][0]['renewal'], 'cancelled')
+        self.allow_manual_selection()
+        preview = self.request('POST', '/hub-v5/flash-sales/preview', json={'activity_ids':[record['activity_id']]}).json()
+        item, creds = self.claim(self.direct_manual_run(preview).json()['items'][0])
+        path = f'/agent/items/{item}/flash-sales'
+        scan = self.ar('POST', f'{path}/scan', json={**creds, 'complete':True, 'scope':'selected',
+            'activities':[self.observation(record['external_id'], -1, 'expired')]}).json()
+        check = scan['reviews'][0]
+        self.assertEqual(check['stage'], 'pending')
+        self.assertFalse(any(check[k] for k in ('terminated','new_activity_id','preparation','recovery_requires_match')))
+        retry = self.ar('POST', f'{path}/{rid}/review', json={**creds, 'outcome':'not-executed',
+            'message':'原活动已过期'}).json()['renewal']
+        self.assertEqual((retry['id'], retry['item_id'], retry['stage']), (rid, item, 'pending'))
+        self.assertFalse(any(retry[k] for k in ('terminated','new_activity_id','preparation','starts_at','ends_at','evidence')))
+        with self.sessions() as db:
+            old = db.get(MatrixItem, old_item).result['flash_sale']['transferred_results'][str(rid)]
+            self.assertEqual((old['stage'], old['new_activity_id']), ('cancelled','old-draft'))
+        preparation = {'promotion_name': '重新续期[HT-1]', 'type_detail': 9, 'promotion_limit_dimension': 4,
+                       'flash_sale_products': [{'product_id': '100', 'flash_sale_price': '23.45'}]}
+        self.assertEqual(self.step_flash(item, creds, rid, 'prepared', preparation=preparation).status_code, 200)
+        start = s.utcnow() + timedelta(minutes=5)
+        intent = self.step_flash(item, creds, rid, 'publish_intent', starts_at=s.instant(start).isoformat(),
+                                 ends_at=s.instant(start + timedelta(hours=72)).isoformat())
+        self.assertEqual(intent.status_code, 200, intent.text)
+        failed = self.step_flash(item, creds, rid, 'failed', request_outcome='rejected', error='平台拒绝发布')
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.assertEqual(failed.json()['error'], '平台拒绝发布')
 
     def test_unstarted_flash_rows_can_cancel_or_continue_without_a_check(self):
         item, records = self.attention_setup(stage='pending', count=2)

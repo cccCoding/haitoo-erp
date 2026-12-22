@@ -5,7 +5,6 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, case, select, func, or_, update
 from sqlalchemy.orm import aliased
-from .models import MatrixEvent
 from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
 from ..models import User
 from . import service as s, permissions
@@ -50,22 +49,16 @@ def view(db, row):
 
 
 def review_view(db, row):
-    """仅手选复核时允许重查未开始就结束的活动，复核通过前保留取消状态。"""
+    """手选已取消活动时按新请求复核原活动，旧台账直到复核通过才移交。"""
     record = view(db, row)
-    if (row.stage != 'cancelled' or row.terminated or row.new_activity_id
-            or row.starts_at or row.ends_at or row.evidence or row.error
-            or record['preparation'] is not None or record['recovery_requires_match']):
+    if row.stage != 'cancelled':
         return record
-    item = db.get(MatrixItem, row.item_id)
-    decision = item.result.get('attention_decisions', {}).get(str(row.id), {})
-    if decision.get('action') != 'end' or decision.get('source') != 'manual':
-        return record
-    # 旧连接器可直接从 pending 进入写入意图，不能只根据缺少准备数据判断。
-    if db.scalar(select(MatrixEvent.id).where(
-            MatrixEvent.run_id == item.run_id, MatrixEvent.kind == 'flash.step',
-            MatrixEvent.payload['renewal_id'].as_integer() == row.id).limit(1)):
-        return record
-    return {**record, 'stage': 'pending', 'previous_stage': 'cancelled', 'unstarted': True}
+    # 旧草稿、准备数据和终止标记不属于本次执行，但仍需校验复核期间旧记录未变化。
+    return {**record, 'stage': 'pending', 'previous_stage': 'cancelled',
+            'previous_digest': s.digest(jsonable_encoder(record)),
+            'new_activity_id': None, 'starts_at': None, 'ends_at': None, 'preparation': None,
+            'terminated': False, 'recovery_requires_match': False, 'unstarted': True,
+            'evidence': '', 'error': None}
 
 
 def rows(db, item_id, *, lock=False):
@@ -433,6 +426,9 @@ def adopt_reviewed_renewal(db, row, item, summary, previous, old_run, outcome):
     from . import attention
     old = view(db, row)
     remember_transferred_result(previous, row, db.get(Activity, row.activity_id), item.run_id)
+    if row.stage == 'cancelled':
+        row.new_activity_id = None
+        row.evidence = ''
     row.item_id = item.id
     row.stage = 'terminated' if outcome == 'terminated' else 'pending'
     row.terminated = outcome == 'terminated'
@@ -440,7 +436,7 @@ def adopt_reviewed_renewal(db, row, item, summary, previous, old_run, outcome):
     row.error = None
     row.updated_at = s.utcnow()
     summary['renewal_ids'] = [*summary['renewal_ids'], row.id]
-    if row.terminated and old['preparation']:
+    if old['stage'] != 'cancelled' and row.terminated and old['preparation']:
         summary['preparations'] = {**summary.get('preparations', {}), str(row.id): old['preparation']}
     detail = {'stage':'flash_scan', 'renewal_id':row.id, 'old_run_id':old_run.id, 'new_run_id':item.run_id,
               'message':f"{old['name']}：平台复核后在运行 #{item.run_id} 接续原续期记录"}
@@ -500,8 +496,8 @@ def review(db, agent, item_id, renewal_id, payload):
                 summary['selection_skipped'] = [*summary['selection_skipped'],
                     {**result, 'stage':'published', 'new_activity_id':row.new_activity_id, 'reason':reason}]
         elif outcome in {'not-executed','terminated'}:
-            if (old['stage'] not in {'pending','prepared','failed','skipped','terminated'} or row.new_activity_id
-                    or old['recovery_requires_match'] or row.terminated and outcome != 'terminated'
+            if (old['stage'] not in {'pending','prepared','failed','skipped','terminated'} or old['new_activity_id']
+                    or old['recovery_requires_match'] or old['terminated'] and outcome != 'terminated'
                     or outcome == 'terminated' and activity.status not in ENDED_FOR_RENEWAL):
                 outcome, reason = 'unknown', '上一轮平台操作结果仍待确认'
             elif eligible(activity, run.frozen['config'], s.utcnow()):
@@ -605,8 +601,10 @@ def activity_query(db,actor):
 
 
 def renewal_candidate_query(db,actor):
-    blocked=select(Renewal.activity_id).where(or_(Renewal.stage.not_in(["failed","skipped"]),
-        Renewal.terminated.is_(True),Renewal.new_activity_id.is_not(None)))
+    blocked = select(Renewal.activity_id).where(
+        Renewal.stage != "cancelled",
+        or_(Renewal.stage.not_in(["failed", "skipped"]), Renewal.terminated.is_(True),
+            Renewal.new_activity_id.is_not(None)))
     busy_runs=select(MatrixItem.run_id).where(MatrixItem.company_id==actor.company_id,MatrixItem.status.in_(["queued","running"]))
     busy_batches=select(MatrixRun.frozen["batch_key"].as_string()).where(MatrixRun.company_id==actor.company_id,
         MatrixRun.id.in_(busy_runs),MatrixRun.frozen["batch_key"].as_string().is_not(None))
@@ -658,15 +656,19 @@ def latest_manual_renewal(db, actor, env):
             **{key: row[key] for key in ('item_id', 'status', 'stage', 'error', *keys)}}
 
 
-def environment_activities(db,actor,identity,status="",start=None,end=None,page=1,page_size=50):
-    env=environment_access(db,actor,identity)
-    now = s.utcnow()
+def display_state(now):
     # 仅推算已知有效活动的自然流转，保留平台采集状态用于执行前复核。
-    display_status = case(
+    return case(
         (and_(Activity.status.in_(ACTIVE_FOR_RENEWAL), Activity.ends_at <= now), 'expired'),
         (and_(Activity.status == 'scheduled', Activity.starts_at <= now), 'ongoing'),
         else_=Activity.status,
     )
+
+
+def environment_activities(db,actor,identity,status="",start=None,end=None,page=1,page_size=50):
+    env=environment_access(db,actor,identity)
+    now = s.utcnow()
+    display_status = display_state(now)
     base=activity_query(db,actor).where(Activity.environment_id==identity,Activity.shop_type==env.shop_type,Activity.present.is_(True))
     snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==actor.company_id,Snapshot.environment_id==identity,Snapshot.shop_type==env.shop_type))
     counts=dict(db.execute(base.with_only_columns(display_status,func.count()).group_by(display_status)).all())

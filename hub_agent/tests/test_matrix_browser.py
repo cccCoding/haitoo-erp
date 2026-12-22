@@ -118,6 +118,7 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_product_page_sync_reads_products_and_analysis_without_opening_orders(self):
         data=await self.package(products_only=True)
+        self.assertEqual(set(data['header']['section_observed_at']), {'products', 'analysis'})
         self.assertEqual(data['header']['metrics'], {'gmv':'6.69'})
         self.assertEqual(data['header']['sections']['traffic'], 'completed')
         self.assertEqual([product['sku_count'] for product in data['products']], [2,2,2])
@@ -128,6 +129,10 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_full_pagination_and_skus_are_read_without_expanding_any_product(self):
         data=await self.package()
         self.assertEqual([p['external_id'] for p in data['products']],['1','2','3'])
+        times=data['header']['section_observed_at']
+        self.assertLessEqual(times['products'],times['analysis'])
+        self.assertLessEqual(times['analysis'],times['orders'])
+        self.assertLessEqual(times['orders'],data['header']['observed_at'])
         self.assertEqual(data['header']['on_sale_count'],3)
         self.assertEqual(sum(p['views'] for p in data['products']),60)
         self.assertEqual(sum(p['sku_count'] for p in data['products']),6)

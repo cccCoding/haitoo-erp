@@ -515,13 +515,19 @@ def runs(page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=100), envi
 
 
 @router.get("/runs/{identity}")
-def run_detail(identity:int, item_id:int | None=Query(None,gt=0), include_flash_results:bool=False, actor=Depends(matrix_user), db=Depends(get_db)):
+def run_detail(identity:int, item_id:int | None=Query(None,gt=0), include_flash_results:bool=False, flash_management:bool=False, actor=Depends(matrix_user), db=Depends(get_db)):
     row = db.execute(_run_view_query(select(MatrixRun).where(
         MatrixRun.id == identity, MatrixRun.company_id == actor.company_id,
     ))).one_or_none()
     s.require_run_access(db, actor, row[0] if row is not None else None)
     if item_id and not db.scalar(select(MatrixItem.id).where(MatrixItem.id==item_id,MatrixItem.run_id==identity)): s.fail("执行项不存在",404)
-    detail = _run_view_from_row(db, row, {item_id} if item_id else None, actor=actor)
+    item_ids = {item_id} if item_id else None
+    if flash_management:
+        from .flash_dashboard import visible_items
+        item_ids = visible_items(db, actor).where(MatrixItem.run_id == identity)
+        if item_id:
+            item_ids = item_ids.where(MatrixItem.id == item_id)
+    detail = _run_view_from_row(db, row, item_ids, actor=actor)
     if include_flash_results:
         from . import flash_sales
         return flash_sales.add_run_results(db, detail, actor.company_id, s.environment_query(db, actor).with_only_columns(MatrixEnvironment.id))
@@ -529,7 +535,7 @@ def run_detail(identity:int, item_id:int | None=Query(None,gt=0), include_flash_
 
 
 @router.get("/runs/{identity}/events")
-def events(identity:int, after_seq:int=Query(0,ge=0), item_id:int | None=Query(None,gt=0), actor=Depends(matrix_user), db=Depends(get_db)):
+def events(identity:int, after_seq:int=Query(0,ge=0), item_id:int | None=Query(None,gt=0), flash_management:bool=False, actor=Depends(matrix_user), db=Depends(get_db)):
     run = db.execute(select(MatrixRun.company_id, MatrixRun.owner_id, MatrixRun.agent_id).where(
         MatrixRun.id == identity,
     )).one_or_none()
@@ -540,6 +546,10 @@ def events(identity:int, after_seq:int=Query(0,ge=0), item_id:int | None=Query(N
     query = select(MatrixEvent, MatrixAttempt.item_id, MatrixAttempt.number).outerjoin(
         MatrixAttempt, and_(MatrixAttempt.id == MatrixEvent.attempt_id, attempt_in_run),
     ).where(MatrixEvent.run_id == identity, MatrixEvent.seq > after_seq)
+    if flash_management:
+        from .flash_dashboard import visible_items
+        visible = visible_items(db, actor).where(MatrixItem.run_id == identity)
+        query = query.where(func.coalesce(MatrixAttempt.item_id, MatrixEvent.payload["item_id"].as_integer()).in_(visible))
     if item_id is not None:
         if not db.scalar(select(MatrixItem.id).where(MatrixItem.id == item_id, MatrixItem.run_id == identity)):
             s.fail("执行项不存在", 404)
@@ -1201,3 +1211,18 @@ def attention_report(identity: int, payload: AttentionReport, agent=Depends(agen
 def attention_open_platform(identity: int, payload: AttentionTarget, actor=Depends(matrix_user), db=Depends(get_db)):
     from . import attention
     return attention.open_platform(db, actor, identity, payload.renewal_id)
+
+
+@router.post("/flash-sales/dashboard")
+def flash_dashboard(payload: FlashDashboard, actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import flash_dashboard as dashboard
+    return dashboard.query(db, actor, payload)
+
+
+@router.get("/flash-sales/history")
+def flash_history(sync: bool = False, page: int = Query(1, ge=1), run_id: int | None = Query(None, gt=0),
+                  operation: Literal["all", "sync", "renew"] | None = None,
+                  environment_ids: list[int] | None = Query(None),
+                  actor=Depends(matrix_user), db=Depends(get_db)):
+    from . import flash_dashboard as dashboard
+    return dashboard.history(db, actor, operation or ("sync" if sync else "renew"), page, run_id, environment_ids)

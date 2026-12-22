@@ -620,20 +620,24 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
         if params.get('tab_id')!='2':raise RuntimeError('未取得当前在售列表的接口参数，请重新打开商品管理页')
         await progress('collecting',f'按商品列表接口逐页读取在售商品及完整SKU（每页 {PRODUCT_PAGE_SIZES[0]} 个，单次最长 {PRODUCT_LIST_TIMEOUT_MS//1000} 秒），不逐项展开页面')
         products,total=await read_products(api,params,progress,check_stop)
+        observed={'products':datetime.now(site_timezone(site)).isoformat()}
         profile_args={'shop_type':shop_type} if shop_type=='local' else {}
         analysis=None
         if total:
             analysis=await collect_analysis(page,site,products,check_stop,progress,wait_verification,request,**profile_args)
+            if analysis is not None:
+                observed['analysis']=datetime.now(site_timezone(site)).isoformat()
         metrics={}
         metric_reasons=[]
         orders_summary=''
         if not products_only:
             orders_total=await collect_order_count(page,site,check_stop,progress,wait_verification,**profile_args)
+            observed['orders']=datetime.now(site_timezone(site)).isoformat()
             metrics['orders_total']=orders_total
             metric_reasons.append('全部订单数取管理订单－全部标签页当前显示数量')
             orders_summary=f'；全部订单 {orders_total} 个'
         header={'identity':identity,'product_scope':'on_sale','on_sale_count':total,
-            'observed_at':datetime.now(site_timezone(site)).isoformat(),'metrics':metrics,
+            'observed_at':datetime.now(site_timezone(site)).isoformat(),'section_observed_at':observed,'metrics':metrics,
             'timezone':config['timezone'],'expected_count':total,'complete':True,'empty_verified':total==0,'total_verified':True,
             'sections':{'identity':'completed','products':'completed','traffic':'unsupported',
                         'metrics':'completed' if analysis or not products_only else 'unsupported','health':'unsupported'},

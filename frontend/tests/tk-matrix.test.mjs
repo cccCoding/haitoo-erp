@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {currentTaskSummary,display,percent,matrixTime,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
+import {collectionTime,snapshotTime,environmentOrders,currentTaskSummary,display,percent,matrixTime,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
 
 test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
  assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
@@ -166,4 +166,43 @@ test('current task hint appears only when the latest execution needs interventio
   assert.equal(currentTaskSummary([latest,unknown,failed]),null)
  }
  assert.equal(currentTaskSummary(),null)
+})
+
+test('metric timestamps distinguish zero, missing, unknown and stale values in UTC+8',()=>{
+ const stamp='2026-12-21T17:20:10Z'
+ const at=hours=>collectionTime(0,stamp,Date.parse(stamp)+hours*3600000)
+ assert.equal(collectionTime(null,stamp),null)
+ assert.equal(collectionTime(0,null).text,'时间未知')
+ assert.equal(at(24).text,'12-22 01:20')
+ assert.match(at(24).title,/01:20:10/)
+ assert.equal(at(24).tone,'')
+ assert.equal(at(25).tone,'mx-stale')
+ assert.equal(at(73).tone,'mx-expired')
+})
+
+test('independent and carried order counts retain their own observation time',()=>{
+ const first='2026-12-21T10:00:00Z',second='2026-12-21T11:00:00Z'
+ const snapshot={orders_total:10,quality:{previous_orders_total:10},section_observed_at:{orders:second}}
+ assert.deepEqual(environmentOrders(snapshot,{total:5,observed_at:first}),{count:10,stamp:second,all:true})
+ snapshot.section_observed_at.orders=first
+ assert.deepEqual(environmentOrders(snapshot,{total:0,observed_at:second}),{count:0,stamp:second,all:true})
+ assert.equal(environmentOrders({orders:3,observed_at:first}).stamp,undefined)
+})
+
+test('legacy product and GMV timestamps use the same snapshot as shop details',()=>{
+ const now=Date.parse('2026-12-22T00:00:00Z')
+ const snapshot={observed_at:'2026-12-07T09:50:42+08:00',committed_at:'2026-12-07T09:51:00+08:00',section_observed_at:{products:null,analysis:null}}
+ for(const section of ['products','analysis']){
+  const time=snapshotTime(0,snapshot,section,now)
+  assert.equal(time.text,'12-07 09:50')
+  assert.equal(time.full,'2026-12-07 09:50:42')
+  assert.equal(time.tone,'mx-expired')
+  assert.match(time.title,/快照采集时间/)
+ }
+ snapshot.section_observed_at={products:'2026-12-07T01:40:00Z',analysis:'2026-12-07T01:45:00Z'}
+ assert.equal(snapshotTime(226,snapshot,'products').text,'12-07 09:40')
+ assert.equal(snapshotTime(1504.74,snapshot,'analysis').text,'12-07 09:45')
+ assert.equal(snapshotTime(null,snapshot,'analysis'),null)
+ assert.equal(snapshotTime(1,{},'products').text,'时间未知')
+ assert.match(snapshotTime(1,{committed_at:snapshot.committed_at},'products').title,/快照保存时间/)
 })

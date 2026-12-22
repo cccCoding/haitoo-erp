@@ -93,7 +93,7 @@ class BatchOverride(Input):
     environments: list[OverrideTarget] = Field(min_length=1, max_length=1000)
     site: Literal["MY", "ID"] | None = None
     shop_type: ShopType | None = None
-    activity_status: Literal["normal", "closed", "unchecked"] | None = None
+    activity_status: Literal["normal", "inactive", "closed", "unchecked"] | None = None
     reason: str = Field(default="", max_length=500)
 
 
@@ -325,6 +325,7 @@ class Resolve(Input):
 class CollectionHeader(Input):
     identity: Identity | EnvironmentIdentity
     observed_at: AwareDatetime
+    section_observed_at: dict[Literal["products", "analysis", "orders"], AwareDatetime] | None = None
     window_start: AwareDatetime
     window_end: AwareDatetime
     timezone: str
@@ -342,6 +343,10 @@ class CollectionHeader(Input):
         try:ZoneInfo(value)
         except (ZoneInfoNotFoundError,ValueError):raise ValueError('快照时区必须是有效IANA时区')
         return value
+
+    @field_serializer("section_observed_at")
+    def serialize_section_times(self, value):
+        return {key: stamp.isoformat() for key, stamp in value.items()} if value is not None else None
 
     @field_serializer("observed_at", "window_start", "window_end")
     def serialize_instant(self, value):
@@ -515,3 +520,24 @@ class AttentionReport(AttemptInput):
     listing_receipt: ListingReceipt | None = None
     file_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     listing_attempt_id: int | None = Field(default=None, gt=0)
+
+
+class FlashDashboard(Input):
+    environment_ids: list[int] | None = None
+    status: Literal["", "ongoing", "scheduled", "expired", "terminated", "unknown", "soon"] = ""
+    renewal: Literal["", "eligible", "published", "running", "attention", "failed", "skipped", "cancelled", "none"] = ""
+    hours: int = Field(default=24, ge=1, le=8760)
+    stale_hours: int | None = Field(default=None, ge=1, le=8760)  # 兼容旧页面，不参与覆盖状态判断
+    search: str = Field(default="", max_length=200)
+    start: AwareDatetime | None = None
+    end: AwareDatetime | None = None
+    order: Literal["default", "asc", "desc"] = "default"
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=50, ge=1, le=200)
+    selection: bool = False
+    shops_only: bool = False
+    activity_ids: list[int] | None = Field(default=None, max_length=1000)
+    grouped: bool = False
+    coverage: Literal["", "active", "covered", "risk", "gap", "missing", "unknown"] = ""
+    include_empty: bool = False
+    group_limits: dict[int, Annotated[int, Field(ge=1)]] = Field(default_factory=dict, max_length=200)

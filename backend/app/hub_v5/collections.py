@@ -112,6 +112,11 @@ def create(db, agent, item_id, payload):
     elif not shop or shop.environment_id is not None or (shop.site, shop.external_id) != (h.identity.site, h.identity.external_id):
         fail("快照店铺身份未确认")
     header = h.model_dump(mode="json")
+    if h.section_observed_at is None:
+        # 旧连接器的内容摘要不包含分项时间。
+        header.pop("section_observed_at")
+    elif any(stamp > h.observed_at for stamp in h.section_observed_at.values()):
+        fail("分项采集时间不能晚于快照时间", 422)
     if header['identity'].get('shop_type') is None:
         header['identity'].pop('shop_type', None)
     if set(header["metrics"]) - METRICS: fail("快照包含未允许指标", 422)
@@ -215,10 +220,12 @@ def commit(db, agent, item_id, collection_id, payload):
         if stripped != segment.payload:
             segment.payload = stripped
     previous_orders_total = None
-    if run.frozen["config"].get("products_only") or run.frozen["config"].get("collection_steps"):
+    previous_orders_at = None
+    if h["metrics"].get("orders_total") is None and (run.frozen["config"].get("products_only") or run.frozen["config"].get("collection_steps")):
         previous_snapshot = s.own_snapshot(db, db.get(User, run.owner_id), shop.id)
         if previous_snapshot:
             previous_orders_total = previous_snapshot.header["metrics"].get("orders_total", previous_snapshot.quality.get("previous_orders_total"))
+            previous_orders_at = order_observed_at(previous_snapshot)
     row.status, row.committed_at = "committed", utcnow()
     summary = summarize(products)
     if management:
@@ -228,7 +235,7 @@ def commit(db, agent, item_id, collection_id, payload):
         "optional_errors": [section for section in ("metrics", "health") if h["sections"].get(section) == "failed"]}
     if previous_orders_total is not None:
         # 商品同步不会重新读取订单总数，沿用上次店铺采集的数量。
-        row.quality = {**row.quality, "previous_orders_total": previous_orders_total}
+        row.quality = {**row.quality, "previous_orders_total": previous_orders_total, "previous_orders_at": previous_orders_at}
     shop.snapshot_id = row.id
     item.collection_status = "committed"
     if run.frozen["config"].get("collection_steps"):
@@ -269,6 +276,12 @@ def summarize(products):
         "exposure_ratio": with_imp / len(active) if active and with_imp is not None else None}
 
 
+def order_observed_at(row):
+    if row.header["metrics"].get("orders_total") is None and "previous_orders_total" in row.quality:
+        return row.quality.get("previous_orders_at")
+    return row.header.get("section_observed_at", {}).get("orders")
+
+
 def snapshot_view(db, row):
     if not row: return None
     summary = row.quality.get("summary")
@@ -289,7 +302,10 @@ def snapshot_view(db, row):
     if "previous_orders_total" in row.quality:
         metrics = {"orders_total": row.quality["previous_orders_total"], **metrics}
     from .service import instant
-    return {"id": row.id, "observed_at": row.header["observed_at"], "committed_at": instant(row.committed_at), "window_start": row.header["window_start"],
+    times = row.header.get("section_observed_at", {})
+    return {"section_observed_at": {"products": times.get("products"), "analysis": times.get("analysis"),
+                                    "orders": order_observed_at(row)},
+        "id": row.id, "observed_at": row.header["observed_at"], "committed_at": instant(row.committed_at), "window_start": row.header["window_start"],
         "window_end": row.header["window_end"], "timezone": row.header["timezone"], "site": row.header["identity"]["site"],
         "shop_type": row.header['identity'].get('shop_type', 'cross_border'),
         "collection_kind": row.header.get("collection_kind", "analytics"), "on_sale_count": row.header.get("on_sale_count"),

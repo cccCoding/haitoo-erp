@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed, onMounted, onUnmounted, ref, watch} from 'vue'
 import axios, {type AxiosInstance} from 'axios'
-import {analysisPeriodLabel, display, gmvScope, gmvText, label, matrixRequestError, matrixTime, percent, productShare, viewPeriod} from './matrix'
+import {analysisPeriodLabel, display, gmvScope, gmvText, label, matrixRequestError, snapshotTime, percent, productShare, viewPeriod} from './matrix'
 import './matrix-shop-detail.css'
 
 type Sku = {external_id?:string; seller_sku?:string; stock?:number; price?:string; sale_price?:string}
@@ -11,7 +11,7 @@ type Product = {
   sales_count?:number; skus?:Sku[];
 }
 type ProductSnapshot = {
-  id:number; observed_at?:string|null; committed_at?:string|null; stale?:boolean;
+  id:number; observed_at?:string|null; committed_at?:string|null; section_observed_at?:{products?:string|null};
   currency:string; collection_kind:string; active:number; zero_views?:number|null;
   impressions?:number|null; clicks?:number|null;
   ctr?:number|null; sell_through_rate?:number|null; gmv?:number|string|null; gmv_scope?:string|null;
@@ -23,6 +23,7 @@ type ProductSync = {id:number; status:string; stage:string; error:string|null; s
 const props = defineProps<{api:AxiosInstance; token:string; environmentId:number; active:boolean; ordersRevision:number; readOnly?:boolean; syncEnabled:boolean}>()
 const emit = defineEmits<{unauthorized:[]; 'open-run':[id:number]}>()
 const data = ref<ProductList|null>(null), loading = ref(false), error = ref('')
+const productTime = computed(() => snapshotTime(data.value?.snapshot?.active,data.value?.snapshot,'products'))
 const sync = ref<ProductSync|null>(null), submitting = ref(false), syncError = ref('')
 const syncing = computed(() => sync.value?.status === 'queued' || sync.value?.status === 'running')
 const canSync = computed(() => props.syncEnabled && !submitting.value && !syncing.value && sync.value?.status !== 'awaiting_attention')
@@ -171,7 +172,7 @@ onUnmounted(() => {
       <div v-if="data?.snapshot || syncError || syncMessage" class="mx-product-status">
         <p v-if="data?.snapshot" class="mx-shop-meta">
           <span>快照 #{{data.snapshot.id}}</span>
-          <span>商品采集于 {{matrixTime(data.snapshot.observed_at ?? data.snapshot.committed_at)}}<template v-if="data.snapshot.stale">（数据超过24小时）</template></span>
+          <span v-if="productTime" :title="productTime.title">{{productTime.source==='采集时间'?'商品采集于':productTime.source}} {{productTime.full}}<template v-if="productTime.tone">（数据超过24小时）</template></span>
           <span>浏览次数取平台商品管理页近28天数据。其他分析数据取平台商品数据分析近30天数据。</span>
         </p>
         <p v-if="syncError" class="mx-product-sync-status" role="alert">{{syncError}}</p>

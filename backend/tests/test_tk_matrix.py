@@ -1108,12 +1108,28 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                     stopped = self.ar('POST', agent + '/report', json={**creds, 'status': 'failed'})
                     self.assertEqual(stopped.status_code, 200, stopped.text)
 
+    def test_collection_section_times_round_trip(self):
+        run,_=self.make_run()
+        item,creds=self.claim(run)
+        self.bind(item,creds)
+        data=self.analysis_package()
+        header=data["header"]
+        header["metrics"].update(orders_total=0, gmv="0")
+        observed=datetime.fromisoformat(header["observed_at"])
+        times={key:(observed-timedelta(seconds=offset)).isoformat()
+               for key,offset in (("products",30),("analysis",20),("orders",10))}
+        header["section_observed_at"]=times
+        _,result=self.upload(item,creds,data)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json()["section_observed_at"],times)
+
     def test_analysis_snapshot_merges_thirty_day_traffic_and_management_skus(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         data=self.analysis_package()
         _,result=self.upload(item,creds,data)
         self.assertEqual(result.status_code,200,result.text)
         snap=result.json()
+        self.assertEqual(snap['section_observed_at'],dict.fromkeys(['products','analysis','orders']))
         self.assertEqual(snap['collection_kind'],'product_analysis')
         self.assertEqual(snap['impressions'],200);self.assertEqual(snap['clicks'],10)
         self.assertEqual(snap['ctr'],.05);self.assertEqual(snap['sell_through_rate'],1)
