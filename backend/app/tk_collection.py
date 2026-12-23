@@ -600,7 +600,10 @@ def create_batch(body: CaptureLinks, db: DB, user: Operator):
     links = {}
     for raw in body.text.split():
         url = re.split(r"[?#]", raw, 1)[0].rstrip("/")
-        match = re.fullmatch(r"https://(?:www\.)?tiktok\.com/view/product/([1-9][0-9]{0,31})", url)
+        match = re.fullmatch(
+            r"https://(?:(?:www\.)?tiktok\.com/view/product|"
+            r"shop\.tiktok\.com/my/pdp(?:/(?!\.{1,2}/)[^/\\]+)?)/([1-9][0-9]{0,31})", url
+        )
         if match:
             url = "https://www.tiktok.com/view/product/" + match[1]
         elif re.fullmatch(r"https://(?:v[tm]\.tiktok\.com|(?:www\.)?tiktok\.com/t)/[a-zA-Z0-9_-]{1,128}", url):

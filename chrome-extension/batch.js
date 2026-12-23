@@ -17,15 +17,20 @@ function links(text) {
   for (const value of text.trim().split(/\s+/).filter(Boolean)) {
     let url
     try { url = new URL(value) } catch {}
-    const id = url?.pathname.match(/^\/view\/product\/([1-9]\d{0,31})\/?$/)?.[1]
     const main = ['www.tiktok.com','tiktok.com'].includes(url?.hostname)
+    const shop = url?.hostname==='shop.tiktok.com'
+    const product = shop
+      ? /^\/my\/pdp(?:\/[^/]+)?\/([1-9]\d{0,31})\/?$/
+      : /^\/view\/product\/([1-9]\d{0,31})\/?$/
+    const id = (main || shop) && url.pathname.match(product)?.[1]
     const short = ['vt.tiktok.com','vm.tiktok.com'].includes(url?.hostname)
       ? /^\/[\w-]+\/?$/.test(url.pathname)
       : main && /^\/t\/[\w-]+\/?$/.test(url.pathname)
     if (!url || url.protocol!=='https:' || url.port || url.username || url.password ||
-        !(main && id || short)) throw Error('不支持的商品链接：'+value.slice(0,80))
+        !(id || short)) throw Error('不支持的商品链接：'+value.slice(0,80))
     const key = id || url.origin+url.pathname
-    if (!unique.has(key)) unique.set(key,{url:url.href,id:id || null})
+    const target = id ? 'https://www.tiktok.com/view/product/'+id : url.href
+    if (!unique.has(key)) unique.set(key,{url:target,id:id || null})
   }
   if (!unique.size) throw Error('请粘贴 TK 商品链接')
   return [...unique.values()]

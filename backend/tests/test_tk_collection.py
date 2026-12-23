@@ -83,6 +83,19 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.http.post('/tk-collection/pair', headers=auth(code)).status_code,401)
         return auth(response.json()['token'])
 
+    def test_shop_batch_links(self):
+        path, owner = '/tk-collection/batches', self.headers[3]
+        shop = 'https://shop.tiktok.com/my/pdp/'
+        direct = 'https://www.tiktok.com/view/product/'
+        for link in (shop+'shirt', shop+'shirt/0', shop+'a/b/123',
+                     shop.replace('.com/', '.com.example.org/')+PID):
+            self.assertEqual(self.http.post(path, headers=owner, json={'text': link}).status_code, 400)
+        links = [shop+'baju-kurung/'+PID+'?source=product_detail', shop+'123/#test',
+                 direct+PID, shop+PID, shop+'shirt/123']
+        key = self.http.post(path, headers=owner, json={'text': '\n'.join(links)}).json()['id']
+        result = self.http.post(f'{path}/{key}/start', headers=self.plugin)
+        self.assertEqual(result.json()['urls'], [direct+PID, direct+'123'])
+
     def test_capture_history_and_permissions(self):
         path = '/tk-collection/batches'
         owner = self.headers[3]

@@ -159,6 +159,26 @@ function batchFixture(){
   return {send,page,pages,posts,reports,state:()=>batch,timeout:()=>alarm({name:'tk-batch'}),removed}
 }
 
+test('马来西亚 Shop 两种链接与商品直链按 ID 去重并清除参数',async()=>{
+  const {send,page,pages,state}=batchFixture()
+  const shop='https://shop.tiktok.com/my/pdp/'
+  const id=samples[0][0]
+  const links=[shop+'baju-kurung/'+id+'?source=product_detail',shop+'123/#test',
+    page(id).url,shop+id,shop+'shirt/123']
+  await send({type:'start',text:links.join('\n')})
+  assert.deepEqual(pages,[page(id).url])
+  assert.deepEqual(state().items,[{id,url:page(id).url},{id:'123',url:page('123').url}])
+})
+
+test('拒绝无效的 Shop 路径和仿冒域名',async()=>{
+  const shop='https://shop.tiktok.com/my/pdp/'
+  for(const text of [shop+'shirt',shop+'shirt/0',shop+'a/b/123',shop.replace('.com/','.com.example.org/')+'123']){
+    const {send,pages}=batchFixture()
+    assert.match((await send({type:'start',text})).error,/不支持的商品链接/)
+    assert.deepEqual(pages,[])
+  }
+})
+
 test('批量任务自动查重、提交并在同一标签页继续，其他标签页保持手动',async()=>{
   const {send,page,pages,posts,reports,state}=batchFixture()
   const first=page(samples[0][0]), second=page(samples[1][0])
