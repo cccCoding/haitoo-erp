@@ -306,3 +306,6 @@ export function historyDuration(item:any,now=Date.now()){
 }
 
 export type ShopEnvironment={id:number;name:string;container_code:string;site:string|null;shop_type:string|null;shop:{id:number;name:string}|null}
+
+export const settlementRanges = ['incremental', 30, 60, 90, 180, 360] as const
+export type SettlementRange = typeof settlementRanges[number]

@@ -1113,9 +1113,9 @@ def synchronize_orders(identity: int, request: Request, payload: Input,
 
 
 @router.post("/environments/{identity}/orders/sync-all")
-def synchronize_order_reports(identity: int, request: Request, payload: Input,
+def synchronize_order_reports(identity: int, request: Request, payload: SettlementSyncInput,
                               actor=Depends(matrix_user), db=Depends(get_db)):
-    return orders.start_report_sync(db, actor, identity, request.headers.get("Idempotency-Key"))
+    return orders.start_report_sync(db, actor, identity, request.headers.get("Idempotency-Key"), settlement_range=payload.settlement_range)
 
 
 def order_csv(file: UploadFile):
@@ -1142,9 +1142,9 @@ def submit_orders(identity: int, file: UploadFile = File(...),
 
 
 @router.post("/environments/{identity}/settlements/sync")
-def synchronize_settlements(identity: int, request: Request, payload: Input,
+def synchronize_settlements(identity: int, request: Request, payload: SettlementSyncInput,
                             actor=Depends(matrix_user), db=Depends(get_db)):
-    return settlements.start_sync(db, actor, identity, request.headers.get("Idempotency-Key"))
+    return settlements.start_sync(db, actor, identity, request.headers.get("Idempotency-Key"), settlement_range=payload.settlement_range)
 
 
 def settlement_xlsx(file: UploadFile):

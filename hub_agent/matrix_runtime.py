@@ -357,7 +357,7 @@ class MatrixRuntime:
         if bind_seller:
             await settlements.open_statements(page, site, login, self.check_stop, self.progress,
                                               bind_seller=bind_seller, **profile_args)
-        plan = await self.client.post(self.path('settlements/prepare'), json=self.credentials())
+        plan = await self.upload_request('POST', self.path('settlements/prepare'), json=self.credentials())
         with tempfile.TemporaryDirectory(prefix='haitoo-settlements-') as directory:
             destination = Path(directory) / 'settlements.xlsx'
             start = plan['next_batch']
@@ -366,12 +366,16 @@ class MatrixRuntime:
                     await settlements.open_statements(page, site, login, self.check_stop, self.progress, **profile_args)
                 await settlements.download_report(page, window, destination, self.check_stop, self.progress)
                 await self.progress('saving_settlement_export', f"正在导入结算报表 {index+1}/{len(plan['windows'])}")
-                with destination.open('rb') as stream:
-                    await self.client.post(
-                        self.path(f'settlements/batches/{index}'),
-                        data=self.credentials(),
-                        files={'file': (destination.name, stream, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
-                    )
+                # 每次重试重新打开同一文件，避免上传已读至末尾的流。
+                async def upload_batch():
+                    with destination.open('rb') as stream:
+                        return await self.client.post(
+                            self.path(f'settlements/batches/{index}'),
+                            data=self.credentials(), timeout=180,
+                            files={'file': (destination.name, stream, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+                        )
+
+                await self.retry_upload(upload_batch)
                 destination.unlink()
 
     async def sync_orders_report(self, page, site, login, **profile_args):

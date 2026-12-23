@@ -350,7 +350,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
     def test_local_reports_bind_seller_group_by_day_and_isolate_shop_types(self):
         from app.hub_v5.schemas import REPORTS_TASK
-        from app.hub_v5.settlements import bounds
 
         def shop_type(value):
             rows = self.request('GET', '/hub-v5/environments').json()['items']
@@ -385,7 +384,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.ar('POST', agent + '/orders/report', data=credentials, files=order_file).json()['created'], 1)
         today = date(2026, 11, 24)
         window = ('2026-08-27', '2026-11-24')
-        with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(today, state)):
+        with patch('app.hub_v5.settlements.report_today', return_value=today):
             plan = self.ar('POST', agent + '/settlements/prepare', json=credentials)
         self.assertEqual(plan.json(), {'windows': [{'start': window[0], 'end': window[1]}], 'next_batch': 0})
         rows = [
@@ -472,7 +471,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET', path, uid=2).json()['total'], 0)
 
     def test_settlement_sync_windows_and_partial_progress(self):
-        from app.hub_v5.settlements import bounds
         from app.hub_v5.schemas import SETTLEMENT_TASK
         today = date(2026, 11, 24)
         windows = [
@@ -482,7 +480,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         path = f'/hub-v5/environments/{self.env}/settlements'
 
         def start(key):
-            return self.client.post(path + '/sync', json={}, headers={
+            return self.client.post(path + '/sync', json={'settlement_range':'incremental'}, headers={
                 'Authorization': f'Bearer {self.tokens[1]}', 'Idempotency-Key': key,
             })
 
@@ -492,15 +490,17 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             device = db.get(MatrixDevice, 1)
             device.capabilities = {**device.capabilities, SETTLEMENT_TASK: ['MY']}
             db.add(MatrixSettlementSync(company_id=1, owner_id=1, environment_id=self.env,
-                                        covered_from=date(2026, 8, 23), covered_through=date(2026, 8, 23)))
+                                        covered_from=date(2026, 8, 23), covered_through=date(2026, 11, 20)))
             db.commit()
+        seed = self.settlement_report([['2026/08/30','seed','MYR','订单','old-order','sku','0','0']])
+        self.assertEqual(self.request('POST', path + '/import', files=seed).status_code, 200)
         run = start('first-sync')
         self.assertEqual(run.status_code, 200, run.text)
         run_id = run.json()['run_id']
         self.assertEqual(start('duplicate-click').json()['run_id'], run_id)
         item, creds = self.claim(self.request('GET', f'/hub-v5/runs/{run_id}').json())
         agent_path = f'/agent/items/{item}/settlements'
-        with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(today, state)):
+        with patch('app.hub_v5.settlements.report_today', return_value=today):
             plan = self.ar('POST', agent_path + '/prepare', json=creds)
         self.assertEqual(plan.json(), {'windows': windows, 'next_batch': 0})
         self.assertEqual(self.ar('POST', f'/agent/items/{item}/report', json={**creds, 'status': 'succeeded'}).status_code, 409)
@@ -515,9 +515,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(partial['covered_through'], '2026-11-21')
         self.assertIsNone(partial['synced_at'])
         self.assertEqual(partial['total'], 1)
-        with self.sessions() as db:
-            state = db.scalar(select(MatrixSettlementSync))
-            self.assertEqual(bounds(today, state), [{'start': '2026-11-22', 'end': '2026-11-24'}])
+        self.assertEqual(partial['latest_settled_on'], '2026-11-21')
+        self.assertEqual(self.ar('POST', agent_path + '/prepare', json=creds).json(),
+                         {'windows': windows, 'next_batch': 1})
         self.ar('POST', f'/agent/items/{item}/report', json={**creds, 'status': 'failed', 'message': '报表范围不符'})
         failed = self.request('GET', path).json()
         self.assertEqual(failed['sync']['status'], 'partial_success')
@@ -528,12 +528,12 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(retry.status_code, 200, retry.text)
         item, creds = self.claim(self.request('GET', f"/hub-v5/runs/{retry.json()['run_id']}").json())
         agent_path = f'/agent/items/{item}/settlements'
-        retry_window = {'start': '2026-11-22', 'end': '2026-11-24'}
-        with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(today, state)):
+        retry_window = {'start': '2026-11-15', 'end': '2026-11-24'}
+        with patch('app.hub_v5.settlements.report_today', return_value=today):
             self.assertEqual(self.ar('POST', agent_path + '/prepare', json=creds).json()['windows'], [retry_window])
         retry_file = self.settlement_report([
             ['2026/11/24', 's2', 'MYR', '订单', 'old-order', 'sku', '-0.50', '0'],
-        ], window=('2026-11-22', '2026-11-24'))
+        ], window=('2026-11-15', '2026-11-24'))
         saved = self.ar('POST', agent_path + '/batches/0', data=creds, files=retry_file)
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertEqual((saved.json()['created'], saved.json()['unchanged']), (1, 0))
@@ -545,9 +545,47 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertIsNotNone(result['synced_at'])
         self.assertEqual(result['covered_through'], '2026-11-24')
         self.assertEqual(result['orders'][0]['totals'][0]['settlement'], '2.000000')
+        self.assertEqual(result['latest_settled_on'], '2026-11-24')
+
+    def test_settlement_range_saved_and_frozen(self):
+        operation = self.operation(collection_steps=['settlements'])
+        self.assertEqual(operation['settlement_range'], 90)
         with self.sessions() as db:
-            self.assertEqual(bounds(today, db.scalar(select(MatrixSettlementSync))),
-                             [{'start': '2026-11-18', 'end': '2026-11-24'}])
+            old = db.get(MatrixOperation, operation['id'])
+            old.config = {key: value for key, value in old.config.items() if key != 'settlement_range'}
+            db.commit()
+        changed = self.request('PATCH', f"/hub-v5/operations/{operation['id']}", json={
+            'name': '历史方案', 'tasks': ['shop.collect'], 'collection_steps': ['settlements'],
+            'expected_revision': operation['revision']})
+        self.assertEqual(changed.json()['settlement_range'], 'incremental')
+        run = self.start_selected_collection(['settlements'], settlement_range=360)
+        item, creds = self.claim(run)
+        path = f'/agent/items/{item}/settlements/prepare'
+        with patch('app.hub_v5.settlements.report_today', return_value=date(2026, 11, 24)):
+            plan = self.ar('POST', path, json=creds).json()
+        self.assertEqual(len(plan['windows']), 4)
+        self.assertEqual(plan['windows'][-1]['end'], '2026-11-24')
+        self.assertEqual(self.ar('POST', path, json=creds).json(), plan)
+
+    def test_settlement_range_options(self):
+        from app.hub_v5.settlements import bounds
+        from app.hub_v5.schemas import SettlementSyncInput
+        today = date(2026, 11, 24)
+        self.assertEqual(SettlementSyncInput().settlement_range, 90)
+        with self.assertRaises(ValueError):
+            SettlementSyncInput(settlement_range=120)
+        self.assertEqual(bounds(today, 'incremental'), bounds(today, 90))
+        self.assertEqual(bounds(today, 'incremental', today), bounds(today, 7))
+        for days in (30, 60, 90, 180, 360):
+            windows = bounds(today, days, today)
+            self.assertEqual(len(windows), (days + 89) // 90)
+            cursor = today - timedelta(days=days - 1)
+            for window in windows:
+                self.assertEqual(window['start'], cursor.isoformat())
+                end = date.fromisoformat(window['end'])
+                self.assertTrue(0 <= (end - cursor).days < 90)
+                cursor = end + timedelta(days=1)
+            self.assertEqual(cursor, today + timedelta(days=1))
 
     def test_matrix_order_analysis(self):
         other = self.sync(2, [{'container_code':'second','name':'第二店','site':'MY'}])[0]
@@ -1074,7 +1112,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
     def test_combined_report_sync_requires_orders_and_preserves_partial_results(self):
         from app.hub_v5.schemas import REPORTS_TASK
-        from app.hub_v5.settlements import bounds
         path = f'/hub-v5/environments/{self.env}/orders'
         number = '586833254278268411'
         data = (f'Buyer Name,Order Status,Quantity,Seller SKU,Created Time,Order ID\n'
@@ -1116,7 +1153,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         agent_path = f'/agent/items/{item}'
         self.assertEqual(self.ar('POST', agent_path + '/orders/report', data=creds, files=files).status_code, 200)
         window = {'start':'2026-08-27', 'end':'2026-11-24'}
-        with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(date(2026, 11, 24), state)):
+        with patch('app.hub_v5.settlements.report_today', return_value=date(2026, 11, 24)):
             self.assertEqual(self.ar('POST', agent_path + '/settlements/prepare', json=creds).json()['windows'], [window])
         self.assertEqual(self.ar('POST', agent_path + '/report', json={**creds, 'status':'succeeded'}).status_code, 409)
         xlsx = self.settlement_report([['2026/11/05','s1','MYR','订单',number,'sku1','21.91','39.99']],
@@ -2186,13 +2223,13 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(self.request('GET','/hub-v5/shops/metrics').json()['windows'][0]['ctr'],.1)
         with self.sessions() as db:self.assertIsNone(db.scalar(select(HubRuntimeLock)).matrix_item_id)
 
-    def start_selected_collection(self, steps):
+    def start_selected_collection(self, steps, **options):
         with self.sessions() as db:
             device = db.get(MatrixDevice, 1)
             device.update_state = {**device.update_state, 'collection_steps': True}
             device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY'], 'shop.settlements.collect': ['MY']}
             db.commit()
-        preview = self.direct_manual_preview(collection_steps=steps)
+        preview = self.direct_manual_preview(collection_steps=steps, **options)
         self.assertEqual(preview['errors'], [])
         queued = self.direct_manual_run(preview, str(uuid4()))
         self.assertEqual(queued.status_code, 200, queued.text)
@@ -2326,7 +2363,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
     def test_store_collection_saves_order_and_settlement_reports_after_products(self):
         from app.hub_v5.schemas import COLLECTION_REPORTS_CAPABILITY
-        from app.hub_v5.settlements import bounds
 
         heartbeat = self.ar('POST', '/agent/heartbeat', json={
             'install_uuid':str(__import__('uuid').UUID(int=1)), 'version':'5.5.6',
@@ -2357,7 +2393,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 done = {**creds, 'status':'succeeded'}
                 self.assertEqual(self.ar('POST', agent_path + '/report', json=done).status_code, 409)
                 today = date(2026, 11, 24)
-                with patch('app.hub_v5.settlements.bounds', side_effect=lambda _, state: bounds(today, state)):
+                with patch('app.hub_v5.settlements.report_today', return_value=today):
                     plan = self.ar('POST', agent_path + '/settlements/prepare', json=creds)
                 self.assertEqual(plan.json(), {'windows':[{'start':'2026-08-27','end':'2026-11-24'}],'next_batch':0})
                 if failure == 'reported':

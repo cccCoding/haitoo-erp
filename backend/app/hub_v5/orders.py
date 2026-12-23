@@ -157,8 +157,9 @@ def start_sync(db, actor, identity, key):
     return settlements.start_sync(db, actor, identity, key, prefix=RUN_PREFIX, preview_type=OrdersPreviewInput)
 
 
-def start_report_sync(db, actor, identity, key):
-    return settlements.start_sync(db, actor, identity, key, prefix=REPORTS_PREFIX, preview_type=ReportsPreviewInput)
+def start_report_sync(db, actor, identity, key, *, settlement_range=90):
+    return settlements.start_sync(db, actor, identity, key, prefix=REPORTS_PREFIX, preview_type=ReportsPreviewInput,
+                                  settlement_range=settlement_range)
 
 
 def checked_orders(data):

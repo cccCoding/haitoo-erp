@@ -78,7 +78,7 @@ class SupplyJobListTests(SupplyFixture, unittest.TestCase):
         self.assertTrue(any("strategy_name" in columns for columns in result_columns))
         for columns in result_columns:
             self.assertFalse(columns & {"snapshot", "category_blob", "checkpoint", "export_blob"})
-        self.assertEqual(self.expected[50]["filename"], "货盘_2026-11-04.xlsx")
+        self.assertEqual(self.expected[50]["filename"], "货盘_2026-11-04_003000.xlsx")
         self.assertEqual(sum("FROM supply_audits" in statement for statement in statements), 1)
         matrix_queries = [statement for statement in statements if "FROM matrix_items" in statement]
         self.assertEqual(len(matrix_queries), 1)

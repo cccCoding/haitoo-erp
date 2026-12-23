@@ -293,12 +293,12 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         for params in ({"page": 0}, {"page_size": 0}, {"page_size": 1001}):
             self.assertEqual(self.request("GET", "/supply/users", params=params).status_code, 422)
 
-    def test_job_name_and_download_filename_use_strategy_snapshot_and_hong_kong_date(self):
+    def test_job_name_and_download_filename_use_strategy_snapshot_and_hong_kong_time(self):
         strategy = self.create_strategy(name="夏日/长袍:新款")
         identity = self.submit(strategy)
         with self.sessions() as db:
             job = db.get(SupplyJob, identity)
-            job.created_at = datetime(2026, 11, 3, 16, 30)
+            job.created_at = datetime(2026, 11, 3, 16, 30, 7)
             job.state, job.completed_at = "completed", datetime.utcnow()
             job.output_key = f"supply-exports/company/1/jobs/{identity}/1/" + "a" * 32 + ".xlsx"
             job.output_expires_at = datetime.utcnow() + timedelta(days=30)
@@ -307,7 +307,7 @@ class SupplyCatalogTests(SupplyFixture, unittest.TestCase):
         renamed = self.request("PATCH", f"/supply/strategies/{strategy}", uid=4,
                                json=self.strategy_input(name="已改名"))
         self.assertEqual(renamed.status_code, 200, renamed.text)
-        filename = "夏日_长袍_新款_2026-11-04.xlsx"
+        filename = "夏日_长袍_新款_2026-11-04_003007.xlsx"
         for data in (self.request("GET", "/supply/jobs", uid=4).json()["items"][0],
                      self.request("GET", f"/supply/jobs/{identity}", uid=4).json()):
             self.assertEqual(data["strategy_name"], "夏日/长袍:新款")

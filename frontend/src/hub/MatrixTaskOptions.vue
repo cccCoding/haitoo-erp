@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettlementRangePicker from './SettlementRangePicker.vue'
+import type {SettlementRange} from './matrix'
 import {computed} from 'vue'
 import {collectionStepOptions, shopTypeLabel, type CollectionStep} from './matrix'
 
@@ -7,6 +9,7 @@ type Strategy = {id:number;name:string;link_count:number;sku_count:number;price:
 
 const config = defineModel<{
   tasks:string[]
+  settlement_range?:SettlementRange
   collection_steps?:CollectionStep[]|null
   strategies:Record<string,number|undefined>
   flash_sale:{threshold_hours:number}
@@ -61,6 +64,7 @@ const selectedSteps = computed({
           <input v-model="selectedSteps" type="checkbox" :value="step.id">
           <span>{{step.label}}</span>
         </label>
+        <SettlementRangePicker v-if="selectedSteps.includes('settlements')" v-model="config.settlement_range" />
         <p v-if="!selectedSteps.length" class="matrix-task-error" role="alert">请至少选择一项采集内容。</p>
       </fieldset>
     </div>

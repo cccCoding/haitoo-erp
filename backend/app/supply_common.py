@@ -227,7 +227,7 @@ def job_filename(job):
     name = job.snapshot.get("strategy", {}).get("name") or "货盘"
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name).strip(" .") or "货盘"
     date = job.created_at.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Asia/Hong_Kong"))
-    return f"{name}_{date:%Y-%m-%d}.xlsx"
+    return f"{name}_{date:%Y-%m-%d_%H%M%S}.xlsx"
 
 
 def job_payload(job, user_name=None):

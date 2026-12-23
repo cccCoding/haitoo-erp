@@ -428,11 +428,15 @@ async function togglePlan(p:any){await perform(async()=>{await api.patch(`/hub-v
 async function deletePlan(){if(dialog.value!=='deletePlan')return;await perform(async()=>{await api.delete(`/hub-v5/plans/${editing.value}`,{...auth(),params:{expected_revision:editor.value.expected_revision}});await loadAutomation();close()},dialogError)}
 function editOperation(o?:any){
  operationEditing.value=o?.id||null
- operationEditor.value=o?JSON.parse(JSON.stringify({...o,collection_steps:o.tasks.includes('shop.collect')?o.collection_steps:['orders'],flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],collection_steps:['orders'],strategies:{},flash_sale:{threshold_hours:24}}
+ operationEditor.value=o?JSON.parse(JSON.stringify({...o,settlement_range:o.settlement_range??'incremental',collection_steps:o.tasks.includes('shop.collect')?o.collection_steps:['orders'],flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],collection_steps:['orders'],settlement_range:90,strategies:{},flash_sale:{threshold_hours:24}}
  dialog.value='operation'
 }
 function collectionOptions(value:any){
- return value.tasks.includes('shop.collect')&&value.collection_steps?{collection_steps:value.collection_steps}:{}
+ if(!value.tasks.includes('shop.collect'))return {}
+ return {
+  ...(value.collection_steps?{collection_steps:value.collection_steps}:{}),
+  ...(!value.collection_steps||value.collection_steps.includes('settlements')?{settlement_range:value.settlement_range}:{})
+ }
 }
 function missingCollectionSteps(value:any){
  return value.tasks.includes('shop.collect')&&value.collection_steps?.length===0
@@ -440,7 +444,7 @@ function missingCollectionSteps(value:any){
 async function saveOperation(){await perform(async()=>{const o=operationEditor.value;const payload={name:o.name,tasks:o.tasks,flash_sale:o.flash_sale,strategies:strategyPayload(o),...collectionOptions(o),...(operationEditing.value?{expected_revision:o.revision}:{})};await api.request({url:operationEditing.value?`/hub-v5/operations/${operationEditing.value}`:'/hub-v5/operations',method:operationEditing.value?'PATCH':'POST',data:payload,...auth()});await loadAutomation();close()},dialogError)}
 async function deleteOperation(){if(dialog.value!=='deleteOperation')return;await perform(async()=>{await api.delete(`/hub-v5/operations/${operationEditing.value}`,{...auth(),params:{expected_revision:operationEditor.value.revision}});await loadAutomation();close()},dialogError)}
 let manualPreviewRequest=''
-function openManual(){manual.value={tasks:[],collection_steps:['orders'],strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;previewNeedsRefresh.value=false;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
+function openManual(){manual.value={tasks:[],collection_steps:['orders'],settlement_range:90,strategies:{},flash_sale:{threshold_hours:24}};previewData.value=null;previewNeedsRefresh.value=false;manualPreviewRequest='';executeKey.value='';dialog.value='manual'}
 async function preview(p:any){await perform(async()=>{
  executeKey.value=''
  const {data}=await api.post(`/hub-v5/plans/${p.id}/preview`,{},auth());previewData.value={...data,batches:[data],environment_count:data.environments.length,manual:false}

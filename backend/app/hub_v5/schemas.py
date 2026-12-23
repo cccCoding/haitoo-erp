@@ -101,12 +101,20 @@ class FlashRenewalConfig(Input):
     threshold_hours: int = Field(default=24, ge=6, le=36)
 
 
+SettlementRange = Literal["incremental", 30, 60, 90, 180, 360]
+
+
+class SettlementSyncInput(Input):
+    settlement_range: SettlementRange = 90
+
+
 class OperationInput(Input):
     name: str = Field(min_length=1, max_length=120)
     tasks: list[Literal["shop.collect", "listing.catalog", "promotion.flash_sale.renew", "promotion.flash_sale.collect"]] = Field(min_length=1, max_length=4)
     strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
     collection_steps: CollectionSelection | None = None
+    settlement_range: SettlementRange | None = None
     expected_revision: int | None = Field(default=None, ge=1)
 
     @field_validator("tasks")
@@ -215,6 +223,7 @@ class ManualPreviewInput(PreviewInput):
     strategies: dict[StrategyKey, int] = Field(default_factory=dict)
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
     collection_steps: CollectionSelection | None = None
+    settlement_range: SettlementRange | None = None
 
     @field_validator("tasks", "environment_ids")
     @classmethod

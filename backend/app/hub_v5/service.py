@@ -388,11 +388,23 @@ def validate_operation(db, actor, config, *, require_strategy=True):
         fail("请选择站点对应的货盘策略", 422)
 
 
+def configure_settlement_range(config, selected, operation=None):
+    steps = config.get("collection_steps")
+    enabled = ("shop.collect" in config["tasks"] and (steps is None or "settlements" in steps)
+               and not config.get("products_only"))
+    if enabled or SETTLEMENT_TASK in config["tasks"] or REPORTS_TASK in config["tasks"]:
+        default = operation.config.get("settlement_range", "incremental") if operation else 90
+        config["settlement_range"] = selected or default
+    elif selected is not None:
+        fail("仅结算单采集可选择结算范围", 422)
+
+
 def save_operation(db, actor, payload, identity=None):
     guard(db, actor.company_id); enabled(db, actor.company_id)
     operation = get_operation(db, actor, identity) if identity else None
     if operation and operation.revision != payload.expected_revision: fail("操作方案已修改，请刷新后重试")
     config = payload.model_dump(exclude={"name", "expected_revision"}, exclude_none=True)
+    configure_settlement_range(config, payload.settlement_range, operation)
     validate_operation(db, actor, config)
     from .scheduling import daily_times, maximum_gap, RENEW_TASK
     linked_plans = list(db.scalars(select(MatrixPlan).where(MatrixPlan.company_id==actor.company_id, MatrixPlan.owner_id==actor.id, MatrixPlan.deleted.is_(False)))) if operation else []
@@ -639,6 +651,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
     if manual_flash_selection: config["manual_flash_selection"] = True
     if manual_flash_recheck: config["manual_flash_recheck"] = True
     if products_only: config["products_only"] = True
+    configure_settlement_range(config, payload.settlement_range)
     validate_operation(db, actor, config, require_strategy=False)
     query = environment_query(db, actor, payload.filters.model_dump())
     if not payload.all_filtered: query = query.where(MatrixEnvironment.id.in_(payload.environment_ids))

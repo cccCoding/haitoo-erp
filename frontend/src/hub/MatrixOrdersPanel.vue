@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import {computed, onMounted, onUnmounted, ref, watch} from 'vue'
+import SettlementRangePicker from './SettlementRangePicker.vue'
+import type {SettlementRange} from './matrix'
 import axios from 'axios'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
@@ -21,7 +23,7 @@ type ShopType = 'cross_border' | 'local'
 type OrderList = {
   orders:OrderRow[]; total:number; synced_at:string|null; sync:SyncRun|null; sync_supported:boolean;
   site:'MY'|null; shop_type:ShopType|null; environment_revision:number;
-  settlement:{synced_at:string|null; covered_through:string|null; sync:SyncRun|null; sync_supported:boolean};
+  settlement:{synced_at:string|null; covered_through:string|null; latest_settled_on:string|null; sync:SyncRun|null; sync_supported:boolean};
   report_sync:ReportRun|null; report_sync_supported:boolean;
 }
 const syncOptions = [
@@ -50,6 +52,7 @@ const pageSize = ref(50), page = ref(1), expanded = ref<number|null>(null)
 const data = ref<OrderList|null>(null), scroll = ref<HTMLElement|null>(null)
 const loading = ref(false), submitting = ref(false), loadingError = ref(''), submitError = ref(''), notice = ref('')
 const syncDialog = ref(false), syncError = ref('')
+const settlementRange = ref<SettlementRange>(90)
 const syncSelection = ref({orders:false, settlements:false})
 const importing = ref(false), uploading = ref(false), importError = ref(''), importKind = ref<ImportKind>('')
 const selectedSite = ref<'MY'|''>(''), selectedShopType = ref<ShopType|''>(''), savingProfile = ref(false)
@@ -88,7 +91,7 @@ const visibleRuns = computed(() => {
   })
 })
 const visibleReport = computed(() => visibleRuns.value.some(entry => entry.kind === 'both') ? statusRun.value : null)
-const hasSyncStatus = computed(() => !!visibleRuns.value.length || !!data.value?.synced_at || !!data.value?.settlement.covered_through)
+const hasSyncStatus = computed(() => !!visibleRuns.value.length || !!data.value?.synced_at || !!data.value?.settlement.latest_settled_on || !!data.value?.settlement.covered_through)
 const profileReady = computed(() => !!(data.value?.site && data.value.shop_type))
 const selectedSkus = ref(new Map<string,number>())
 const pageSkus = computed(() => {
@@ -133,7 +136,7 @@ const importConfig = computed(() => importKind.value === 'orders'
   ? {ext:'.csv', format:'CSV', max:64, source:'管理订单'}
   : {ext:'.xlsx', format:'XLSX', max:20, source:data.value?.shop_type === 'local' ? '财务 → 交易 → 已结算' : '财务 → 结算单'})
 let disposed = false, request = 0
-const pendingSync:Partial<Record<SyncKind,{key:string; previousRun?:number}>> = {}
+const pendingSync:Partial<Record<SyncKind,{key:string; range?:SettlementRange; previousRun?:number}>> = {}
 let timer:ReturnType<typeof setInterval> | undefined
 let skuSearchTimer:ReturnType<typeof setTimeout> | undefined
 
@@ -376,6 +379,7 @@ async function saveProfile() {
 
 function openSync() {
   if (!canSync.value) return
+  settlementRange.value = 90
   syncSelection.value = {orders:syncItemAvailable('orders'), settlements:false}
   syncError.value = ''
   syncDialog.value = true
@@ -390,9 +394,11 @@ async function synchronize() {
   if (!syncDialog.value || !canSync.value || !kind || !selectionSupported.value) return
   submitting.value = true
   syncError.value = submitError.value = notice.value = ''
-  const attempt = pendingSync[kind] ??= {key:crypto.randomUUID(), previousRun:syncRun(kind, data.value)?.id}
+  const range = kind === 'orders' ? undefined : settlementRange.value
+  if (pendingSync[kind]?.range !== range) delete pendingSync[kind]
+  const attempt = pendingSync[kind] ??= {range, key:crypto.randomUUID(), previousRun:syncRun(kind, data.value)?.id}
   try {
-    const response = await api.post<{run_id:number}>(`${endpoint}/${syncPaths[kind]}`, {}, {headers:{...auth(), 'Idempotency-Key':attempt.key}})
+    const response = await api.post<{run_id:number}>(`${endpoint}/${syncPaths[kind]}`, {settlement_range:range}, {headers:{...auth(), 'Idempotency-Key':attempt.key}})
     if (disposed) return
     delete pendingSync[kind]
     const run = {id:response.data.run_id, status:'queued', stage:'queued', error:null}
@@ -507,7 +513,9 @@ onUnmounted(() => {
             <span v-if="kind === 'settlements' && run.total_batches && run.status !== 'succeeded'">已保存 {{run.saved_batches}} / {{run.total_batches}} 批</span>
           </span>
           <span v-if="data?.synced_at">订单同步于 {{matrixTime(data.synced_at)}}</span>
-          <span v-if="data?.settlement.covered_through">结算覆盖至 {{data.settlement.covered_through}}</span>
+          <span v-if="data?.settlement.synced_at">结算同步于 {{matrixTime(data.settlement.synced_at)}}</span>
+          <span v-if="data?.settlement.latest_settled_on">最晚结算日 {{data.settlement.latest_settled_on}}</span>
+          <span v-if="data?.settlement.covered_through">报表覆盖至 {{data.settlement.covered_through}}</span>
         </div>
         <div v-if="visibleReport && visibleReport.status !== 'succeeded'" class="order-sync-progress">
           <span v-if="visibleReport.collection_pending">店铺采集完成后同步订单和结算单</span>
@@ -728,8 +736,8 @@ onUnmounted(() => {
               <span><strong>{{option.title}}</strong><small>{{syncItemAvailable(option.kind) ? option.description : '当前连接器暂不支持此同步方式'}}</small></span>
               <input v-model="syncSelection[option.kind]" type="checkbox" :aria-label="option.title" :disabled="!syncItemAvailable(option.kind)" @change="syncError=''">
             </label>
+            <SettlementRangePicker v-if="syncSelection.settlements" v-model="settlementRange" />
           </fieldset>
-          <p v-if="syncSelection.settlements" class="order-sync-note">首次同步结算单时覆盖最近 90 天（含当天），更早的数据可通过「导入」补录。</p>
           <p v-if="syncError" class="order-message order-error" role="alert">{{syncError}}</p>
           <p v-else-if="anyActive" class="order-message" role="status">当前店铺已有同步任务，请等待完成。</p>
           <p v-else-if="selectedSyncKind && !selectionSupported" class="order-message" role="status">{{selectedSyncKind === 'both' ? '当前连接器暂不支持同时同步，请选择一项。' : '当前连接器仅支持同时同步，请勾选两项。'}}</p>
@@ -883,10 +891,6 @@ onUnmounted(() => {
 .order-sync-choice input{width:16px;height:16px;margin:0;accent-color:var(--erp-primary)}
 .order-sync-choice.unavailable,.order-sync-form fieldset:disabled .order-sync-choice{cursor:default}
 .order-sync-choice.unavailable{background:var(--erp-surface-subtle);color:var(--erp-muted)}
-.order-sync-note{
-  margin:12px 0 0;padding:9px 11px;border-inline-start:3px solid var(--erp-primary-border);border-radius:6px;
-  background:var(--erp-surface-subtle);color:var(--erp-text-secondary);font-size:12px;line-height:1.65;
-}
 .order-sync-form>.order-message{margin:12px 0 0}
 .order-sync-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .order-sync-footer button{min-height:38px;padding-inline:16px;font-size:13px}

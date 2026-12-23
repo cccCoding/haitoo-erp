@@ -74,12 +74,23 @@ def has_capability(db, actor, env, task=SETTLEMENT_TASK):
     return any(s.device_supports(device, task, key, env.container_code) for device in db.scalars(query))
 
 
-def bounds(today, state):
-    if state:
-        covered = min(state.covered_through, today)
-        begin = max(state.covered_from, covered - 6 * DAY) if state.synced_at else min(covered + DAY, today)
+def latest_settled_on(db, company, owner, env):
+    model = line_model(env)
+    return db.scalar(select(func.max(model.settled_on)).join(
+        MatrixSettlementOrder, MatrixSettlementOrder.id == model.order_id
+    ).where(*scope(MatrixSettlementOrder, company, owner, env)))
+
+
+def report_today():
+    return s.utcnow().replace(tzinfo=timezone.utc).astimezone(REPORT_ZONE).date()
+
+
+def bounds(today, selection, latest=None):
+    if selection == "incremental" and latest:
+        begin = min(latest, today) - 6 * DAY
     else:
-        begin = today - (EXPORT_WINDOW_DAYS - 1) * DAY
+        days = EXPORT_WINDOW_DAYS if selection == "incremental" else selection
+        begin = today - (days - 1) * DAY
     result = []
     while begin <= today:
         end = min(begin + (EXPORT_WINDOW_DAYS - 1) * DAY, today)
@@ -197,6 +208,7 @@ def settlement_status(db, actor, env):
                 "error": (item.error or "").removeprefix("RuntimeError: ") if status != "succeeded" else None,
                 "saved_batches": len(receipt.get("batches", [])), "total_batches": len(receipt.get("windows", []))}
     return {"synced_at": s.instant(state.synced_at) if state else None, "covered_through": state.covered_through if state else None,
+            "latest_settled_on": latest_settled_on(db, actor.company_id, actor.id, env),
             "sync_supported": has_capability(db, actor, env), "sync": sync}
 
 
@@ -213,7 +225,7 @@ def list_orders(db, actor, identity, page, size):
     return {"orders": [order_view(order, lines[order.id]) for order in orders], "total": total, **settlement_status(db, actor, env)}
 
 
-def start_sync(db, actor, identity, key, *, prefix="settlement-sync-", preview_type=SettlementPreviewInput):
+def start_sync(db, actor, identity, key, *, settlement_range=None, prefix="settlement-sync-", preview_type=SettlementPreviewInput):
     if not key or not 8 <= len(key) <= 128:
         s.fail("缺少有效 Idempotency-Key", 422)
     s.guard(db, actor.company_id)
@@ -226,12 +238,16 @@ def start_sync(db, actor, identity, key, *, prefix="settlement-sync-", preview_t
         targets = previous.frozen["environments"]
         if len(targets) != 1 or (targets[0]["id"], targets[0].get("shop_type", "cross_border")) != (identity, env.shop_type):
             s.fail("幂等键已用于其他店铺")
+        if settlement_range is not None and previous.frozen["config"].get("settlement_range", "incremental") != settlement_range:
+            s.fail("幂等键已用于其他结算范围")
         return {"run_id": previous.id}
     active = db.scalar(run_items(actor, env, prefix).where(MatrixItem.status.in_(["queued", "running"]))
                        .order_by(MatrixItem.id.desc()).limit(1))
     if active:
+        if settlement_range is not None and db.get(MatrixRun, active.run_id).frozen["config"].get("settlement_range", "incremental") != settlement_range:
+            s.fail("当前店铺正在同步其他结算范围，请等待完成")
         return {"run_id": active.run_id}
-    preview = s.manual_preview(db, actor, preview_type(environment_ids=[identity]), commit=False)
+    preview = s.manual_preview(db, actor, preview_type(environment_ids=[identity], settlement_range=settlement_range), commit=False)
     if preview["errors"]:
         s.fail("、".join(preview["errors"]), 422)
     db.flush()
@@ -273,9 +289,9 @@ def prepare(db, agent, identity, credentials):
     item, run, env = agent_scope(db, agent, identity, credentials)
     sync = item.result.get("settlement_sync")
     if not sync:
-        state = sync_state(db, agent.company_id, run.owner_id, env)
-        now = s.utcnow().replace(tzinfo=timezone.utc).astimezone(REPORT_ZONE).date()
-        sync = {"windows": bounds(now, state), "batches": [], "complete": False}
+        selection = run.frozen["config"].get("settlement_range", "incremental")
+        latest = latest_settled_on(db, agent.company_id, run.owner_id, env) if selection == "incremental" else None
+        sync = {"windows": bounds(report_today(), selection, latest), "batches": [], "complete": False}
         item.result = {**item.result, "settlement_sync": sync}
     db.commit()
     return {"windows": sync["windows"], "next_batch": len(sync["batches"])}
@@ -326,6 +342,7 @@ def commit_batch(db, agent, identity, credentials, index, data):
                                      shop_type=env.shop_type, covered_from=left, covered_through=right)
         db.add(state)
     else:
+        state.covered_from = min(state.covered_from, left)
         state.covered_through = max(state.covered_through, right)
     if complete:
         state.synced_at = s.utcnow()

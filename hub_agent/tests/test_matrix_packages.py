@@ -326,6 +326,77 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bindings, ['1001'])
                 page.close.assert_awaited_once()
 
+    async def test_settlement_upload_retries_original_file_without_exporting_again(self):
+        import httpx
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+        uploads = []
+
+        async def post(path, **options):
+            if path.endswith('/prepare'):
+                return {'windows': [{'start':'2026-11-24', 'end':'2026-11-24'}], 'next_batch':0}
+            self.assertEqual(options['timeout'], 180)
+            uploads.append(options['files']['file'][1].read())
+            if len(uploads) == 1:
+                raise httpx.ReadTimeout('response lost')
+            return {}
+
+        async def download(page, window, destination, *_):
+            destination.write_bytes(b'original')
+
+        with tempfile.TemporaryDirectory() as directory:
+            host = SimpleNamespace(config={}, state={}, client=SimpleNamespace(post=post))
+            runtime = MatrixRuntime(host, directory, lambda _: None, AsyncMock())
+            runtime.claim = {'item': {'id': 7}, 'claim_token': 'a' * 32, 'fencing': 3}
+            runtime.progress = AsyncMock()
+            with patch('matrix_runtime.settlements.open_statements'), patch('asyncio.sleep'), \
+                 patch('matrix_runtime.settlements.download_report', side_effect=download) as export:
+                await runtime.sync_settlement_reports(object(), 'MY', object())
+            export.assert_awaited_once()
+            self.assertEqual(uploads, [b'original', b'original'])
+
+    async def test_settlement_export_only_resubmits_confirmed_failures(self):
+        from plugins import settlements
+        window = {'start':'2026-11-24', 'end':'2026-11-24'}
+        with patch.object(settlements, 'submit_export', return_value=set()) as submit, \
+             patch.object(settlements, 'wait_report', side_effect=[
+                 settlements.GenerationFailed('failed'), RuntimeError('timeout')]), patch('asyncio.sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'timeout'):
+                await settlements.download_report(None, window, None, AsyncMock(), AsyncMock())
+            self.assertEqual(submit.await_count, 2)
+
+    async def test_settlement_download_retries_same_report(self):
+        import asyncio
+        from unittest.mock import MagicMock
+        from plugins import settlements
+        page, button = MagicMock(), AsyncMock()
+        button.click.side_effect = [settlements.BrowserTimeout('slow'), None]
+        download = AsyncMock()
+        event = MagicMock()
+        event.value = asyncio.get_running_loop().create_future()
+        event.value.set_result(download)
+        page.expect_download.return_value.__aenter__.return_value = event
+        window = {'start':'2026-11-24', 'end':'2026-11-24'}
+        with tempfile.TemporaryDirectory() as directory, patch('asyncio.sleep'), \
+             patch.object(settlements, 'submit_export', return_value=set()) as submit, \
+             patch.object(settlements, 'wait_report', return_value=button) as wait:
+            destination = Path(directory) / 'income.xlsx'
+            download.save_as.side_effect = lambda path: path.write_bytes(b'report')
+            await settlements.download_report(page, window, destination, AsyncMock(), AsyncMock())
+            self.assertEqual(destination.read_bytes(), b'report')
+            submit.assert_awaited_once()
+            wait.assert_awaited_once()
+            self.assertEqual(button.click.await_count, 2)
+
+    async def test_settlement_wait_rejects_ambiguous_download_and_respects_stop(self):
+        from plugins import settlements
+        with patch.object(settlements, 'read_history', return_value={'old','a','b'}):
+            with self.assertRaisesRegex(RuntimeError, '多份报表'):
+                await settlements.wait_report(None, {'old'}, AsyncMock(), AsyncMock())
+        import asyncio
+        with self.assertRaises(asyncio.CancelledError):
+            await settlements.wait_report(None, set(), AsyncMock(side_effect=asyncio.CancelledError), AsyncMock())
+
     async def test_settlement_reports_upload_pending_batches_in_order_and_remove_temporary_files(self):
         from types import SimpleNamespace
         from matrix_runtime import MatrixRuntime
