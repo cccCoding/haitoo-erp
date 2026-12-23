@@ -24,7 +24,7 @@ from . import service as s, collections as c, listing, orders, permissions, sett
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
 OrderStatusValue = Annotated[str, StringConstraints(min_length=1, max_length=120)]
-ProductSort = Literal['sales_count','gmv','views','impressions','clicks','ctr','historical_order_count']
+ProductSort = Literal['sales_count','gmv','impressions','clicks','ctr','historical_order_count']
 
 
 def internal_actor(actor=Depends(current_user), db=Depends(get_db)):
@@ -158,6 +158,7 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     device.update_state["manual_flash_selection"] = payload.update_state.get("manual_flash_selection") is True
     device.update_state["manual_flash_recheck"] = payload.update_state.get("manual_flash_recheck") is True
     device.update_state["products_only"] = payload.update_state.get("products_only") is True
+    device.update_state["split_products"] = payload.update_state.get("split_products") is True
     device.update_state["collection_steps"] = payload.update_state.get("collection_steps") is True
     if payload.my_local_pilot_environment:
         device.update_state['my_local_pilot_environment'] = payload.my_local_pilot_environment
@@ -705,9 +706,9 @@ def create_collection(identity:int,payload:CollectionInput,agent=Depends(agent_a
 @router.put("/agent/items/{identity}/collections/{cid}/parts/{number}")
 def collection_part(identity:int,cid:int,number:int,payload:CollectionPart,agent=Depends(agent_auth),db=Depends(get_db)):
     item, _, run = s.checked_attempt(db,agent,identity,payload)
-    s.require_collection_step(item, run, "products")
     row=db.get(MatrixCollection,cid)
     if not row or row.item_id!=identity or row.company_id!=agent.company_id:s.fail("采集包不存在",404)
+    s.require_collection_step(item, run, c.package_step(run, row.header))
     size = row.quality.get("part_size")
     if size and len(payload.products) != min(size, row.header["expected_count"] - number * size):
         s.fail("分片商品数量不一致", 422)
@@ -811,7 +812,8 @@ def retry_collection(identity: int, payload: CollectionRetry, actor=Depends(matr
         s.fail("整次重试需要等待本次运行结束")
     device = db.get(MatrixDevice, run.agent_id)
     s.require_stable(device)
-    if not device or not device.update_state.get("collection_steps"):
+    if not device or not device.update_state.get("collection_steps") or (
+            {"product_list", "analysis"}.intersection(steps) and not device.update_state.get("split_products")):
         s.fail("请更新原执行设备的连接器后重试")
     executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"),
                 "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
@@ -859,13 +861,13 @@ def metrics(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",
         if snap["impressions"] is not None and snap["clicks"] is not None:
             bucket["impressions"]=(bucket["impressions"] or 0)+snap["impressions"];bucket["clicks"]=(bucket["clicks"] or 0)+snap["clicks"];bucket["covered"]+=1
     for bucket in groups.values():bucket["ctr"]=bucket["clicks"]/bucket["impressions"] if bucket["impressions"] else None
-    return {"total":len(envs),"collected":len(snapshots),"active":sum(v["active"] for v in snapshots) if snapshots else None,
-        "views":sum(v["views"] for v in snapshots) if snapshots and all(v.get("views") is not None for v in snapshots) else None,
-        "with_views":sum(v["with_views"] for v in snapshots) if snapshots and all(v.get("with_views") is not None for v in snapshots) else None,
-        "zero_views":sum(v["zero_views"] for v in snapshots) if snapshots and all(v.get("zero_views") is not None for v in snapshots) else None,
+    covered=sum(v.get("traffic_covered",0) for v in snapshots)
+    zero=sum(v.get("zero_impressions") or 0 for v in snapshots)
+    return {"total":len(envs),"collected":len(snapshots),"active":sum(v["active"] for v in snapshots if v["active"] is not None) if any(v["active"] is not None for v in snapshots) else None,
         "sku_count":sum(v["sku_count"] for v in snapshots) if snapshots and all(v.get("sku_count") is not None for v in snapshots) else None,
-        "with_impressions":sum(v["with_impressions"] for v in snapshots) if snapshots and all(v["with_impressions"] is not None for v in snapshots) else None,
-        "zero_impressions":sum(v["zero_impressions"] for v in snapshots) if snapshots and all(v["zero_impressions"] is not None for v in snapshots) else None,
+        "with_impressions":covered-zero if covered else None,
+        "zero_impressions":zero if covered else None,
+        "traffic_covered":covered, "zero_exposure_ratio":zero/covered if covered else None,
         "violations":sum(Decimal(str(v.get("violations_score") or 0))>0 for v in snapshots),
         "violations_covered":sum(v.get("violations_score") is not None for v in snapshots),"windows":list(groups.values())}
 
@@ -895,8 +897,7 @@ def list_products(db,actor,shop_id,env,page,page_size,q,sort_by,sort_order):
     row=s.own_snapshot(db,actor,shop_id) if shop_id else None
     if not row:return {"snapshot":None,"products":[],"total":0}
     term=q.casefold()
-    segments=select(MatrixPart).where(MatrixPart.kind=="collection",MatrixPart.parent_id==row.id).order_by(MatrixPart.number)
-    values=[p for segment in db.scalars(segments) for p in segment.payload
+    values=[p for p in c.snapshot_products(db,row)
             if p.get('active',True) and (not term or term in (p["name"]+p["external_id"]).casefold())]
     counts=orders.product_order_counts(db,actor,env,values) if env and sort_by=='historical_order_count' else None
     def sort_key(product):
@@ -925,8 +926,8 @@ def product_sync_status(identity:int,actor=Depends(matrix_user),db=Depends(get_d
 
 
 @router.post("/environments/{identity}/products/sync")
-def synchronize_products(identity:int,request:Request,payload:Input,actor=Depends(matrix_user),db=Depends(get_db)):
-    return c.start_product_sync(db,actor,identity,request.headers.get("Idempotency-Key"))
+def synchronize_products(identity:int,request:Request,payload:ProductSyncInput,actor=Depends(matrix_user),db=Depends(get_db)):
+    return c.start_product_sync(db,actor,identity,request.headers.get("Idempotency-Key"),payload.scope)
 
 
 def csv_value(value):
@@ -937,7 +938,7 @@ def csv_value(value):
 @router.get("/exports")
 def export(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",group:str="",agent_id:int|None=None,status:str="",collection:str="",exact:str="",executable:str="",ungrouped:bool=False,collected:bool|None=None,actor=Depends(matrix_user),db=Depends(get_db)):
     output=io.StringIO();writer=csv.writer(output)
-    writer.writerow(["环境名 / 编号","分组","站点","店铺类型","在售商品","有浏览","零浏览","动销率","曝光","点击","CTR","GMV","7日访客","违规分","采集时间"])
+    writer.writerow(["环境名 / 编号","分组","站点","店铺类型","在售商品","有曝光","零曝光","分析覆盖数","零曝光占比","动销率","曝光","点击","CTR","GMV","7日访客","违规分","采集时间"])
     envs=db.scalars(s.environment_query(db,actor,{"q":q,"site":site,"shop_type":shop_type,"group":group,"ungrouped":ungrouped,"collected":collected,"agent_id":agent_id,"status":status,"collection":collection,"executable":executable,"exact":exact.splitlines() if exact else []}).limit(20001)).all()
     if len(envs)>20000:s.fail("导出超过20000环境",413)
     for env in envs:
@@ -946,7 +947,8 @@ def export(q:str="",site:str="",shop_type:ShopType | Literal['', 'unknown']="",g
         observed = snap.get("observed_at")
         collected_at = datetime.fromisoformat(observed.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Hong_Kong")).strftime("%Y/%m/%d %H:%M:%S") if observed else "未采集"
         writer.writerow([csv_value(v) for v in [f"{env.name}\n{env.container_code}",env.group_name or "未分组",s.environment_site(env) or "未知",s.SHOP_TYPES.get(env.shop_type, '待设置'),
-            *[snap.get(k) if snap.get(k) is not None else "—" for k in ("active","with_views","zero_views")],
+            *[snap.get(k) if snap.get(k) is not None else "—" for k in ("active","with_impressions","zero_impressions","traffic_covered")],
+            f"{snap['zero_exposure_ratio']:.2%}" if snap.get("zero_exposure_ratio") is not None else "—",
             f"{snap['sell_through_rate']:.2%}" if snap.get("sell_through_rate") is not None else "—",
             *[snap.get(k) if snap.get(k) is not None else "—" for k in ("impressions","clicks")],
             f"{snap['ctr']:.2%}" if snap.get("ctr") is not None else "—",

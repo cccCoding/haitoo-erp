@@ -27,8 +27,8 @@ TASK_LABELS = {
     ORDERS_TASK: "同步订单",
     REPORTS_TASK: "同步订单和结算单",
 }
-COLLECTION_TASKS = {"orders": ORDERS_TASK, "products": "shop.collect", "settlements": SETTLEMENT_TASK}
-COLLECTION_LABELS = {"orders": "订单", "products": "商品", "settlements": "结算单"}
+COLLECTION_TASKS = {"orders": ORDERS_TASK, "products": "shop.collect", "product_list": "shop.collect", "analysis": "shop.collect", "settlements": SETTLEMENT_TASK}
+COLLECTION_LABELS = {"orders": "订单", "products": "商品", "product_list": "商品列表", "analysis": "商品分析", "settlements": "结算单"}
 MARKETS = {"MY", "ID"}
 SHOP_TYPES = {"cross_border": "跨境店", "local": "本土店"}
 PROFILE_KEYS = {("MY", "cross_border"): "MY", ("MY", "local"): "MY:local"}
@@ -52,11 +52,13 @@ def execution_tasks(config, steps=None):
     selected = steps if steps is not None else config.get("collection_steps")
     if selected:
         others = () if steps is not None else (task for task in config["tasks"] if task != "shop.collect")
-        return [*others, *(COLLECTION_TASKS[step] for step in selected)]
+        return list(dict.fromkeys([*others, *(COLLECTION_TASKS[step] for step in selected)]))
     return config["tasks"]
 
 
 def collection_steps_supported(device, steps, key, container_code):
+    if {"product_list", "analysis"}.intersection(steps) and not device.update_state.get("split_products"):
+        return False
     return device.update_state.get("collection_steps") and all(
         device_supports(device, COLLECTION_TASKS[step], key, container_code) for step in steps)
 
@@ -675,7 +677,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
                 and (not manual_flash_selection or device.update_state.get("manual_flash_selection"))
                 and (not manual_flash_recheck or device.update_state.get("manual_flash_recheck"))
                 and (not products_only or device.update_state.get("products_only"))
-                and (not config.get("collection_steps") or device.update_state.get("collection_steps"))
+                and (not config.get("collection_steps") or collection_steps_supported(device, config["collection_steps"], key, env.container_code))
                 and access.seen_at>now-timedelta(minutes=5) and all(device_supports(device, t, key, env.container_code) for t in execution_tasks(config)))
             return (not ready, agent.id not in groups, agent.id)
         _, agent, _ = min(choices, key=rank)
@@ -808,6 +810,8 @@ def release_guard(db, item):
 
 
 def collection_step_done(item, step):
+    if step in ("product_list", "analysis"):
+        return bool(item.result.get(step + "_saved_at"))
     if step == "products":
         return item.collection_status == "committed"
     if step == "orders":
@@ -817,6 +821,8 @@ def collection_step_done(item, step):
 
 def require_collection_step(item, run, step):
     selected = run.frozen["config"].get("collection_steps")
+    if selected is None and step in ("analysis", "product_list"):
+        fail("任务未选择独立商品步骤", 403)
     if selected is not None and (step not in selected or step not in item.result.get("collection_retry_steps", selected)):
         fail("本次执行未选择该采集步骤", 403)
 

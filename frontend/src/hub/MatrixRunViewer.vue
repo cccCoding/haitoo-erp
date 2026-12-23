@@ -2,7 +2,7 @@
 import {computed,ref,watch,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
 import {listingSummary,label,groupRunEvents,verificationItems,itemDisplayStatus,runDisplayStatus,shopTypeLabel,historyTaskName,
- collectionStepOptions,collectionStepResult,type CollectionStep} from './matrix'
+ historicalSteps,collectionStepResult,type CollectionStep} from './matrix'
 import FlashSaleResults from './FlashSaleResults.vue'
 const props=defineProps<{run:any;events:any[];itemId:number|null;view:'overview'|'logs';loading:boolean;error:string;more:boolean;busy:boolean;fromHistory:boolean;canManage:boolean;canResolve?:boolean;resolving:boolean;notice:string;flashSalesAvailable?:boolean;retryError?:string}>()
 const emit=defineEmits<{'update:view':[value:'overview'|'logs'];close:[];back:[];select:[id:number|null];refresh:[];copy:[];resolve:[item:any];'flash-sales':[id:number];'retry-collection':[itemId?:number,step?:CollectionStep];'retry-listing':[itemId:number,revision:string]}>()
@@ -12,7 +12,7 @@ const selectedItems=computed(()=>props.itemId===null?items.value:items.value.fil
 const finished=computed(()=>items.value.filter((item:any)=>['succeeded','partial_success','failed','cancelled','permission_revoked','manually_not_submitted'].includes(item.status)).length)
 const groups=computed(()=>groupRunEvents(props.events))
 const flashRenewal=computed(()=>props.run.tasks?.includes('promotion.flash_sale.renew'))
-const selectedSteps=computed(()=>collectionStepOptions.filter(step=>props.run.collection_steps?.includes(step.id)))
+const selectedSteps=computed(()=>historicalSteps.filter(step=>props.run.collection_steps?.includes(step.id)))
 const hasListing=computed(()=>props.run.tasks?.includes('listing.catalog'))
 const canRetryCollection=computed(()=>props.canManage&&!props.run.stop_requested&&selectedSteps.value.length>0)
 const canRetryAll=computed(()=>canRetryCollection.value&&props.itemId===null&&['failed','partial_success'].includes(props.run.status)

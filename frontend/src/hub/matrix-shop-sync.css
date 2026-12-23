@@ -1,0 +1,34 @@
+.shop-sync-backdrop{z-index:100}
+.shop-sync-dialog{
+  width:min(460px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;overflow:auto;
+  color:var(--erp-text);background:var(--erp-surface);border:1px solid var(--erp-border);border-radius:16px;
+  box-shadow:0 20px 64px rgb(var(--erp-shadow-rgb) / 22%);
+}
+.shop-sync-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:22px 24px 16px;border-bottom:1px solid var(--erp-border)}
+.shop-sync-header h2{margin:0;font-size:21px;line-height:1.35}
+.shop-sync-header p{margin:5px 0 0;color:var(--erp-muted);font-size:13px;overflow-wrap:anywhere}
+.shop-sync-close{flex:none;width:34px;padding:0;border-color:transparent;background:var(--erp-surface-subtle);font-size:21px;line-height:1}
+.shop-sync-close:hover:not(:disabled){color:var(--erp-primary);background:var(--erp-primary-soft)}
+.shop-sync-form{padding:16px 24px 20px}
+.shop-sync-form fieldset{display:grid;gap:8px;min-width:0;margin:0;padding:0;border:0}
+.shop-sync-form legend{padding:0;margin:0 0 10px;color:var(--erp-text-secondary);font-size:13px;font-weight:600}
+.shop-sync-form legend small{margin-inline-start:4px;color:var(--erp-muted);font-size:12px;font-weight:400}
+.shop-sync-choice{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;margin:0;padding:10px 12px;
+  border:1px solid var(--erp-control-border);border-radius:10px;cursor:pointer;
+}
+.shop-sync-choice:hover:not(.unavailable){background:var(--erp-surface-subtle);border-color:var(--erp-primary-border)}
+.shop-sync-choice.selected:not(.unavailable){border-color:var(--erp-primary);background:var(--erp-primary-soft)}
+.shop-sync-choice:has(input:focus-visible){outline:2px solid var(--erp-primary);outline-offset:2px}
+.shop-sync-choice strong,.shop-sync-choice small{display:block;line-height:1.5}
+.shop-sync-choice strong{font-size:14px}
+.shop-sync-choice small{margin-top:2px;color:var(--erp-muted);font-size:12px;font-weight:400}
+.shop-sync-choice input{width:16px;height:16px;margin:0;accent-color:var(--erp-primary)}
+.shop-sync-choice.unavailable,.shop-sync-form fieldset:disabled .shop-sync-choice{cursor:default}
+.shop-sync-choice.unavailable{background:var(--erp-surface-subtle);color:var(--erp-muted)}
+.shop-sync-form>.order-message{margin:12px 0 0}
+.shop-sync-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.shop-sync-footer button{min-height:38px;padding-inline:16px;font-size:13px}
+@media(max-width:520px){
+  .shop-sync-header,.shop-sync-form{padding-inline:16px}
+}

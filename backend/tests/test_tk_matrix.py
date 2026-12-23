@@ -1253,7 +1253,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         data['header']['sections']['traffic']='unsupported'
         data['header']['reasons']['traffic']='商品管理页未声明流量日期范围'
         for i,product in enumerate(data['products']):
-            product.update(impressions=None,clicks=None,views=10+i,views_reason=None,sku_count=2,
+            product.update(impressions=None,clicks=None,sku_count=2,
                 skus=[{'name':f'Color {i} - {size}','seller_sku':f'S{i}-{size}','stock':999,'price':'109.00','sale_price':'39.99','currency':'MYR'} for size in ('S','M')])
         return data
 
@@ -1338,7 +1338,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(snap['collection_kind'],'product_analysis')
         self.assertEqual(snap['impressions'],200);self.assertEqual(snap['clicks'],10)
         self.assertEqual(snap['ctr'],.05);self.assertEqual(snap['sell_through_rate'],1)
-        self.assertEqual(snap['sku_count'],4);self.assertEqual(snap['views'],21)
+        self.assertEqual(snap['sku_count'],4)
         self.assertEqual(snap['window_start'],data['header']['window_start'])
         self.assertEqual(self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['products'][0]['sales_count'],1)
 
@@ -1460,14 +1460,14 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 self.assertEqual(result.status_code,422,result.text)
                 self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed'})
 
-    def test_management_snapshot_saves_views_and_all_skus_without_traffic_window(self):
+    def test_management_snapshot_saves_all_skus_without_traffic_window(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
         data=self.management_package()
         _,committed=self.upload(item,creds,data)
         self.assertEqual(committed.status_code,200,committed.text)
         snapshot=committed.json()
         self.assertEqual(snapshot['active'],2)
-        self.assertEqual(snapshot['views'],21)
+        self.assertNotIn('views',snapshot)
         self.assertEqual(snapshot['sku_count'],4)
         self.assertIsNone(snapshot['impressions']);self.assertIsNone(snapshot['window_start'])
         self.assertIsNone(snapshot['with_impressions'])
@@ -1476,75 +1476,30 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual(detail['products'][0]['skus'],[
             {key:value for key,value in sku.items() if key!='name'} for sku in data['products'][0]['skus']])
         metrics=self.request('GET','/hub-v5/shops/metrics').json()
-        self.assertEqual(metrics['active'],2);self.assertEqual(metrics['views'],21);self.assertEqual(metrics['sku_count'],4)
+        self.assertEqual(metrics['active'],2);self.assertEqual(metrics['sku_count'],4)
         self.assertEqual(metrics['windows'],[]);self.assertIsNone(metrics['zero_impressions'])
 
-    def test_management_snapshot_accepts_explicit_unknown_views_without_zero_fill(self):
-        run,_=self.make_run();item,creds=self.claim(run);self.bind(item,creds)
-        data=self.management_package();data['products'][0].update(views=None,views_reason='商品管理页未提供浏览次数（--）')
-        _,committed=self.upload(item,creds,data)
-        self.assertEqual(committed.status_code,200,committed.text)
-        self.assertIsNone(committed.json()['views'])
-        self.assertEqual(committed.json()['sku_count'],4)
-
-    def test_product_view_counts_and_sales_rate_preserve_unknowns(self):
-        from app.hub_v5.collections import summarize
-        products = [{'views': 10, 'sales_count': 2}, {'views': 0, 'sales_count': 0},
-                    {'views': 9, 'sales_count': 0, 'active': False}]
-        summary = summarize(products)
-        self.assertEqual((summary['with_views'], summary['zero_views']), (1, 1))
-        self.assertEqual(summary['sell_through_rate'], .5)
-        products[0]['views'] = None
-        products[1].pop('sales_count')
-        summary = summarize(products)
-        self.assertIsNone(summary['with_views']);self.assertIsNone(summary['zero_views'])
-        self.assertIsNone(summary['sell_through_rate'])
-        self.assertEqual(summarize([])['with_views'], 0)
-        self.assertIsNone(summarize([])['sell_through_rate'])
-
-    def test_existing_snapshot_derives_view_counts_without_changing_traffic(self):
+    def test_partial_analysis_and_export_exclude_unknown_exposure(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
-        data=self.management_package();data['products'][0]['views']=0
+        data=self.analysis_package()
+        data['products'][0].update(impressions=0, clicks=0)
+        data['products'].append(dict(data['products'][1],external_id='missing',impressions=None,clicks=None,
+                                     sales_count=None,traffic_reason='商品分析分页未匹配到该商品'))
+        data['header'].update(on_sale_count=3,expected_count=3)
         _,committed=self.upload(item,creds,data)
-        self.assertEqual(committed.status_code,200,committed.text)
-        with self.sessions() as db:
-            row=db.get(MatrixCollection,committed.json()['id'])
-            summary={k:v for k,v in row.quality['summary'].items() if k not in {'view_counts_version','with_views','zero_views','sell_through_rate'}}
-            row.quality={**row.quality,'summary':summary};db.commit()
-        snapshot=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['snapshot']
-        self.assertEqual((snapshot['with_views'],snapshot['zero_views']),(1,1))
-        self.assertIsNone(snapshot['with_impressions']);self.assertIsNone(snapshot['sell_through_rate'])
+        snapshot=committed.json()
+        self.assertEqual((snapshot['with_impressions'],snapshot['zero_impressions'],snapshot['traffic_covered']),(1,1,2))
+        self.assertEqual(snapshot['zero_exposure_ratio'],.5)
         metrics=self.request('GET','/hub-v5/shops/metrics').json()
-        self.assertEqual((metrics['with_views'],metrics['zero_views']),(1,1))
-        export=self.request('GET','/hub-v5/exports')
-        self.assertIn('有浏览,零浏览,动销率',export.text)
-
-    def test_management_dash_views_count_as_zero_for_new_and_saved_snapshots(self):
-        run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
-        data=self.management_package(count=3)
-        data['products'][1]['views']=0
-        data['products'][2].update(views=None,views_reason='商品管理页未提供浏览次数（--）')
-        _,committed=self.upload(item,creds,data)
-        self.assertEqual(committed.status_code,200,committed.text)
-        self.assertEqual((committed.json()['with_views'],committed.json()['zero_views']),(1,2))
-        with self.sessions() as db:
-            row=db.get(MatrixCollection,committed.json()['id'])
-            summary={k:v for k,v in row.quality['summary'].items() if k!='view_counts_version'}
-            summary.update(with_views=None,zero_views=None)
-            row.quality={**row.quality,'summary':summary};db.commit()
-        snapshot=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()['snapshot']
-        self.assertEqual((snapshot['with_views'],snapshot['zero_views']),(1,2))
-        self.assertIsNone(snapshot['with_impressions'])
-        metrics=self.request('GET','/hub-v5/shops/metrics').json()
-        self.assertEqual((metrics['with_views'],metrics['zero_views']),(1,2))
-        environment=self.request('GET','/hub-v5/environments').json()['items'][0]
-        self.assertEqual((environment['snapshot']['with_views'],environment['snapshot']['zero_views']),(1,2))
+        self.assertEqual(metrics['zero_exposure_ratio'],.5)
+        environment=next(r for r in self.request('GET','/hub-v5/environments').json()['items'] if r['id']==self.env)
+        self.assertEqual(environment['snapshot']['zero_exposure_ratio'],.5)
         response=self.request('GET','/hub-v5/exports')
         table=list(csv.reader(io.StringIO(response.text.lstrip('\ufeff'))))
-        self.assertEqual(table[0],['环境名 / 编号','分组','站点','店铺类型','在售商品','有浏览','零浏览','动销率','曝光','点击','CTR','GMV','7日访客','违规分','采集时间'])
+        self.assertEqual(table[0],['环境名 / 编号','分组','站点','店铺类型','在售商品','有曝光','零曝光','分析覆盖数','零曝光占比','动销率','曝光','点击','CTR','GMV','7日访客','违规分','采集时间'])
         self.assertEqual(len(table[1]),len(table[0]))
         self.assertEqual(table[1][0],f"{environment['name']}\n{environment['container_code']}")
-        self.assertEqual(table[1][3:8],['跨境店','3','1','2','—'])
+        self.assertEqual(table[1][3:9],['跨境店','3','1','1','2','50.00%'])
         from urllib.parse import unquote
         from zoneinfo import ZoneInfo
         filename=f"店铺数据-{datetime.now(ZoneInfo('Asia/Hong_Kong')):%Y-%m-%d}.csv"
@@ -1560,13 +1515,12 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
 
     def test_management_snapshot_rejects_incomplete_skus_and_fake_traffic(self):
         run,_=self.make_run();item,creds=self.claim(run);shop=self.bind(item,creds)
-        for mutation in ('count','duplicate','traffic','views','scope'):
+        for mutation in ('count','duplicate','traffic','scope'):
             with self.subTest(mutation=mutation):
                 data=self.management_package()
                 if mutation=='count':data['products'][0]['sku_count']=3
                 elif mutation=='duplicate':data['products'][0]['skus'][1]=copy.deepcopy(data['products'][0]['skus'][0])
-                elif mutation=='traffic':data['products'][0]['impressions']=data['products'][0]['views']
-                elif mutation=='views':data['products'][0]['views']=None
+                elif mutation=='traffic':data['products'][0]['impressions']=10
                 else:data['header']['on_sale_count']=3
                 _,committed=self.upload(item,creds,data)
                 self.assertEqual(committed.status_code,422,committed.text)
@@ -2226,7 +2180,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
     def start_selected_collection(self, steps, **options):
         with self.sessions() as db:
             device = db.get(MatrixDevice, 1)
-            device.update_state = {**device.update_state, 'collection_steps': True}
+            device.update_state = {**device.update_state, 'collection_steps': True, 'split_products': True}
             device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY'], 'shop.settlements.collect': ['MY']}
             db.commit()
         preview = self.direct_manual_preview(collection_steps=steps, **options)
@@ -2234,6 +2188,56 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         queued = self.direct_manual_run(preview, str(uuid4()))
         self.assertEqual(queued.status_code, 200, queued.text)
         return queued.json()['items'][0]
+
+    def standalone_analysis(self):
+        data=self.analysis_package()
+        header=data['header']
+        header.pop('product_scope'); header.pop('on_sale_count')
+        header.update(collection_kind='analysis_only',metrics={'gmv':'4.00'})
+        header['sections']['products']='unsupported'
+        data['products']=[dict(external_id=pid,impressions=imp,clicks=0,sales_count=1,gmv='2.00')
+                          for pid,imp in [('0',0),('other',20)]]
+        return data
+
+    def test_independent_analysis_before_list_and_refresh(self):
+        for step in ('analysis','product_list','analysis','product_list'):
+            run=self.start_selected_collection([step])
+            item,creds=self.claim(run)
+            shop=self.bind(item,creds)
+            data=self.standalone_analysis() if step=='analysis' else self.management_package()
+            _,response=self.upload(item,creds,data)
+            self.assertEqual(response.status_code,200,response.text)
+            snap=response.json()
+            self.assertEqual(snap['gmv'],'4.00')
+            if snap['active'] is None:
+                self.assertIsNone(snap['zero_exposure_ratio'])
+            else:
+                self.assertEqual((snap['active'],snap['traffic_covered'],snap['zero_exposure_ratio']),(2,1,1))
+                detail=self.request('GET',f'/hub-v5/shops/{shop}/snapshots').json()
+                rows={p['external_id']:p for p in detail['products']}
+                self.assertEqual(rows['0']['impressions'],0)
+                self.assertIsNone(rows['1']['impressions'])
+                self.assertEqual(len(rows['0']['skus']),2)
+                self.assertTrue(all(snap['section_observed_at'][k] for k in ('products','analysis')))
+            self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'}).json()['status'],'succeeded')
+
+    def test_list_survives_analysis_failure_and_retry(self):
+        run=self.start_selected_collection(['product_list','analysis'])
+        item,creds=self.claim(run)
+        self.bind(item,creds)
+        _,ok=self.upload(item,creds,self.management_package())
+        self.assertEqual(ok.status_code,200,ok.text)
+        data=self.standalone_analysis()
+        data['products'][0].pop('clicks')
+        _,bad=self.upload(item,creds,data)
+        self.assertEqual(bad.status_code,422)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'failed'}).json()['status'],'partial_success')
+        retry=f"/hub-v5/runs/{run['id']}/collection-retry"
+        self.assertEqual(self.request('POST',retry,json={'item_id':item,'step':'analysis'}).status_code,200)
+        item,creds=self.claim(run)
+        _,ok=self.upload(item,creds,self.standalone_analysis())
+        self.assertEqual(ok.json()['traffic_covered'],1)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'}).json()['status'],'succeeded')
 
     def test_selected_orders_publish_total_without_product_snapshot_and_retry_whole_run(self):
         old = self.direct_manual_preview(collection_steps=['orders'])
@@ -2308,6 +2312,29 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         outcome = self.ar('POST', path + '/report', json={**creds, 'status': 'succeeded'}).json()
         self.assertEqual(outcome['status'], 'succeeded')
         self.assertTrue(outcome['result']['settlement_sync']['complete'])
+
+    def test_product_page_split_scope_and_capability(self):
+        path = f'/hub-v5/environments/{self.env}/products/sync'
+        headers = {'Authorization':f'Bearer {self.tokens[1]}', 'X-Matrix-Install-UUID':str(UUID(int=1)),
+                   'Idempotency-Key':str(uuid4())}
+        for supported in (False, True):
+            beat = self.ar('POST','/agent/heartbeat',json={
+                'install_uuid':str(UUID(int=1)), 'version':'5.7.0', 'hub_identity':'team-1', 'hub_connected':True,
+                'capabilities':{'shop.collect':['MY']},
+                'update_state':{'products_only':True,'collection_steps':True,'split_products':supported}})
+            self.assertEqual(beat.status_code,200,beat.text)
+            result = self.client.post(path,json={'scope':'both'},headers=headers)
+            self.assertEqual(result.status_code,200 if supported else 422,result.text)
+        run=self.request('GET',f"/hub-v5/runs/{result.json()['id']}").json()
+        self.assertEqual(run['collection_steps'],['product_list','analysis'])
+        item,creds=self.claim(run)
+        for package in (self.management_package(), self.standalone_analysis()):
+            target=self.ar('POST',f'/agent/items/{item}/environment-target',json=creds)
+            package['header']['identity']=target.json()['identity']
+            _,response=self.upload(item,creds,package)
+            self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['zero_exposure_ratio'],1)
+        self.assertEqual(self.ar('POST',f'/agent/items/{item}/report',json={**creds,'status':'succeeded'}).json()['status'],'succeeded')
 
     def test_product_page_sync_from_empty_shop_and_retry_after_disconnect(self):
         path = f'/hub-v5/environments/{self.env}/products'
@@ -2620,7 +2647,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             for index,value in enumerate((9,100,0,None,100)):
                 product=copy.deepcopy(package['products'][0])
                 product.update(external_id=f'product-{index}',name='可搜索商品',
-                    **{key:value for key in ('sales_count','views','clicks')},
+                    **{key:value for key in ('sales_count','clicks')},
                     gmv=str(value) if value is not None else None,
                     impressions=(3,100,100,None,1000)[index])
                 product['clicks']=(1,33,0,None,33)[index]
@@ -2631,7 +2658,6 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         expected={
             'sales_count':([1,4,0,2,3], [2,0,1,4,3]),
             'gmv':([1,4,0,2,3], [2,0,1,4,3]),
-            'views':([1,4,0,2,3], [2,0,1,4,3]),
             'impressions':([4,1,2,0,3], [0,1,2,4,3]),
             'clicks':([1,4,0,2,3], [2,0,1,4,3]),
             'ctr':([0,1,4,2,3], [2,4,1,0,3]),

@@ -719,19 +719,19 @@ onUnmounted(() => {
         </div>
       </section>
     </div>
-    <div v-if="syncDialog" class="modal-backdrop order-sync-backdrop" @click.self="closeSync">
-      <section v-dialog-focus="{close:closeSync,busy:submitting}" class="modal-card order-sync-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-order-sync-title" aria-describedby="matrix-order-sync-shop">
-        <header class="order-sync-header">
+    <div v-if="syncDialog" class="modal-backdrop shop-sync-backdrop" @click.self="closeSync">
+      <section v-dialog-focus="{close:closeSync,busy:submitting}" class="modal-card shop-sync-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-order-sync-title" aria-describedby="matrix-order-sync-shop">
+        <header class="shop-sync-header">
           <div>
             <h2 id="matrix-order-sync-title">同步店铺数据</h2>
             <p id="matrix-order-sync-shop">{{environment.name}}</p>
           </div>
-          <button type="button" class="mx-shop-button order-sync-close" :disabled="submitting" aria-label="关闭同步弹窗" @click="closeSync">×</button>
+          <button type="button" class="mx-shop-button shop-sync-close" :disabled="submitting" aria-label="关闭同步弹窗" @click="closeSync">×</button>
         </header>
-        <form class="order-sync-form" @submit.prevent="synchronize">
+        <form class="shop-sync-form" @submit.prevent="synchronize">
           <fieldset :disabled="submitting || anyActive">
             <legend>选择同步范围</legend>
-            <label v-for="option in syncOptions" :key="option.kind" class="order-sync-choice"
+            <label v-for="option in syncOptions" :key="option.kind" class="shop-sync-choice"
               :class="{selected:syncSelection[option.kind], unavailable:!syncItemAvailable(option.kind)}">
               <span><strong>{{option.title}}</strong><small>{{syncItemAvailable(option.kind) ? option.description : '当前连接器暂不支持此同步方式'}}</small></span>
               <input v-model="syncSelection[option.kind]" type="checkbox" :aria-label="option.title" :disabled="!syncItemAvailable(option.kind)" @change="syncError=''">
@@ -741,7 +741,7 @@ onUnmounted(() => {
           <p v-if="syncError" class="order-message order-error" role="alert">{{syncError}}</p>
           <p v-else-if="anyActive" class="order-message" role="status">当前店铺已有同步任务，请等待完成。</p>
           <p v-else-if="selectedSyncKind && !selectionSupported" class="order-message" role="status">{{selectedSyncKind === 'both' ? '当前连接器暂不支持同时同步，请选择一项。' : '当前连接器仅支持同时同步，请勾选两项。'}}</p>
-          <footer class="order-sync-footer">
+          <footer class="shop-sync-footer">
             <button type="button" class="mx-shop-button" :disabled="submitting" @click="closeSync">取消</button>
             <button type="submit" class="primary mx-shop-button" :disabled="!canSync || !selectionSupported">{{submitting ? '提交中…' : '开始同步'}}</button>
           </footer>
@@ -783,6 +783,7 @@ onUnmounted(() => {
   </Teleport>
 </template>
 
+<style scoped src="./matrix-shop-sync.css"></style>
 <style scoped>
 .order-import-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .order-import-header h2{margin:0;font-size:19px;line-height:1.35}
@@ -863,37 +864,6 @@ onUnmounted(() => {
 .order-import-field input::file-selector-button{margin-right:8px;padding:5px 9px;border:1px solid var(--erp-control-border);border-radius:5px;background:var(--erp-surface-subtle);color:var(--erp-text-secondary);font:inherit;cursor:pointer}
 .order-import-form>.order-message{margin:12px 0 0}
 .order-import-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
-.order-sync-backdrop{z-index:100}
-.order-sync-dialog{
-  width:min(460px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;overflow:auto;
-  color:var(--erp-text);background:var(--erp-surface);border:1px solid var(--erp-border);border-radius:16px;
-  box-shadow:0 20px 64px rgb(var(--erp-shadow-rgb) / 22%);
-}
-.order-sync-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:22px 24px 16px;border-bottom:1px solid var(--erp-border)}
-.order-sync-header h2{margin:0;font-size:21px;line-height:1.35}
-.order-sync-header p{margin:5px 0 0;color:var(--erp-muted);font-size:13px;overflow-wrap:anywhere}
-.order-sync-close{flex:none;width:34px;padding:0;border-color:transparent;background:var(--erp-surface-subtle);font-size:21px;line-height:1}
-.order-sync-close:hover:not(:disabled){color:var(--erp-primary);background:var(--erp-primary-soft)}
-.order-sync-form{padding:16px 24px 20px}
-.order-sync-form fieldset{display:grid;gap:8px;min-width:0;margin:0;padding:0;border:0}
-.order-sync-form legend{padding:0;margin:0 0 10px;color:var(--erp-text-secondary);font-size:13px;font-weight:600}
-.order-sync-form legend small{margin-inline-start:4px;color:var(--erp-muted);font-size:12px;font-weight:400}
-.order-sync-choice{
-  display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;margin:0;padding:10px 12px;
-  border:1px solid var(--erp-control-border);border-radius:10px;cursor:pointer;
-}
-.order-sync-choice:hover:not(.unavailable){background:var(--erp-surface-subtle);border-color:var(--erp-primary-border)}
-.order-sync-choice.selected:not(.unavailable){border-color:var(--erp-primary);background:var(--erp-primary-soft)}
-.order-sync-choice:has(input:focus-visible){outline:2px solid var(--erp-primary);outline-offset:2px}
-.order-sync-choice strong,.order-sync-choice small{display:block;line-height:1.5}
-.order-sync-choice strong{font-size:14px}
-.order-sync-choice small{margin-top:2px;color:var(--erp-muted);font-size:12px;font-weight:400}
-.order-sync-choice input{width:16px;height:16px;margin:0;accent-color:var(--erp-primary)}
-.order-sync-choice.unavailable,.order-sync-form fieldset:disabled .order-sync-choice{cursor:default}
-.order-sync-choice.unavailable{background:var(--erp-surface-subtle);color:var(--erp-muted)}
-.order-sync-form>.order-message{margin:12px 0 0}
-.order-sync-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
-.order-sync-footer button{min-height:38px;padding-inline:16px;font-size:13px}
 @media(max-width:700px){
   .order-filters{width:100%;min-width:0}
   .order-date{width:auto;flex:1 1 170px}
@@ -901,6 +871,5 @@ onUnmounted(() => {
 @media(max-width:520px){
   .order-filters{display:grid;grid-template-columns:minmax(0,1fr) auto}
   .order-text-filter,.order-status-filter{grid-column:1 / -1;width:100%}
-  .order-sync-header,.order-sync-form{padding-inline:16px}
 }
 </style>

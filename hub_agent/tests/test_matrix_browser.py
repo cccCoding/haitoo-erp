@@ -78,6 +78,8 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
                 setTimeout(()=>document.querySelector('#count').innerHTML='<span>找到 COUNT 个订单</span><label>LIST 个订单</label>',DELAY)</script>'''
             await route.fulfill(body=html.replace('COUNT',self.order_count).replace('LIST',self.order_list_count or self.order_count).replace('DELAY',str(self.order_delay)),content_type='text/html');return
         if parsed.path=='/compass/product-analysis':
+            if 'timeRange' not in query:
+                await route.fulfill(body='<html></html>',content_type='text/html');return
             self.analysis_requests.append(query)
             start,end=query['timeRange'][0].split('|')
             from datetime import date,timedelta
@@ -134,7 +136,7 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(times['analysis'],times['orders'])
         self.assertLessEqual(times['orders'],data['header']['observed_at'])
         self.assertEqual(data['header']['on_sale_count'],3)
-        self.assertEqual(sum(p['views'] for p in data['products']),60)
+        self.assertNotIn('views',data['products'][0])
         self.assertEqual(sum(p['sku_count'] for p in data['products']),6)
         self.assertEqual(data['products'][0]['skus'][0],{'external_id':'sku-1-1','seller_sku':'S1-1','stock':999,'price':'109.00','sale_price':'39.99','currency':'MYR'})
         self.assertIsNotNone(data['header']['window_start']);self.assertEqual(data['products'][0]['impressions'],100)
@@ -185,9 +187,11 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
                 await collect_order_count(self.page,'MY',self.check,self.progress,self.check)
         self.assertNotIn('collection_orders',self.events)
 
-    async def test_missing_views_remain_unknown(self):
-        self.missing=True;data=await self.package()
-        self.assertIsNone(data['products'][0]['views']);self.assertIn('--',data['products'][0]['views_reason'])
+    async def test_product_list_ignores_performance_and_does_not_visit_analysis(self):
+        self.abbreviated=True
+        data=await self.package(products_only=True,step='product_list')
+        self.assertNotIn('views',data['products'][0])
+        self.assertFalse(self.analysis_requests or self.order_requests)
 
     async def test_incomplete_skus_are_not_published(self):
         self.truncated=True
@@ -209,9 +213,13 @@ class MatrixBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.mid_challenge=True;data=await self.package()
         self.assertEqual(len(data['products']),3);self.assertIn('waiting_verification',self.events)
 
-    async def test_abbreviated_views_are_not_truncated_into_fake_integer(self):
-        self.abbreviated=True
-        with self.assertRaisesRegex(RuntimeError,'明确整数'):await self.package()
+    async def test_analysis_only_does_not_read_products_or_orders(self):
+        await open_environment(self.page,'MY',self.check,self.progress,analysis_only=True)
+        data=await collect(self.page,'MY',{'site':'MY','environment_id':7},self.check,self.progress,step='analysis')
+        self.assertEqual(data['header']['collection_kind'],'analysis_only')
+        self.assertEqual(len(data['products']),3)
+        self.assertNotIn('skus',data['products'][0])
+        self.assertFalse(self.bulk_queries or self.order_requests)
 
     async def test_other_site_is_rejected_before_navigation(self):
         with self.assertRaisesRegex(RuntimeError,'仅支持'):await open_environment(self.page,'ID',self.check,self.progress)

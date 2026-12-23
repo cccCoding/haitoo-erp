@@ -47,6 +47,8 @@ def head_reason(db, agent, device, item, run, now):
         if not db.scalar(select(MatrixAccess.id).where(MatrixAccess.agent_id == agent.id,
                 MatrixAccess.environment_id == env.id, MatrixAccess.available.is_(True), MatrixAccess.seen_at >= cutoff)):
             return "环境授权失效或目录过期，请重新同步"
+        if {"product_list", "analysis"}.intersection(config.get("collection_steps") or []) and not device.update_state.get("split_products"):
+            return "连接器不支持独立商品采集，请更新后重新预览"
         if any(config.get(k) and not device.update_state.get(k) for k in
                ("manual_flash_selection", "manual_flash_recheck", "products_only", "collection_steps")):
             return "连接器缺少所需功能，请更新后重新预览"

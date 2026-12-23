@@ -10,21 +10,23 @@ export const filterParams=(filters:Record<string,unknown>)=>Object.fromEntries(O
 export const shopTypeLabel=(type?:string|null)=>type==='local'?'本土店':type==='cross_border'?'跨境店':'待设置'
 export const collectionStepOptions = [
  {id:'orders',label:'订单'},
- {id:'products',label:'商品'},
  {id:'settlements',label:'结算单'},
+ {id:'product_list',label:'商品列表'},
+ {id:'analysis',label:'商品分析'},
 ] as const
-export type CollectionStep = typeof collectionStepOptions[number]['id']
+export const historicalSteps = [...collectionStepOptions, {id:'products',label:'商品（列表及分析）'}] as const
+export type CollectionStep = typeof historicalSteps[number]['id']
 
 export function collectionStepResult(item:any, step:CollectionStep) {
  const receipt=item.result||{}
- const completed=step==='orders'?receipt.order_sync:step==='products'?item.collection_status==='committed':receipt.settlement_sync?.complete
- const savedAt=step==='orders'?receipt.order_sync?.synced_at:step==='products'?receipt.products_saved_at:receipt.settlement_sync?.synced_at
+ const completed=step==='orders'?receipt.order_sync:step==='products'?item.collection_status==='committed':
+  step==='settlements'?receipt.settlement_sync?.complete:receipt[step+'_saved_at']
+ const savedAt=step==='orders'?receipt.order_sync?.synced_at:step==='settlements'?receipt.settlement_sync?.synced_at:receipt[step+'_saved_at']
  const progress=receipt.collection_progress?.[step]
  const status=completed?'succeeded':progress?.status==='running'&&item.status!=='running'?'failed':progress?.status||'not_requested'
  return {status,savedAt,error:progress?.error,retryable:!completed&&['failed','partial_success'].includes(item.status)}
 }
 
-export const viewPeriod='近28天'
 export const mixedAnalysisPeriod='各店周期不同'
 export function analysisPeriodLabel(windows:{window_start?:string|null;window_end?:string|null}[]){
  const periods=new Set(windows.map(({window_start,window_end})=>{
@@ -32,6 +34,16 @@ export function analysisPeriodLabel(windows:{window_start?:string|null;window_en
   return Number.isInteger(days)&&days>0?`近${days}天`:'周期未知'
  }))
  return periods.size>1?mixedAnalysisPeriod:[...periods][0]??'近30天'
+}
+
+export function productAnalysisHeading(snapshot:{window_start?:string|null;window_end?:string|null}){
+ const {window_start:start,window_end:end}=snapshot
+ if(!start && !end)return '商品分析 · 未采集'
+ const period=analysisPeriodLabel([snapshot])
+ if(!start || !end || period==='周期未知')return '商品分析 · 周期未知'
+ // 截止时间是次日零点，表头显示实际包含的最后一天。
+ const lastDay=matrixTime(new Date(Date.parse(end)-1).toISOString()).slice(0,10)
+ return `商品分析 · ${period}（${matrixTime(start).slice(0,10)} 至 ${lastDay}）`
 }
 
 export function productShare(count:number|null|undefined,active:number|null|undefined){
@@ -178,7 +190,7 @@ Object.assign(statusLabels,{
  opening_orders:'打开全部订单',collection_orders:'采集订单总数',
  collection_reports_skipped:'跳过订单和结算单采集',
  checking_environment:'检查环境权限',starting_environment:'启动环境',connecting_browser:'连接浏览器',
- identity_confirmed:'店铺身份已确认',collection_window:'设置采集窗口',collecting_products:'采集商品和流量',
+ identity_confirmed:'店铺身份已确认',collection_window:'设置采集窗口',collecting_product_list:'采集商品列表',collecting_analysis:'采集商品分析',collecting_products:'采集商品列表',
  collecting_orders:'采集订单',collecting_settlements:'采集结算单',
  collection_checked:'核对采集结果',validating_collection:'校验采集包',collection_committed:'快照已保存',
  downloading_file:'下载货盘文件',file_verified:'文件校验通过',checking_listing_result:'核对上品结果',

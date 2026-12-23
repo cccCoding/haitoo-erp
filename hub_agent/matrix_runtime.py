@@ -26,7 +26,7 @@ logger=logging.getLogger(__name__)
 MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, flash_sales.TASK, 'attention.check'})
 REPORTS_TASK = 'shop.reports.collect'
 COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
-COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'settlements': '结算单'}
+COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'product_list': '商品列表', 'analysis': '商品分析', 'settlements': '结算单'}
 PRODUCTS_PER_PART = 100
 FINAL_SUBMISSIONS = {'confirmed', 'rejected'}
 
@@ -150,7 +150,7 @@ class MatrixRuntime:
             **({'my_local_pilot_environment':self.local_pilot_environment} if self.typed_shop_profiles and self.local_pilot_environment else {}),
             'update_state':{**(self.updater.reported_state() if self.updater else {}),'plugin_version':getattr(self.adapter(),'VERSION','builtin'),
                 'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True,'manual_flash_recheck':True,
-                'products_only':True,'collection_steps':True}}
+                'products_only':True,'collection_steps':True,'split_products':True}}
         try:
             result=await self._device_heartbeat(payload)
         except ERPRequestError as error:
@@ -444,6 +444,9 @@ class MatrixRuntime:
         done = {'orders': item['result'].get('order_sync'), 'products': item.get('collection_status') == 'committed',
                 'settlements': item['result'].get('settlement_sync', {}).get('complete')}
 
+        for section in ('product_list', 'analysis'):
+            done[section] = item['result'].get(section + '_saved_at')
+
         async def bind_seller(seller_id=None):
             payload = {**self.credentials(), **({'seller_id': seller_id} if seller_id else {})}
             target = await self.client.post(self.path('environment-target'), json=payload)
@@ -455,20 +458,24 @@ class MatrixRuntime:
                 continue
             await self.upload_request('POST', self.path('collection-step'), json={**self.credentials(), 'step': step, 'status': 'running'})
             try:
-                if step == 'products':
-                    if 'collection' not in journal:
-                        await tiktok.open_environment(page, site, self.check_stop, self.progress, login_session=login, **profile_args)
+                if step in ('products', 'product_list', 'analysis'):
+                    cache = 'collection' if step == 'products' else step + '_collection'
+                    entry = {'analysis_only': True} if step == 'analysis' else {}
+                    if cache not in journal:
+                        await tiktok.open_environment(page, site, self.check_stop, self.progress, login_session=login, **entry, **profile_args)
                         seller = await tiktok.confirm_local_seller(page, self.check_stop) if local else None
                         identity = await bind_seller(seller)
-                        package = await tiktok.collect(page, site, identity, self.check_stop, self.progress, products_only=True, **profile_args)
-                        journal.update(identity=identity, collection=package, collection_part_size=PRODUCTS_PER_PART)
+                        package = await tiktok.collect(page, site, identity, self.check_stop, self.progress, products_only=True, step=step, **profile_args)
+                        journal.update(identity=identity)
+                        journal[cache] = package
+                        journal[cache + '_part_size'] = PRODUCTS_PER_PART
                         atomic(self.journal(), journal)
                     try:
-                        await self.upload_collection(journal['collection'], journal.get('collection_part_size'))
+                        await self.upload_collection(journal[cache], journal.get(cache + '_part_size'))
                     except ERPRequestError as error:
                         if error.status == 422:
-                            journal.pop('collection', None)
-                            journal.pop('collection_part_size', None)
+                            journal.pop(cache, None)
+                            journal.pop(cache + '_part_size', None)
                             atomic(self.journal(), journal)
                         raise
                 elif step == 'orders':
@@ -581,6 +588,8 @@ class MatrixRuntime:
             is_local=self.local_execution(environment, ['shop.collect'] if collection_only else tasks)
             profile_args={'shop_type':'local'} if is_local else {}
             cached = {step for step, saved in (
+                ('product_list', item['result'].get('product_list_saved_at') or journal.get('product_list_collection')),
+                ('analysis', item['result'].get('analysis_saved_at') or journal.get('analysis_collection')),
                 ('products', collection_committed or journal.get('collection')),
                 ('orders', item['result'].get('order_sync') or self.fixed_order_directory().is_dir()),
                 ('settlements', item['result'].get('settlement_sync', {}).get('complete')),

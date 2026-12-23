@@ -171,15 +171,24 @@ def capture_context(page,site,shop_type='cross_border'):
             if request_generation == generation:
                 state['seller'] = seller
 
+        state['seller_listeners'] = (remember_request, remember_seller)
         page.on('request', remember_request)
         page.on('response', remember_seller)
     page._matrix_product_context=state
     return state
 
 
-async def open_environment(page,site,check_stop,progress,login_session=None,*,shop_type='cross_border'):
+async def open_environment(page,site,check_stop,progress,login_session=None,*,shop_type='cross_border',analysis_only=False):
     config=profile(site,shop_type)
     capture_context(page,site,shop_type)
+    if analysis_only:
+        await progress('opening_product_analysis','正在确认商品分析页登录状态')
+        await page.goto(f"https://{config['host']}{ANALYSIS_PATH}?shop_region={site}",wait_until='domcontentloaded',timeout=60000)
+        if login_session is not None:
+            await login_session.wait(page,check_stop,progress)
+        if not allowed(page.url,site,shop_type):
+            raise RuntimeError('登录后未进入目标站点')
+        return
     await progress('opening_shop','正在打开所选环境的商品管理页')
     await page.goto(config['url'],wait_until='domcontentloaded',timeout=60000)
     if login_session is not None:
@@ -421,7 +430,7 @@ async def collect_analysis(page,site,products,check_stop,progress,wait_verificat
     dates={'start':start.strftime('%Y-%m-%d'),'end':end.strftime('%Y-%m-%d')}
     query=urlencode({'shop_region':site,'timeRange':f"{dates['start']}|{dates['end']}",'shortcut':'last30days'})
     await check_stop()
-    await progress('opening_product_analysis','商品及SKU已读完，正在打开数据分析－商品数据分析，选择最近30天')
+    await progress('opening_product_analysis','正在打开数据分析－商品数据分析，选择最近30天')
     def matches(response):
         parsed=urlsplit(response.url)
         return parsed.scheme=='https' and parsed.hostname==config['api_host'] and parsed.path==ANALYSIS_API_PATH and response.request.method=='POST'
@@ -473,6 +482,8 @@ async def collect_analysis(page,site,products,check_stop,progress,wait_verificat
         page_number=next_page
     # 只有完整的去重分析列表才可代表店铺全部商品GMV。
     shop_gmv=format(sum((Decimal(values['gmv']) for values in collected.values()),Decimal('0')),'f') if len(collected)==total else None
+    if products is None:
+        return start,end,shop_gmv,[{'external_id':pid,**values} for pid,values in collected.items()]
     unavailable={'impressions':None,'clicks':None,'sales_count':None,'gmv':None,'traffic_reason':ANALYSIS_NOT_MATCHED}
     for product in products:product.update(collected.get(product['external_id'],unavailable))
     return start,end,shop_gmv
@@ -573,11 +584,7 @@ async def read_product_pages(api,base_params,page_size,progress,check_stop):
             if not isinstance(raw,list) or len(raw)!=expected:raise RuntimeError(f'商品 {pid} 的SKU接口条数与声明数量不一致')
             skus=[parse_sku(v) for v in raw]
             if len({s['external_id'] for s in skus})!=expected:raise RuntimeError(f'商品 {pid} 的SKU ID重复')
-            performance=product.get('product_performance') or {}
-            pv=performance.get('last_28days_pv')
-            views=number(str(pv)) if pv not in (None,'','--','—','-') else None
             products.append({'external_id':pid,'name':str(product.get('product_name',''))[:500],
-                'views':views,'views_reason':'商品管理页未提供浏览次数（--）' if views is None else None,
                 'sku_count':expected,'skus':skus,'impressions':None,'clicks':None,'active':True})
             seen.add(pid)
         await progress('collecting_products',f'第 {page_number} 页读取完成：{len(batch)} 个商品，累计 {len(products)}/{total}；已读取 {sum(p["sku_count"] for p in products)} 条SKU')
@@ -587,7 +594,7 @@ async def read_product_pages(api,base_params,page_size,progress,check_stop):
     return products,total
 
 
-async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_border',products_only=False):
+async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_border',products_only=False,step='products'):
     config=profile(site,shop_type)
     if not allowed(page.url,site,shop_type):raise RuntimeError('当前页面不属于目标店铺入口，拒绝采集')
     state=capture_context(page,site,shop_type)
@@ -608,6 +615,16 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
     request=api.get
     try:
         await wait_verification()
+        if step == 'analysis':
+            start,end,gmv,records=await collect_analysis(page,site,None,check_stop,progress,wait_verification,request,shop_type)
+            stamp=datetime.now(site_timezone(site)).isoformat()
+            return {'header':{'identity':identity,'collection_kind':'analysis_only',
+                'observed_at':stamp,'section_observed_at':{'analysis':stamp},
+                'window_start':start.isoformat(),'window_end':end.isoformat(),'timezone':config['timezone'],
+                'expected_count':len(records),'complete':True,'empty_verified':not records,'total_verified':True,
+                'metrics':{'gmv':gmv} if gmv is not None else {},
+                'sections':{'identity':'completed','products':'unsupported','traffic':'completed','metrics':'completed','health':'unsupported'},
+                'reasons':{'traffic':'商品数据分析最近30天（含今天）'}},'products':records}
         tab=page.get_by_role('tab',name=re.compile(r'^(?:在售|Live|On sale)\s*[\d,]+$',re.I))
         await tab.wait_for(state='visible',timeout=30000)
         if await tab.count()!=1:raise RuntimeError('无法唯一识别在售商品标签')
@@ -623,14 +640,14 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
         observed={'products':datetime.now(site_timezone(site)).isoformat()}
         profile_args={'shop_type':shop_type} if shop_type=='local' else {}
         analysis=None
-        if total:
+        if total and step != 'product_list':
             analysis=await collect_analysis(page,site,products,check_stop,progress,wait_verification,request,**profile_args)
             if analysis is not None:
                 observed['analysis']=datetime.now(site_timezone(site)).isoformat()
         metrics={}
         metric_reasons=[]
         orders_summary=''
-        if not products_only:
+        if not products_only and step == 'products':
             orders_total=await collect_order_count(page,site,check_stop,progress,wait_verification,**profile_args)
             observed['orders']=datetime.now(site_timezone(site)).isoformat()
             metrics['orders_total']=orders_total
@@ -640,10 +657,10 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
             'observed_at':datetime.now(site_timezone(site)).isoformat(),'section_observed_at':observed,'metrics':metrics,
             'timezone':config['timezone'],'expected_count':total,'complete':True,'empty_verified':total==0,'total_verified':True,
             'sections':{'identity':'completed','products':'completed','traffic':'unsupported',
-                        'metrics':'completed' if analysis or not products_only else 'unsupported','health':'unsupported'},
+                        'metrics':'completed' if analysis or (not products_only and step == 'products') else 'unsupported','health':'unsupported'},
             'reasons':{'health':'健康指标后续补充'}}
         if analysis is None:
-            reason='在售商品总数为 0，已跳过商品分析'
+            reason='本次仅采集商品列表' if step == 'product_list' else '在售商品总数为 0，已跳过商品分析'
             await progress('collection_checked',f'{reason}{orders_summary}')
             header.update(collection_kind='product_management',window_start=None,window_end=None)
         else:
@@ -654,7 +671,7 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
             if shop_gmv is not None:
                 metrics['gmv']=shop_gmv
             header['sections']['traffic']='completed'
-            reason='GMV、曝光、点击及归因成交件数来自商品数据分析－按商品－全部，最近30天（含今天）；浏览次数独立取商品管理页近28天字段'
+            reason='GMV、曝光、点击及归因成交件数来自商品数据分析－按商品－全部，最近30天（含今天）'
             metric_reasons.append('GMV在分析列表完整去重核对后汇总全部商品金额，完整性不足时展示在售商品已知小计及覆盖数')
         header['reasons']['traffic']=reason
         if metric_reasons:
@@ -666,4 +683,8 @@ async def collect(page,site,identity,check_stop,progress,*,shop_type='cross_bord
     finally:
         listener=state.get('listener')
         if listener:page.remove_listener('response',listener)
+        if state.get('seller_listeners'):
+            on_request,on_response=state['seller_listeners']
+            page.remove_listener('request',on_request)
+            page.remove_listener('response',on_response)
         if hasattr(page,'_matrix_product_context'):delattr(page,'_matrix_product_context')

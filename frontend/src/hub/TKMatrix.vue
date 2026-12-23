@@ -428,7 +428,7 @@ async function togglePlan(p:any){await perform(async()=>{await api.patch(`/hub-v
 async function deletePlan(){if(dialog.value!=='deletePlan')return;await perform(async()=>{await api.delete(`/hub-v5/plans/${editing.value}`,{...auth(),params:{expected_revision:editor.value.expected_revision}});await loadAutomation();close()},dialogError)}
 function editOperation(o?:any){
  operationEditing.value=o?.id||null
- operationEditor.value=o?JSON.parse(JSON.stringify({...o,settlement_range:o.settlement_range??'incremental',collection_steps:o.tasks.includes('shop.collect')?o.collection_steps:['orders'],flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],collection_steps:['orders'],settlement_range:90,strategies:{},flash_sale:{threshold_hours:24}}
+ operationEditor.value=o?JSON.parse(JSON.stringify({...o,settlement_range:o.settlement_range??'incremental',collection_steps:o.tasks.includes('shop.collect')?o.collection_steps?.flatMap((step:string)=>step==='products'?['product_list','analysis']:[step]):['orders'],flash_sale:{threshold_hours:24,...o.flash_sale},strategies:{...o.strategies}})):{name:'',tasks:access.value.collect_enabled?['shop.collect']:['listing.catalog'],collection_steps:['orders'],settlement_range:90,strategies:{},flash_sale:{threshold_hours:24}}
  dialog.value='operation'
 }
 function collectionOptions(value:any){
@@ -629,7 +629,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       </div>
       <div v-show="shopTab==='products'" id="mx-shop-panel-products" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-products">
         <MatrixShopProductsPanel v-if="visitedShopTabs.includes('products')" :key="shopEnvironment.id" :api="api" :token="token"
-          :environment-id="shopEnvironment.id" :active="shopTab==='products'" :orders-revision="shopOrdersRevision"
+          :environment-id="shopEnvironment.id" :shop-name="shopEnvironment.name" :active="shopTab==='products'" :orders-revision="shopOrdersRevision"
           :read-only="readOnly" :sync-enabled="config.enabled && access.collect_enabled"
           @open-run="id=>openRun({id})" @unauthorized="emit('unauthorized')"/>
       </div>

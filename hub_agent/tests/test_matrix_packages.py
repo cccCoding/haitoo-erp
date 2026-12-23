@@ -503,6 +503,26 @@ class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fixed['collection_part_size'], 100)
             self.assertEqual(fixed['collection'], package)
 
+    async def test_split_products_use_separate_journal_and_receipts(self):
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+        with tempfile.TemporaryDirectory() as temp:
+            client = SimpleNamespace(post=AsyncMock(return_value={'identity': {'site':'MY','environment_id':7}}))
+            runtime = MatrixRuntime(SimpleNamespace(config={},state={},client=client), temp, lambda _: None, AsyncMock())
+            runtime.claim = {'item':{'id':1,'result':{}}, 'claim_token':'a'*32, 'fencing':1, 'environment':{'site':'MY'}}
+            runtime.upload_collection = AsyncMock(side_effect=[None, RuntimeError('上传失败'), None])
+            journal = {}
+            with patch('matrix_runtime.tiktok.open_environment',new_callable=AsyncMock), patch(
+                    'matrix_runtime.tiktok.collect',new_callable=AsyncMock,side_effect=[{'list':1},{'analysis':2}]) as collect:
+                errors = await runtime.execute_collection_steps(['product_list','analysis'],journal,object(),object())
+                self.assertEqual(len(errors),1)
+                self.assertEqual(journal['product_list_collection'],{'list':1})
+                self.assertEqual(journal['analysis_collection'],{'analysis':2})
+                runtime.claim['item']['result']['product_list_saved_at']='saved'
+                self.assertFalse(await runtime.execute_collection_steps(['product_list','analysis'],journal))
+                self.assertEqual(collect.await_count,2)
+                runtime.upload_collection.assert_awaited_with({'analysis':2},100)
+
     async def test_retransmission_of_verified_zero_completes_without_reports(self):
         from types import SimpleNamespace
         from matrix_runtime import MatrixRuntime

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {collectionTime,snapshotTime,environmentOrders,currentTaskSummary,display,percent,matrixTime,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
+import {productAnalysisHeading,collectionStepOptions,collectionStepResult,productShare,collectionTime,snapshotTime,environmentOrders,currentTaskSummary,display,percent,matrixTime,filterParams,deviceSetup,sortMatrixRows,matrixRequestError,orderTrendCards} from '../src/hub/matrix.ts'
 
 test('detail timestamps use UTC+8 with second precision regardless of input offset',()=>{
  assert.equal(matrixTime('2026-11-12T13:50:00.673288+08:00'),'2026-11-12 13:50:00')
@@ -205,4 +205,24 @@ test('legacy product and GMV timestamps use the same snapshot as shop details',(
  assert.equal(snapshotTime(null,snapshot,'analysis'),null)
  assert.equal(snapshotTime(1,{},'products').text,'时间未知')
  assert.match(snapshotTime(1,{committed_at:snapshot.committed_at},'products').title,/快照保存时间/)
+})
+
+test('商品列表与商品分析单独展示回执，未知曝光不计入占比',()=>{
+ assert.deepEqual(collectionStepOptions.map(s=>s.id),['orders','settlements','product_list','analysis'])
+ const item={status:'partial_success',collection_status:'committed',result:{
+  product_list_saved_at:'2026-12-23T10:00:00Z',collection_progress:{analysis:{status:'failed',error:'分析超时'}},
+ }}
+ assert.equal(collectionStepResult(item,'product_list').status,'succeeded')
+ assert.equal(collectionStepResult(item,'analysis').retryable,true)
+ assert.equal(collectionStepResult(item,'analysis').status,'failed')
+ assert.equal(percent(productShare(300,900)),'33.33%')
+ assert.equal(percent(productShare(0,0)),'—')
+})
+
+test('商品分析表头使用快照统计窗口且不包括次日零点',()=>{
+ assert.equal(productAnalysisHeading({window_start:'2026-11-08T00:00:00+08:00',window_end:'2026-12-08T00:00:00+08:00'}),
+  '商品分析 · 近30天（2026-11-08 至 2026-12-07）')
+ assert.equal(productAnalysisHeading({window_start:'2026-12-25T00:00:00+08:00',window_end:'2027-01-01T00:00:00+08:00'}),
+  '商品分析 · 近7天（2026-12-25 至 2026-12-31）')
+ assert.equal(productAnalysisHeading({}),'商品分析 · 未采集')
 })

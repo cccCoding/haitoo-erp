@@ -12,8 +12,8 @@ SETTLEMENT_TASK = "shop.settlements.collect"
 ORDERS_TASK = "shop.orders.collect"
 REPORTS_TASK = "shop.reports.collect"
 COLLECTION_REPORTS_CAPABILITY = "shop.collect.reports"
-CollectionStep = Literal["orders", "products", "settlements"]
-CollectionSelection = Annotated[list[CollectionStep], Field(min_length=1, max_length=3)]
+CollectionStep = Literal["orders", "products", "product_list", "analysis", "settlements"]
+CollectionSelection = Annotated[list[CollectionStep], Field(min_length=1, max_length=4)]
 
 
 class Input(BaseModel):
@@ -131,6 +131,8 @@ class OperationInput(Input):
 
 
 def check_collection_selection(tasks, steps):
+    if steps and "products" in steps and {"product_list", "analysis"}.intersection(steps):
+        raise ValueError("旧版商品步骤不能与独立商品步骤混用")
     if steps is not None and ("shop.collect" not in tasks or len(steps) != len(set(steps))):
         raise ValueError("仅店铺采集可设置子步骤，每个子步骤只能选择一次")
 
@@ -382,10 +384,18 @@ class ProductAnalysisHeader(CollectionHeader):
     on_sale_count: int = Field(ge=0, le=100000)
 
 
+class AnalysisOnlyHeader(CollectionHeader):
+    collection_kind: Literal["analysis_only"]
+
+
+class ProductSyncInput(Input):
+    scope: Literal["product_list", "analysis", "both"] | None = None
+
+
 class CollectionInput(AttemptInput):
     content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     part_count: int = Field(ge=1, le=1000)
-    header: ProductAnalysisHeader | ProductManagementHeader | CollectionHeader
+    header: AnalysisOnlyHeader | ProductAnalysisHeader | ProductManagementHeader | CollectionHeader
     part_size: Literal[100, 200] | None = None
 
 
@@ -408,10 +418,8 @@ class Product(Input):
     clicks: int | None = Field(default=None, ge=0)
     traffic_reason: Literal["商品分析接口按商品ID查询无记录", "商品分析分页未匹配到该商品"] | None = None
     active: bool = True
-    views: int | None = Field(default=None, ge=0)
     sales_count: int | None = Field(default=None, ge=0)
     gmv: str | None = Field(default=None, max_length=40, pattern=r"^\d+(?:\.\d{1,4})?$")
-    views_reason: str | None = Field(default=None, max_length=255)
     sku_count: int | None = Field(default=None, ge=0, le=5000)
     skus: list[ProductSKU] = Field(default_factory=list, max_length=5000)
 

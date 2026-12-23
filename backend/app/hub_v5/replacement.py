@@ -19,7 +19,9 @@ class Transfer(Input):
 def validate_config(device, env, config, retry=None):
     key = s.PROFILE_KEYS.get((s.environment_site(env), env.shop_type))
     required = ("manual_flash_selection", "manual_flash_recheck", "products_only", "collection_steps")
-    if (not key or any(config.get(k) and not device.update_state.get(k) for k in required)
+    if (not key or (config.get("collection_steps") and not s.collection_steps_supported(
+            device, retry or config["collection_steps"], key, env.container_code))
+            or any(config.get(k) and not device.update_state.get(k) for k in required)
             or any(not s.device_supports(device, task, key, env.container_code)
                    for task in s.execution_tasks(config, retry))):
         s.fail(f"目标设备不支持环境 {env.name} 所需的操作，请更新连接器或重新预览")

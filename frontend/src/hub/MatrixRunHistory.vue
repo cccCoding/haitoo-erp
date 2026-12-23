@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,onMounted,nextTick} from 'vue'
 import {dialogFocus as vDialogFocus} from '../dialog-focus'
-import {listingSummary,label,runEnvironmentScope,itemDisplayStatus,runDisplayStatus,matrixTime,historyTaskName as tasks,historyStatus,historyStatusText,historyCancellation,historyDuration,historyStopStage,collectionStepOptions,collectionStepResult} from './matrix'
+import {listingSummary,label,runEnvironmentScope,itemDisplayStatus,runDisplayStatus,matrixTime,historyTaskName as tasks,historyStatus,historyStatusText,historyCancellation,historyDuration,historyStopStage,historicalSteps,collectionStepResult} from './matrix'
 const props=defineProps<{scope:any;heading?:string;runs:any[];total:number;page:number;pageSize?:number;loading:boolean;error:string;scrollTop:number;busy?:boolean;canManage?:(run:any)=>boolean;cancellingItemId?:number|null}>()
 const emit=defineEmits<{close:[];refresh:[];page:[value:number];'page-size':[value:number];scroll:[value:number];open:[run:any,itemId:number|null];cancel:[run:any,item:any]}>()
 const list=ref<HTMLElement|null>(null)
@@ -9,7 +9,7 @@ const pages=computed(()=>Math.max(1,Math.ceil(props.total/(props.pageSize??50)))
 const title=computed(()=>props.heading??(props.scope?'店铺运行记录':'全部运行记录'))
 const canCancel=(run:any,item:any)=>!!props.scope&&!!props.canManage?.(run)&&item?.status==='queued'&&!run.stop_requested
 function collectionResults(run:any,item:any){
- return collectionStepOptions.filter(step=>run.collection_steps?.includes(step.id)).map(step=>{
+ return historicalSteps.filter(step=>run.collection_steps?.includes(step.id)).map(step=>{
   const {status}=collectionStepResult(item,step.id)
   return {id:step.id,label:step.label,statusText:status==='not_requested'?'未开始':label(status)}
  })

@@ -15,6 +15,53 @@ from app.schema_version import alembic_config, assert_schema_current, schema_hea
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_matrix_section_migration_preserves_skus_and_other_steps(self):
+        from app.hub_v5.models import MatrixCollection, MatrixPart, MatrixOperation
+        from app.supply_common import digest
+        from sqlalchemy import select
+        with self.engine.begin() as connection:
+            config = alembic_config(connection)
+            command.upgrade(config, "20261221_113")
+            product = {"external_id": "1", "impressions": 0, "skus": [{"stock": 7}]}
+            old = [{**product, "views": 1, "views_reason": None}]
+            for kind in ("collection", "other"):
+                connection.execute(MatrixPart.__table__.insert().values(
+                    kind=kind, parent_id=1, number=0, payload=old, digest=digest(old)))
+            connection.execute(MatrixCollection.__table__.insert().values(
+                company_id=1, item_id=1, shop_id=1, content_hash=digest(old), part_count=1,
+                header={"reasons":{"traffic":"近30天；浏览次数独立取商品管理页近28天字段"}},
+                quality={"summary":{"views":1,"zero_views":0,"zero_impressions":1}}))
+            connection.execute(MatrixOperation.__table__.insert().values(
+                company_id=1, owner_id=1, name="测试", config={"collection_steps":["orders","products"]}))
+            # 跨页验证游标，并防止回归为对商品大 JSON 排序的查询。
+            from sqlalchemy import event
+            connection.execute(MatrixPart.__table__.insert(), [
+                dict(kind="collection", parent_id=1, number=i, payload=old, digest=digest(old))
+                for i in range(1, 53)])
+            reads = []
+            def check_reads(conn, cursor, statement, parameters, context, executemany):
+                if "FROM matrix_parts" in statement and "payload" in statement:
+                    self.assertNotIn("ORDER BY", statement)
+                    self.assertIn("WHERE matrix_parts.id = ?", statement)
+                    reads.append(parameters[0])
+            event.listen(connection, "before_cursor_execute", check_reads)
+            try:
+                command.upgrade(config, "head")
+            finally:
+                event.remove(connection, "before_cursor_execute", check_reads)
+            self.assertEqual(len(reads), 53)
+            self.assertEqual(len(set(reads)), 53)
+            self.assertEqual(connection.scalar(select(MatrixPart.payload).where(
+                MatrixPart.kind=="collection", MatrixPart.number==52)), [product])
+            data = connection.execute(select(MatrixPart.payload, MatrixPart.digest).where(
+                MatrixPart.kind=="collection", MatrixPart.number==0)).one()
+            self.assertEqual(data, ([product], digest([product])))
+            self.assertEqual(connection.scalar(select(MatrixPart.payload).where(MatrixPart.kind=="other")), old)
+            self.assertEqual(connection.scalar(select(MatrixCollection.quality)), {"summary":{"zero_impressions":1}})
+            self.assertEqual(connection.scalar(select(MatrixCollection.header))["reasons"]["traffic"], "近30天")
+            self.assertEqual(connection.scalar(select(MatrixOperation.config))["collection_steps"],
+                             ["orders","product_list","analysis"])
+
     def test_tk_retry_migration_preserves_existing_batches(self):
         with self.engine.begin() as connection:
             config = alembic_config(connection)
