@@ -3,9 +3,9 @@ import {computed, onUnmounted, ref, watch} from 'vue'
 import axios, {type AxiosInstance} from 'axios'
 import MatrixOrderChart from './MatrixOrderChart.vue'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
-import {dialogFocus as vDialogFocus} from '../dialog-focus'
+import MatrixSalesDialog from './MatrixSalesDialog.vue'
 import {financeRangePreset} from '../finance'
-import {display, matrixRequestError, orderTrendCards, type OrderTrendDay, type OrderTrendSummary} from './matrix'
+import {matrixRequestError, orderTrendCards, type OrderTrendDay, type OrderTrendSummary} from './matrix'
 
 const props = defineProps<{api:AxiosInstance; token:string; environmentId:number; active:boolean; ordersRevision:number}>()
 const emit = defineEmits<{unauthorized:[]}>()
@@ -130,28 +130,7 @@ onUnmounted(() => trendRequest?.abort())
       <MatrixOrderChart :days="days"/>
     </template>
   </section>
-  <Teleport to="body">
-    <div v-if="active && details" class="modal-backdrop mx-template-backdrop" @click.self="closeDetails">
-      <section v-dialog-focus="{close:closeDetails}" class="modal-card mx-template-dialog trend-sales-dialog" role="dialog" aria-modal="true" aria-labelledby="matrix-trend-sales-title">
-        <h2 id="matrix-trend-sales-title">{{details.label}}销量详情</h2>
-        <p class="trend-dialog-note">{{details.note}} · 按当前产品模板归类</p>
-        <p v-if="details.sales.missing" class="trend-stat-missing">{{details.sales.missing}}</p>
-        <div v-if="details.sales.templates.length" class="mx-shop-table trend-sales-table">
-          <table>
-            <thead><tr><th scope="col">产品模板</th><th scope="col">有效销量（件）</th><th scope="col">总销量（件）</th></tr></thead>
-            <tbody>
-              <tr v-for="row in details.sales.templates" :key="row.id ?? 'unclassified'">
-                <td>{{row.name}}</td><td>{{display(row.effective)}}</td><td>{{display(row.total)}}</td>
-              </tr>
-            </tbody>
-            <tfoot><tr><td>合计</td><td>{{details.sales.effective}}</td><td>{{details.sales.total}}</td></tr></tfoot>
-          </table>
-        </div>
-        <p v-else class="trend-sales-empty">{{details.sales.total === '—' ? '这个周期暂无可用销量数据。' : '这个周期暂无销量。'}}</p>
-        <div class="modal-actions"><button class="mx-shop-button primary" type="button" @click="closeDetails">关闭</button></div>
-      </section>
-    </div>
-  </Teleport>
+  <MatrixSalesDialog v-if="active && details" :label="details.label" :note="details.note" :sales="details.sales" @close="closeDetails"/>
 </template>
 
 <style scoped>
@@ -185,21 +164,12 @@ onUnmounted(() => trendRequest?.abort())
 .trend-metric-value strong{color:var(--erp-text);font-size:clamp(22px,2vw,30px);font-weight:700}
 .trend-metric-card[data-accent] .trend-metric-value strong{color:var(--erp-primary)}
 .trend-metric-footer{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:3px 8px;margin-top:auto;color:var(--erp-muted);font-size:11px;line-height:1.45}
-.trend-stat-missing,.trend-sales-dialog .trend-stat-missing{display:block;margin-top:2px;color:#9a550e}
+.trend-stat-missing{display:block;margin-top:2px;color:#9a550e}
 .trend-details-button{margin-left:auto;padding:2px 5px;border-radius:4px;color:var(--erp-primary);font-size:12px;font-weight:650}
 .trend-details-button:not(:disabled):hover{background:var(--erp-primary-soft);text-decoration:underline}
 .trend-details-button:disabled{color:var(--erp-muted);cursor:default}
 .trend-details-button:focus-visible{outline:2px solid var(--erp-primary);outline-offset:1px}
 .trend-chart{min-width:0;margin-top:9px}
-.modal-card.trend-sales-dialog{width:min(540px,100%)}
-.trend-sales-dialog h2{font-size:18px}
-.trend-sales-dialog .trend-dialog-note{margin-bottom:10px}
-.trend-sales-table{max-height:45vh}
-.trend-sales-table table{font-variant-numeric:tabular-nums}
-.trend-sales-table td:first-child{white-space:normal;overflow-wrap:anywhere}
-.trend-sales-table :is(th,td):not(:first-child){text-align:right}
-.trend-sales-table tfoot td{background:var(--erp-surface-subtle);font-weight:650}
-.trend-sales-dialog .trend-sales-empty{margin:0;padding:14px;border-radius:7px;background:var(--erp-surface-subtle);text-align:center}
 .trend-message{margin:16px 0 8px;color:var(--erp-muted);font-size:12px}
 @media(max-width:1100px){
   .trend-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -209,6 +179,5 @@ onUnmounted(() => trendRequest?.abort())
 }
 @media(max-width:520px){
   .order-trend,.trend-metric-card{padding-inline:9px}
-  .trend-sales-table :is(th,td){padding-inline:8px}
 }
 </style>

@@ -44,7 +44,19 @@ class MatrixRuntime:
         self.host,self.root,self.save_config,self.upload=host,Path(root),save_config,upload
         self.attempt_login=attempt_login
         self.root.mkdir(parents=True,exist_ok=True)
-        self.install_uuid=host.config.setdefault('install_uuid',str(uuid.uuid4()));save_config(host.config)
+        # 配置缺失时沿用本机安装标识。显式换绑写入的新配置始终优先。
+        identity_path = self.root / 'installation.json'
+        saved = None
+        if identity_path.exists():
+            try:
+                saved = str(uuid.UUID(json.loads(identity_path.read_text(encoding='utf-8'))['install_uuid']))
+            except (ValueError, TypeError, AttributeError, KeyError):
+                logger.warning('本机安装标识备份不可用')
+        self.install_uuid = host.config.get('install_uuid') or saved or str(uuid.uuid4())
+        host.config['install_uuid'] = self.install_uuid
+        save_config(host.config)
+        if saved != self.install_uuid:
+            atomic(identity_path, {'install_uuid': self.install_uuid})
         host.state['matrix_hub_identity']=host.config.get('matrix_hub_identity')
         self.attention_claim=None
         self.claim=None;self.stop_requested=False;self.lost_lease=False;self.enabled=False;self.updater=None;self.plugin=None

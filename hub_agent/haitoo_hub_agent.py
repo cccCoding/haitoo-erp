@@ -1035,10 +1035,6 @@ class AgentRuntime:
                 if await self.matrix.check_updates():
                     self.state.update(stop=True, update_exit=True)
                     break
-                if self.matrix.updater and self.matrix.updater.prepared:
-                    self.state["status"] = "更新已准备，正在确认发布状态"
-                    await asyncio.sleep(POLL_SECONDS)
-                    continue
                 if self.state["paused"]:
                     self.state["status"] = "已暂停领取"
                 elif self.matrix.enabled and await self.matrix.try_next():

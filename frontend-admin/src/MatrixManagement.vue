@@ -146,6 +146,25 @@ async function saveConnection(device:any,identity:string){
     notice.value='团队配置已保存，等待连接器自动同步';await loadDevices()
   })
 }
+async function transfer(device:any,target:any,replace:boolean){
+  await perform(async()=>{
+    const id=companyId.value
+    if(!id||!target)return
+    const path=`${companyBase(id)}/agents/${device.id}/transfer`
+    const request={target_id:target.id,replace}
+    const {data}=await api.post(path,request,auth())
+    if(id!==companyId.value||disposed)return
+    const scope=replace?`另迁移 ${data.plan_ids.length} 个运营计划并撤销旧设备授权。`:'原设备授权和运营计划保持不变。'
+    const runs=data.run_ids.map((n:number)=>'#'+n).join('、')||'无'
+    if(!window.confirm([replace?'确认替换旧设备？':'确认迁移全部排队任务？',
+      `${device.user_name} · #${device.id} ${device.name} → #${target.id} ${target.name}（${data.version}）`,
+      `涉及运行 ${runs}，共 ${data.item_ids.length} 个排队项。新设备可立即领取执行。`,scope].join('\n')))return
+    await api.post(path,{...request,confirmation:data.confirmation},auth())
+    if(id!==companyId.value)return
+    notice.value=`已迁移 ${data.item_ids.length} 个排队项${replace?'，已替换旧设备':''}。`
+    await loadDevices()
+  })
+}
 async function command(device:any,kind:string){
   await perform(async()=>{
     const id=companyId.value
@@ -279,7 +298,7 @@ defineExpose({refresh})
     <template v-else-if="tab==='devices'">
       <div class="panel mm-device-toolbar">
         <div class="mm-section-title"><div><h2>设备列表</h2><small>展示所选公司的全部连接器设备；仅平台管理员可撤销授权。</small></div><div class="mm-inline"><select v-model="deviceUser" aria-label="按成员筛选设备"><option value="">全部成员</option><option v-for="m in members" :key="m.id" :value="m.id">{{m.name}}</option></select><button class="secondary" :disabled="busy" @click="refreshDevices">{{busy?'刷新中…':'刷新设备'}}</button></div></div>
-        <MatrixDevices :token="token" :devices="filteredDevices" :config="config" :busy="busy" :company-id="companyId" administrator @save="saveConnection" @command="command"/>
+        <MatrixDevices :token="token" :devices="filteredDevices" :config="config" :busy="busy" :company-id="companyId" administrator @transfer="transfer" @save="saveConnection" @command="command"/>
       </div>
     </template>
   </template>

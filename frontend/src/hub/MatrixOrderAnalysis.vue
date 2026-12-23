@@ -4,6 +4,7 @@ import axios, {type AxiosInstance} from 'axios'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import {financeRangePreset} from '../finance'
 import MatrixOrderChart from './MatrixOrderChart.vue'
+import MatrixSalesDialog from './MatrixSalesDialog.vue'
 import MatrixShopShare from './MatrixShopShare.vue'
 import {display, matrixRequestError, percent} from './matrix'
 import {analyzeOrders, type AnalysisData} from './order-analysis'
@@ -74,6 +75,16 @@ const days = computed(() => report.value.daily.map(day => ({
   date:day.date, count:day[trend.value], coverage:'· 已统计 '+(isSales.value ? day.salesKnown : day.known)+'/'+report.value.rows.length+' 家',
 })))
 const incomplete = computed(() => report.value.rows.filter(row => row.known < days.value.length).length)
+const showDetails = ref(false)
+const salesDetails = computed(() => {
+  const {summary, templates} = report.value
+  const missing = [
+    incomplete.value && `${incomplete.value} 家店铺有未统计日期`,
+    summary.missing_items && `${summary.missing_items} 单缺少商品明细`,
+  ].filter(Boolean).join('，')
+  return {effective:display(summary.valid_sales), total:display(summary.sales), templates,
+    missing:missing ? missing + '，仅汇总已知件数。' : ''}
+})
 </script>
 
 <template>
@@ -102,10 +113,16 @@ const incomplete = computed(() => report.value.rows.filter(row => row.known < da
     <p v-else-if="!report.rows.length">原选店铺已不可用，请重新选择店铺。</p>
     <template v-else>
       <div class="stats" role="group" aria-label="趋势指标">
-        <button v-for="(label,key) in metrics" :key="key" type="button" :aria-pressed="trend===key" @click="trend=key">
-          <span>{{label}}</span><strong>{{display(report.summary[key])}}</strong>
-        </button>
+        <div v-for="(label,key) in metrics" :key="key" class="metric">
+          <button class="trend-toggle" type="button" :aria-pressed="trend===key" @click="trend=key">
+            <span>{{label}}</span><strong>{{display(report.summary[key])}}</strong>
+          </button>
+          <button v-if="key==='valid_sales' || key==='sales'" class="details" type="button" aria-haspopup="dialog"
+            :aria-label="key==='sales' ? '查看总销量详情' : '查看有效销量详情'" @click="showDetails=true">详情</button>
+        </div>
       </div>
+      <MatrixSalesDialog v-if="showDetails" label="筛选范围" :sales="salesDetails" @close="showDetails=false"
+        :note="range.start+' 至 '+range.end+' · '+report.rows.length+' 家店铺'"/>
       <p>有效订单和有效销量排除已取消、未付款订单。
         <span v-if="incomplete" class="warn">{{incomplete}} 家店铺有未统计日期，汇总仅含已知数据。</span>
         <span v-if="report.summary.missing_items" class="warn">{{report.summary.missing_items}} 单缺少商品明细，销量仅含已知件数。</span>
@@ -196,7 +213,10 @@ p{margin:12px 0}
 .analysis button.primary{background:var(--erp-primary);border-color:var(--erp-primary);color:white}
 .analysis button.primary:hover:enabled{background:var(--erp-primary-hover);color:white}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:18px}
-.stats button{display:block;min-width:0;padding:15px 18px;text-align:left;white-space:normal;color:var(--erp-text);border:1px solid var(--erp-border);border-radius:9px}
+.metric{position:relative;min-width:0}
+.metric .details{position:absolute;bottom:10px;right:10px;min-height:30px;padding:4px 8px;background:transparent;border:none;color:var(--erp-primary);font-weight:650}
+.metric:has(.details) strong{padding-right:40px}
+.stats .trend-toggle{display:block;width:100%;height:100%;min-width:0;padding:15px 18px;text-align:left;white-space:normal;color:var(--erp-text);border:1px solid var(--erp-border);border-radius:9px}
 .stats button[aria-pressed=true],.stats button[aria-pressed=true]:hover:enabled{background:var(--erp-primary-soft);border-color:var(--erp-primary-border);color:var(--erp-primary)}
 strong{display:block;font-size:25px;margin-top:6px;overflow-wrap:anywhere}
 .heading{margin:16px 0 10px;padding-top:16px;border-top:1px solid var(--erp-border)}
@@ -245,6 +265,7 @@ footer{justify-content:flex-end}
 @media(max-width:760px){
   .analysis{padding:12px}
   .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-  .stats button{padding:10px}
+  .stats .trend-toggle{padding:10px}
+  .metric .details{bottom:6px;right:4px}
 }
 </style>

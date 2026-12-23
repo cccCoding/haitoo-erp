@@ -105,9 +105,13 @@ def public_templates(actor):
 
 
 def missing_public_templates(db, actor, templates):
+    return missing_sources(db.execute(public_templates(actor).order_by(ProductTemplate.id)), templates)
+
+
+def missing_sources(sources, templates):
     linked_ids = {template.supply_template_id for template in templates}
     linked_names = {template.name for template in templates if template.supply_template_id is not None}
-    return [(row.id, name) for row in db.execute(public_templates(actor).order_by(ProductTemplate.id))
+    return [(row.id, name) for row in sources
             if row.id not in linked_ids and (name := row.name.strip()) and name not in linked_names]
 
 
@@ -213,6 +217,36 @@ def order_templates(db, actor, env):
         db.commit()
         templates = get_templates(db, actor, env)
     return {template.id: template for template in templates}
+
+
+def analysis_matchers(db, actor, environment_ids):
+    def current_scope(model):
+        return select(model).join(MatrixEnvironment, MatrixEnvironment.id == model.environment_id).where(
+            model.company_id == actor.company_id, model.owner_id == actor.id,
+            model.environment_id.in_(environment_ids), model.shop_type == MatrixEnvironment.shop_type)
+
+    templates = {identity: {} for identity in environment_ids}
+    for template in db.scalars(current_scope(MatrixShopProductTemplate)):
+        templates[template.environment_id][template.id] = template
+    fixed = {identity: {} for identity in environment_ids}
+    sku = MatrixShopSkuTemplate
+    for identity, code, target in db.execute(current_scope(sku).with_only_columns(
+            sku.environment_id, sku.seller_sku, sku.template_id)):
+        fixed[identity][code] = target
+
+    # 模拟单店首次查看时的默认导入，不在跨店查询中写入模板。负编号仅用于本次匹配。
+    config = db.get(MatrixCompany, actor.company_id)
+    sources = db.execute(public_templates(actor).order_by(ProductTemplate.id)).all() if config and config.enabled else []
+    matchers = {}
+    for identity, local in templates.items():
+        names = {item.name for item in local.values()}
+        for source_id, name in missing_sources(sources, local.values()):
+            if name not in names:
+                local[-source_id] = MatrixShopProductTemplate(id=-source_id, name=name, auto_match=True)
+                names.add(name)
+        auto = TemplateMatcher(item for item in local.values() if item.auto_match)
+        matchers[identity] = (fixed[identity], auto, {key: item.name for key, item in local.items()})
+    return matchers
 
 
 def effective_template_id(sku, fixed, auto):

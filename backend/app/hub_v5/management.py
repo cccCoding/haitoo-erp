@@ -12,6 +12,8 @@ from .api import matrix_admin, config as matrix_config, set_connection as set_de
 from .installers import installers_impl, installer_download, installer_download_url
 from .models import MatrixMemberPermission, MatrixRun, MatrixItem, MatrixCommand, MatrixAccess, MatrixEnvironment, MatrixShop, MatrixEvent, MatrixAttempt, MatrixPlan, MatrixPlanVersion, MatrixFire, MatrixCollection
 from .schemas import MemberPermissionInput, ConnectionInput, DeviceCommand, AttentionTarget, AttentionDecision
+from .queue_status import queue_status
+from .replacement import Transfer, transfer
 from . import service as s, permissions, attention
 
 router = APIRouter(prefix="/hub-v5/admin", tags=["矩阵管理"])
@@ -217,6 +219,11 @@ def platform_devices(company_id:int,user_id:int|None=Query(None,gt=0),actor=Depe
     return devices_payload(db,actor,user_id)
 
 
+@platform_router.post("/companies/{company_id}/agents/{identity}/transfer")
+def platform_transfer(identity:int, payload:Transfer, actor=Depends(platform_actor), db=Depends(get_db)):
+    return transfer(db, actor, identity, payload)
+
+
 @platform_router.get("/companies/{company_id}/statistics")
 def platform_statistics(company_id:int,start:date|None=None,end:date|None=None,user_id:int|None=Query(None,gt=0),agent_id:int|None=Query(None,gt=0),
     site:Literal["","MY","ID","unknown"]="",task:Literal["","shop.collect","listing.catalog","promotion.flash_sale.renew"]="",
@@ -329,6 +336,9 @@ def diagnostic_runs(db, actor, start=None, end=None, user_id=None, agent_id=None
         MatrixItem.run_id.in_(ids), unresolved_items()).group_by(MatrixItem.run_id)).all())
     names = {u.id:u.name for u in db.scalars(select(User).where(User.company_id == actor.company_id))}
     agents = {a.id:a.name for a in db.scalars(select(HubAgent).where(HubAgent.company_id == actor.company_id))}
+    pending = {}
+    for info in queue_status(db, actor.company_id, ids).values():
+        pending.setdefault(info["run_id"], info)
     items = []
     for identity in ids:
         run = records[identity]
@@ -336,7 +346,7 @@ def diagnostic_runs(db, actor, start=None, end=None, user_id=None, agent_id=None
             unresolved_items()).order_by(MatrixItem.id))
         version = db.scalar(select(MatrixPlanVersion).where(MatrixPlanVersion.plan_id == run.plan_id, MatrixPlanVersion.revision == run.plan_revision))
         items.append({"id":identity, "owner_id":run.owner_id, "owner_name":names.get(run.owner_id), "agent_id":run.agent_id,
-            "device_name":agents.get(run.agent_id), "plan_id":run.plan_id, "plan_name":version.payload.get('name') if version else None,
+            "device_name":agents.get(run.agent_id), "queue":pending.get(identity), "plan_id":run.plan_id, "plan_name":version.payload.get('name') if version else None,
             "tasks":run.frozen.get('config', {}).get('tasks', []), "status":run.status, "created_at":s.instant(run.created_at),
             "completed_at":s.instant(run.completed_at), "environment_count":counts.get(identity, 0),
             "environments":environments.get(identity, []),
@@ -365,6 +375,10 @@ def platform_run(db, actor, identity):
 def platform_run_detail(company_id:int, identity:int, actor=Depends(platform_actor), db=Depends(get_db)):
     from . import flash_sales
     detail = s.run_view(db, platform_run(db, actor, identity))
+    pending = queue_status(db, company_id, [identity])
+    for item in detail["items"]:
+        if item["id"] in pending:
+            item["queue"] = pending[item["id"]]
     return flash_sales.add_run_results(db, detail, company_id, include_attention=True)
 
 

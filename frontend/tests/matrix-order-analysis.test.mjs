@@ -29,3 +29,19 @@ test('四个趋势分别与卡片合计一致，缺少明细的店铺不计入�
   }
   assert.deepEqual(daily.map(day => day.salesKnown), [1,1,0])
 })
+
+test('销量详情跨店合并同名模板，选店后与卡片合计一致', () => {
+  const data = {dates, shops:[
+    {...shops[0], templates:[{name:'M05L',effective:2,total:5}]},
+    {id:3, daily:{[dates[1]]:{orders:2,effective:1,sales:6,valid_sales:4,missing_items:0}},
+      templates:[{name:'M05L',effective:4,total:4},{name:null,effective:0,total:2}]},
+  ]}
+  const {templates, summary} = analyzeOrders(data, null)
+  assert.deepEqual(templates, [
+    {id:'M05L',name:'M05L',effective:6,total:9},
+    {id:null,name:'未归类',effective:0,total:2},
+  ])
+  assert.equal(templates.reduce((n,t)=>n+t.total,0),summary.sales)
+  assert.equal(templates.reduce((n,t)=>n+t.effective,0),summary.valid_sales)
+  assert.deepEqual(analyzeOrders(data,new Set([1])).templates,[{id:'M05L',name:'M05L',effective:2,total:5}])
+})

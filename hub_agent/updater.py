@@ -200,6 +200,18 @@ class UpdateManager:
     def request_check(self):
         self.force = True; self.next_check = 0; self.next_activation = 0
 
+    async def reserve_activation(self, manifest):
+        result = await self.client.request('POST', '/hub-v5/agent/update-activation', json={})
+        if result.get('allowed') is True:
+            return True
+        return self.wait_for_idle(manifest)
+
+    def wait_for_idle(self, manifest):
+        self.state = {'status': 'waiting_idle', 'target_version': manifest['version']}
+        self.next_activation = time.monotonic() + 15
+        self.plugin_check = self.next_activation
+        return False
+
     async def activate(self):
         if self.lock.locked() or not self.prepared or time.monotonic() < self.next_activation:
             return False
@@ -207,12 +219,14 @@ class UpdateManager:
             row = self.prepared; manifest = row['manifest']
             # 暂存后撤回的包不再启动。离线时保留旧版本，稍后再确认。
             try:
-                rows = await self.client.request('GET', '/hub-v5/agent/connector-releases', params={**dict(zip(('platform', 'arch'), target())), 'distribution':DISTRIBUTION})
+                rows = await self.client.request('GET', '/hub-v5/agent/connector-releases', params={
+                    **dict(zip(('platform', 'arch'), target())), 'distribution':DISTRIBUTION, 'checking_staged':True})
                 if not any(r['id'] == row['id'] and r['manifest'] == manifest for r in rows):
                     self.prepared = None; (self.root / 'staged-agent.json').unlink(missing_ok=True)
                     self.state = {'status': 'idle'}
                     return False
                 await asyncio.to_thread(installed_entry, self.root, manifest)
+                if not await self.reserve_activation(manifest): return False
             except (NativeSignatureError, UpdateChannelError) as exc:
                 logger.error('更新激活校验失败：%s', execution_error(exc))
                 quarantine(self.root, manifest['sha256']); self.prepared = None
@@ -226,6 +240,8 @@ class UpdateManager:
                 self.state = record_failure(self.root, manifest, 'PACKAGE_VALIDATION_FAILED', row['id'])
                 return False
             except Exception as exc:
+                if getattr(exc, 'status', None) == 409:
+                    return self.wait_for_idle(manifest)
                 logger.warning('更新激活前查询发布状态失败：%s', execution_error(exc))
                 self.next_activation = time.monotonic() + 60
                 self.state = {'status': 'retry', 'error_code': 'RELEASE_CHECK_FAILED', 'target_version': manifest['version']}
@@ -328,6 +344,7 @@ class UpdateManager:
                             self.prepared = row; atomic(self.root / 'staged-agent.json', row)
                             self.state = {'status': 'waiting_idle', 'target_version': manifest['version']}
                             return False
+                        if not await self.reserve_activation(manifest): return False
                         pointer = self.root / 'current-plugin.json'; previous = read(pointer)
                         atomic(pointer, {'manifest': manifest})
                         try:

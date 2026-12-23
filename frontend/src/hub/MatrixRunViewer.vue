@@ -92,6 +92,7 @@ const message=(event:any)=>event?.payload?.message||label(event?.payload?.status
     <div v-if="loading&&!items.length" class="rv-empty">正在加载运行详情…</div>
     <section v-show="view==='overview'" id="run-overview-panel" role="tabpanel" aria-labelledby="run-overview-tab" class="rv-overview">
      <article v-for="item in selectedItems" :key="item.id" class="rv-result"><div class="rv-result-title"><div><h3>{{item.environment_name||`环境 #${item.environment_id}`}}</h3><p>{{item.site||'未知站点'}} · {{shopTypeLabel(item.shop_type)}}<template v-if="item.shop"> · {{item.shop.name}} · {{item.shop.external_id||'按环境归档'}}</template></p></div><span class="rv-status" :class="itemDisplayStatus(item)">{{label(itemDisplayStatus(item))}}</span></div>
+      <div v-if="item.queue" class="rv-verification"><b>排队原因 · {{item.queue.reason}}</b><p>入队 {{time(item.queue.since)}} · 最近心跳 {{item.queue.last_seen_at?time(item.queue.last_seen_at):'未记录'}}</p></div>
       <dl class="rv-result-fields"><div><dt>当前步骤</dt><dd>{{label(item.stage)}}</dd></div><div v-if="run.tasks?.includes('listing.catalog')"><dt>商品提交</dt><dd>{{label(item.submission)}}</dd></div><div v-if="!selectedSteps.length&&run.tasks?.includes('shop.collect')"><dt>商品采集</dt><dd>{{label(item.collection_status)}}</dd></div></dl>
       <ul v-if="selectedSteps.length" class="rv-collection-steps" aria-label="店铺采集步骤">
         <li v-for="step in stepsFor(item)" :key="step.id">

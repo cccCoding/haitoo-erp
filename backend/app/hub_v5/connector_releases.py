@@ -265,7 +265,13 @@ def set_stage(identity: int, payload: StageInput, actor=Depends(platform_admin),
 
 
 @router.get('/hub-v5/agent/connector-releases')
-def agent_releases(platform: str, arch: str, distribution: str = "signed", agent=Depends(agent_auth), db=Depends(get_db)):
+def agent_releases(platform: str, arch: str, distribution: str = "signed", checking_staged: bool = False,
+                   agent=Depends(agent_auth), db=Depends(get_db)):
+    if s.update_blocked(db, agent.id):
+        # 普通轮询不下发更新。已暂存的版本需要区分设备忙与发布已撤回。
+        if checking_staged:
+            s.fail("设备仍有任务，稍后再确认暂存更新")
+        return []
     # 只下发最高适用版本；故障版本隔离后等待修复版，避免在多个坏版本间循环。
     return [{'id': r.id, 'manifest': r.manifest} for r in applicable(db, platform, arch, agent.id, distribution)[:1]]
 

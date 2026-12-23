@@ -28,12 +28,14 @@ const devices=computed(()=>props.devices.filter(d=>!filters.value.user_id||Strin
 const time=(value?:string)=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}):'未记录'
 const age=(value:string)=>{const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(value))/60000));return minutes>=1440?`${Math.floor(minutes/1440)} 天 ${Math.floor(minutes%1440/60)} 小时`:minutes>=60?`${Math.floor(minutes/60)} 小时 ${minutes%60} 分钟`:`${minutes} 分钟`}
 const tasks=(value:string[])=>value.map(task=>({'shop.collect':'店铺采集','listing.catalog':'自动上品','promotion.flash_sale.renew':'秒杀续期','promotion.flash_sale.collect':'同步秒杀活动'}[task]||task)).join('、')
-let sequence=0,disposed=false,timer:ReturnType<typeof setInterval>|undefined
+let sequence=0,disposed=false,polling=false,timer:ReturnType<typeof setInterval>|undefined
 const viewer=createRunViewer(async id=>(await api.get(`${base()}/runs/${id}`,auth())).data,async(id,params)=>(await api.get(`${base()}/runs/${id}/events`,{...auth(),params})).data,()=>emit('unauthorized'))
 const {run,events,itemId,more,loading:logsLoading,error:logsError}=viewer
 function handle(e:any){if(e.response?.status===401)emit('unauthorized');return typeof e.response?.data?.detail==='string'?e.response.data.detail:'加载失败，请重试'}
 async function load(background=false){
+ if(background&&polling)return
  const seq=++sequence,company=props.companyId
+ if(background)polling=true
  if(!background)loading.value=true
  error.value=''
  try{
@@ -44,7 +46,7 @@ async function load(background=false){
   if(props.issues)emit('issue-count',data.total)
   rows.value=data.items;total.value=data.total;asOf.value=data.as_of||new Date().toISOString()
   if(page.value>pages.value){page.value=pages.value;void load()}
- }catch(e){if(!disposed&&seq===sequence){error.value=handle(e);if(props.issues)emit('issue-count',null)}}finally{if(seq===sequence)loading.value=false}
+ }catch(e){if(!disposed&&seq===sequence){error.value=handle(e);if(props.issues)emit('issue-count',null)}}finally{if(background)polling=false;if(seq===sequence)loading.value=false}
 }
 async function query(){page.value=1;applied.value={...filters.value};await load()}
 async function reset(){filters.value=defaults();await query()}
@@ -64,7 +66,7 @@ function resolutionChanged(){void viewer.load();void load(true)}
 async function copyLogs(){try{await navigator.clipboard.writeText(formatRunLogs(events.value));notice.value=more.value?'已复制已加载日志，仍有更多日志可加载':'当前范围日志已复制'}catch{notice.value='复制失败，请检查剪贴板权限后重试'}}
 watch(()=>props.initialFilters,async value=>{if(!value||props.issues)return;kind.value='runs';filters.value={...defaults(),...value};await query()})
 watch(()=>props.companyId,()=>{++sequence;closeRun();rows.value=[];total.value=null;filters.value=defaults();applied.value={...filters.value};page.value=1;void load()})
-onMounted(()=>{void load();timer=setInterval(()=>{if(selectedRun.value)void viewer.load();if(props.issues&&!loading.value)void load(true)},5000)})
+onMounted(()=>{void load();timer=setInterval(()=>{if(selectedRun.value)void viewer.load();if(!loading.value&&(props.issues||(!selectedRun.value&&rows.value.some(row=>row.queue))))void load(true)},5000)})
 onUnmounted(()=>{disposed=true;++sequence;viewer.close();if(timer)clearInterval(timer)})
 defineExpose({refresh:()=>load()})
 </script>
@@ -93,7 +95,7 @@ defineExpose({refresh:()=>load()})
  <p v-if="error" class="dx-error" role="alert">{{error}} <button class="secondary" :disabled="loading" @click="load()">重试</button></p>
  <div class="panel dx-results" :aria-busy="loading">
   <div class="dx-scroll"><table v-if="issues||kind==='runs'"><thead><tr><th>运行 / 计划</th><th>成员 / 设备</th><th>任务</th><th>环境</th><th>状态</th><th>{{issues?'创建至今':'创建时间'}}</th><th v-if="issues">待处理原因</th><th>操作</th></tr></thead><tbody>
-   <tr v-for="r in rows" :key="r.id"><td><b>#{{r.id}}</b><small>{{r.plan_name||'临时执行'}}</small></td><td>{{r.owner_name||`成员 #${r.owner_id}`}}<small>{{r.device_name||`设备 #${r.agent_id}`}}</small></td><td>{{tasks(r.tasks)}}</td><td class="dx-environments"><template v-if="r.environments?.length"><span v-for="environment in r.environments" :key="environment.id" class="dx-environment-name" :title="environment.name">{{environment.name}}</span></template><span v-else>环境名称未记录</span><small v-if="r.attention_count">{{r.attention_count}} 个待处理</small></td><td>{{r.issue==='等待安全验证'&&r.status==='running'?'等待安全验证':label(r.status)}}</td><td>{{issues?age(r.created_at):time(r.created_at)}}<small v-if="issues">创建于 {{time(r.created_at)}}</small></td><td v-if="issues" class="dx-reason">{{r.issue||'等待人工核对平台结果'}}</td><td><button class="dx-link" @click="openRun(r.id,issues?r.issue_item_id:null)">查看详情</button></td></tr>
+   <tr v-for="r in rows" :key="r.id"><td><b>#{{r.id}}</b><small>{{r.plan_name||'临时执行'}}</small></td><td>{{r.owner_name||`成员 #${r.owner_id}`}}<small>{{r.device_name||`设备 #${r.agent_id}`}}</small></td><td>{{tasks(r.tasks)}}</td><td class="dx-environments"><template v-if="r.environments?.length"><span v-for="environment in r.environments" :key="environment.id" class="dx-environment-name" :title="environment.name">{{environment.name}}</span></template><span v-else>环境名称未记录</span><small v-if="r.attention_count">{{r.attention_count}} 个待处理</small></td><td>{{r.issue==='等待安全验证'&&r.status==='running'?'等待安全验证':label(r.status)}}<template v-if="r.queue"><small class="dx-queue">{{r.queue.reason}}</small><small>已排队 {{age(r.queue.since)}} · 最近心跳 {{r.queue.last_seen_at?time(r.queue.last_seen_at):'未记录'}}</small></template></td><td>{{issues?age(r.created_at):time(r.created_at)}}<small v-if="issues">创建于 {{time(r.created_at)}}</small></td><td v-if="issues" class="dx-reason">{{r.issue||'等待人工核对平台结果'}}</td><td><button class="dx-link" @click="openRun(r.id,issues?r.issue_item_id:null)">查看详情</button></td></tr>
    <tr v-if="!rows.length"><td :colspan="issues?8:7" class="dx-empty">{{loading?'正在读取记录…':error?'未能加载记录':issues?'当前没有待处理运行':'暂无符合条件的运行'}}</td></tr>
   </tbody></table>
   <table v-else><thead><tr><th>计划 / 版本</th><th>成员 / 设备</th><th>应执行时间</th><th>首次 / 最近检查</th><th>调度结果 / 原因</th><th>后续处理</th><th>关联运行</th></tr></thead><tbody>
@@ -118,6 +120,7 @@ defineExpose({refresh:()=>load()})
 </section>
 </template>
 <style scoped>
+.dx-results .dx-queue{max-width:260px;white-space:normal;color:#945309;line-height:1.5}
 .dx-resolution-environment{margin:0 0 12px;color:var(--admin-muted);overflow-wrap:anywhere}
 .dx-resolution-renewal{display:grid;gap:6px;max-width:440px;margin:0 0 12px;color:var(--admin-muted);font-size:12px}
 .dx-resolution-renewal select{min-width:0;width:100%}

@@ -38,3 +38,28 @@ test('店铺占比按当前数量排序，区分零值、缺失和单店全占�
     await server.close()
   }
 })
+
+test('店铺详情和订单分析的销量弹窗分别计算两列占比，合计为零时显示横线', async () => {
+  const server = await createServer({server:{middlewareMode:true,hmr:false},appType:'custom'})
+  try {
+    const {default:Dialog} = await server.ssrLoadModule('/src/hub/MatrixSalesDialog.vue')
+    async function render(label, effective) {
+      const ctx = {}
+      const templates = [
+        {id:1,name:'M05L',effective,total:3},
+        {id:null,name:'未归类',effective:0,total:5},
+      ]
+      await renderToString(h(Dialog,{label,note:'今天',sales:{
+        effective:String(effective),total:'8',missing:'',templates,
+      }}),ctx)
+      return [...ctx.teleports.body.matchAll(/<(?:th|td)\b[^>]*>([^<]+)</g)].map(match=>match[1].trim())
+    }
+    const headers = ['产品模板','有效销量（件）/占比','总销量（件）/占比']
+    assert.deepEqual(await render('筛选范围',2),[...headers,
+      'M05L','2（100.0%）','3（37.5%）','未归类','0（0.0%）','5（62.5%）','合计','2（100.0%）','8（100.0%）'])
+    assert.deepEqual(await render('历史',0),[...headers,
+      'M05L','0（—）','3（37.5%）','未归类','0（—）','5（62.5%）','合计','0（—）','8（100.0%）'])
+  } finally {
+    await server.close()
+  }
+})

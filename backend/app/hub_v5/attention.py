@@ -177,6 +177,7 @@ def start(db, actor, item_id, renewal_id=None):
     if not existing:
         info = context(db, actor, item, run, row)
         if info['check_available']:
+            s.require_stable(db.get(MatrixDevice, item.agent_id))
             db.add(Check(company_id=item.company_id, item_id=item.id, renewal_id=renewal_id, agent_id=item.agent_id,
                          actor_id=actor.id, revision=version, expires_at=s.utcnow()+timedelta(minutes=5)))
             s.audit(db, actor, 'attention.check', item.id, {'renewal_id': renewal_id})
@@ -387,6 +388,7 @@ def decide(db, actor, item_id, payload):
         remember(db, item, None, action, 'manual', actor.id)
         s.release_guard(db, item)
     tasks = run.frozen['config']['tasks']
+    if action == 'continue': s.require_retry_device(item, run)
     if action == 'continue' and not row and listing.TASK in tasks and item.submission == 'not_started':
         listing.queue_retry(db, item, run, actor, listing.retry_revision(item))
     elif action == 'continue':
@@ -400,6 +402,7 @@ def decide(db, actor, item_id, payload):
             and (listing.TASK not in tasks or item.submission in listing.FINAL_SUBMISSIONS))
         item.result = {**item.result, 'attention_resume': True, 'attention_executor': executor,
                        'attention_direct_resume': bool(row and flash.is_unstarted(item, row)), 'retransmit_only': retransmit}
+        s.require_stable(device)
         item.status, item.stage, item.error = 'queued', 'queued', None
         run.completed_at = None
         s.release_guard(db, item)

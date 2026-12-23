@@ -133,6 +133,19 @@ class UpdateTests(unittest.IsolatedAsyncioTestCase):
             client.request.assert_not_called();self.assertEqual(manager.state['status'],'no_trusted_keys')
 
 class MatrixRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_install_identity_survives_config_loss_and_explicit_rebind(self):
+        from types import SimpleNamespace
+        from matrix_runtime import MatrixRuntime
+        from uuid import uuid4
+        with tempfile.TemporaryDirectory() as temp:
+            def load(config):
+                return MatrixRuntime(SimpleNamespace(config=config,state={}),temp,lambda c:None,AsyncMock()).install_uuid
+            identity = load({})
+            self.assertEqual(load({}),identity)
+            rebound = str(uuid4())
+            self.assertEqual(load({'install_uuid':rebound}),rebound)
+            self.assertEqual(load({}),rebound)
+
     async def test_builtin_collection_needs_no_local_permission_switch(self):
         from types import SimpleNamespace
         from matrix_runtime import MatrixRuntime
@@ -916,8 +929,20 @@ class AutomaticUpdateTests(unittest.IsolatedAsyncioTestCase):
     def client(self, archive, row):
         from types import SimpleNamespace
         async def download(identity, destination, size, **kwargs): destination.write_bytes(archive.read_bytes())
-        return SimpleNamespace(request=AsyncMock(side_effect=lambda method, path, **kw: [row] if path.endswith('connector-releases') else []),
+        return SimpleNamespace(request=AsyncMock(side_effect=lambda method, path, **kw: {'allowed': True} if path.endswith('update-activation') else [row] if path.endswith('connector-releases') else []),
                                connector_download_release=AsyncMock(side_effect=download), matrix_download_release=AsyncMock())
+
+    async def test_work_arriving_after_download_prevents_restart(self):
+        archive, row = self.release()
+        client = self.client(archive,row)
+        manager = UpdateManager(self.root,client)
+        with patch('updater.keys',return_value=self.keys), patch('updater.target',return_value=('macos','arm64')), patch('updater.subprocess.Popen') as spawn:
+            await manager.check(can_activate=False)
+            client.request.side_effect = [[row], {'allowed':False}]
+            self.assertFalse(await manager.activate())
+            self.assertTrue(manager.prepared)
+            self.assertEqual(manager.state['status'],'waiting_idle')
+            spawn.assert_not_called()
 
     async def test_busy_download_prepares_without_restart_and_idle_activates(self):
         archive, row = self.release(); client = self.client(archive, row); manager = UpdateManager(self.root, client)
@@ -949,6 +974,23 @@ class AutomaticUpdateTests(unittest.IsolatedAsyncioTestCase):
             await manager.check(can_activate=False)
         self.assertEqual(manager.state['status'], 'manual_required')
         self.assertIn(row['manifest']['sha256'], json.loads((self.root / 'blocked-releases.json').read_text()))
+
+    async def test_busy_device_keeps_staged_release_until_idle(self):
+        from connector import ERPRequestError
+        archive, row = self.release()
+        client = self.client(archive, row)
+        manager = UpdateManager(self.root, client)
+        with patch('updater.keys', return_value=self.keys), patch('updater.target', return_value=('macos','arm64')), patch('updater.subprocess.Popen') as spawn:
+            await manager.check(can_activate=False)
+            client.request.side_effect = [ERPRequestError(409, '设备仍有任务'), [row], {'allowed':True}]
+            self.assertFalse(await manager.activate())
+            self.assertTrue(client.request.await_args.kwargs['params']['checking_staged'])
+            self.assertTrue((self.root / 'staged-agent.json').exists())
+            self.assertEqual(manager.state['status'], 'waiting_idle')
+            spawn.assert_not_called()
+            manager.next_activation = 0
+            self.assertTrue(await manager.activate())
+            client.connector_download_release.assert_awaited_once()
 
     async def test_withdrawn_staged_release_does_not_activate(self):
         archive, row = self.release(); client = self.client(archive, row); manager = UpdateManager(self.root, client)

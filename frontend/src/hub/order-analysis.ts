@@ -1,6 +1,7 @@
 type Metrics = {orders:number; effective:number; sales:number|null; valid_sales:number|null; missing_items:number}
 export type AnalysisShop = {
   id:number; name:string; environment:string; code:string; covered_through:string|null
+  templates:{name:string|null; effective:number; total:number}[]
   daily:Record<string, Metrics>
 }
 export type AnalysisData = {dates:string[]; shops:AnalysisShop[]}
@@ -34,5 +35,16 @@ export function analyzeOrders(data:AnalysisData, selected:Set<number>|null) {
     }
     return {shop, ...row}
   }).sort((a,b) => (b.effective ?? -1) - (a.effective ?? -1))
-  return {rows, summary, daily}
+  // 模板编号仅在本店有意义。跨店按名称合并，保留独立的未归类行。
+  const grouped = new Map<string|null, {id:string|null; name:string; effective:number; total:number}>()
+  for (const shop of shops) {
+    for (const {name, effective, total} of shop.templates ?? []) {
+      const row = grouped.get(name) ?? {id:name, name:name ?? '未归类', effective:0, total:0}
+      row.effective += effective
+      row.total += total
+      grouped.set(name, row)
+    }
+  }
+  const templates = [...grouped.values()].sort((a,b) => b.total - a.total || a.name.localeCompare(b.name, 'zh-CN'))
+  return {rows, summary, daily, templates}
 }

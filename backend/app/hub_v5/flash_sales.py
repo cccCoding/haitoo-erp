@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, case, select, func, or_, update
 from sqlalchemy.orm import aliased
-from .models import MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
+from .models import MatrixDevice, MatrixFlashActivity as Activity, MatrixFlashRenewal as Renewal, MatrixFlashSnapshot as Snapshot, MatrixItem, MatrixRun, MatrixEnvironment, MatrixAttempt, MatrixShop
 from ..models import User
 from . import service as s, permissions
 
@@ -186,7 +186,7 @@ def has_unresolved(db, item_id):
     return any(r.stage not in TERMINAL for r in rows(db, item_id))
 
 
-def pending_lock_item_id(db, environment, *, excluding, preferred=None):
+def pending_lock_item_id(db, environment, *, excluding, preferred=None, read_only=False):
     # 复核过程中旧台账可能已确认或转交，按当前未完成台账恢复锁。
     db.flush()
     query = (
@@ -205,7 +205,8 @@ def pending_lock_item_id(db, environment, *, excluding, preferred=None):
     )
     if preferred is not None:
         query = query.order_by((MatrixItem.id == preferred).desc())
-    return db.scalar(query.order_by(MatrixItem.id.desc()).limit(1).with_for_update())
+    query = query.order_by(MatrixItem.id.desc()).limit(1)
+    return db.scalar(query if read_only else query.with_for_update())
 
 
 def has_failures(db, item_id):
@@ -772,6 +773,9 @@ def resolve(db,actor,identity,payload):
         row.stage=payload.verified_stage
         if row.stage=="terminated":row.terminated=True
         waiting=any(other.id!=row.id and other.stage in {"terminate_intent","copy_intent","publish_intent","created","unknown"} for other in rows(db,item.id))
+        if not waiting:
+            s.require_retry_device(item, run)
+            s.require_stable(db.get(MatrixDevice, item.agent_id))
         item.status,item.stage,item.error=("awaiting_attention","awaiting_attention","请继续核对同环境其他结果未知的活动") if waiting else ("queued","queued",None)
     else:
         if row.stage in {"terminate_intent","copy_intent","publish_intent","created","unknown"}:s.fail("操作结果未知，请先核对平台状态再恢复或确认发布")

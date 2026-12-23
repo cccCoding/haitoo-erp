@@ -113,6 +113,7 @@ def disable(identity:int,actor=Depends(matrix_user),db=Depends(get_db)):
 
 @router.get("/agent/releases")
 def agent_releases(platform:str,arch:str,agent=Depends(agent_auth),db=Depends(get_db)):
+    if s.update_blocked(db, agent.id): return []
     rows=db.scalars(select(MatrixRelease).where(MatrixRelease.company_id==agent.company_id,MatrixRelease.kind=="plugin",MatrixRelease.enabled.is_(True),MatrixRelease.platform==platform,MatrixRelease.arch==arch).order_by(MatrixRelease.id.desc()).limit(100)).all()
     return [{"id":r.id,"manifest":r.manifest} for r in rows]
 

@@ -7,7 +7,7 @@ from ..supply_common import ACTIVE_STATES, digest, user_can_run
 from ..supply_files import ExportMissingError, SupplyExportIntegrityError, read_supply_export
 from . import permissions
 from .models import MatrixAccess, MatrixAttempt, MatrixCompany, MatrixDevice, MatrixItem, MatrixRun, MatrixEnvironment
-from .service import guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key, device_supports, release_guard
+from .service import require_stable, guard, enabled, fail, checked_attempt, utcnow, event, frozen_target, profile_key, device_supports, release_guard
 
 TASK = "listing.catalog"
 FINAL_SUBMISSIONS = {"confirmed", "rejected"}
@@ -43,6 +43,8 @@ def retry_status(db, item, run, actor, tasks, target):
     """Return a denial (status, message), or the failed generation job to replace on claim."""
     from . import flash_sales
 
+    if item.agent_id != run.agent_id:
+        return (409, "该环境已更换设备，请核对原上品结果后重新预览"), None
     if actor.id != run.owner_id:
         return (403, "仅任务所有者可重试上品"), None
     if (TASK not in tasks or run.stop_requested or item.status not in {"failed", "partial_success", "awaiting_attention"}
@@ -101,6 +103,7 @@ def queue_retry(db, item, run, actor, revision):
     from . import attention
     attention.invalidate(db, item)
     device = db.get(MatrixDevice, item.agent_id)
+    require_stable(device)
     previous_receipt = item.result.get("listing")
     item.result = {key: value for key, value in item.result.items() if key not in {
         "listing", "listing_receipt_hash", "listing_issue", "listing_intent_attempt_id",

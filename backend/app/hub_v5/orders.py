@@ -387,6 +387,8 @@ def order_analysis(db, actor, start, end):
         for identity, report in db.execute(select(ranked.c.id, ranked.c.receipt).where(ranked.c.position == 1)):
             shops[identity]["covered_through"] = report_date(report)
 
+        matchers = shop_templates.analysis_matchers(db, actor, shops.keys())
+        breakdown = defaultdict(dict)
         order = MatrixSettlementOrder
         rows = select(order.environment_id, order.order_created_at, order.order_status, order.order_items).join(
             Env, Env.id == order.environment_id
@@ -400,11 +402,22 @@ def order_analysis(db, actor, start, end):
             day["orders"] += 1
             day["effective"] += valid
             if items:
-                quantity = sum(item["quantity"] for item in items)
+                fixed, auto, names = matchers[identity]
+                quantity = 0
+                for item in items:
+                    sku = item.get("seller_sku")
+                    target = shop_templates.effective_template_id(sku, fixed, auto) if sku else None
+                    name = names.get(target)
+                    row = breakdown[identity].setdefault(name, {"name": name, "effective": 0, "total": 0})
+                    row["total"] += item["quantity"]
+                    row["effective"] += item["quantity"] * valid
+                    quantity += item["quantity"]
                 day["sales"] = (day["sales"] or 0) + quantity
                 day["valid_sales"] = (day["valid_sales"] or 0) + quantity * valid
             else:
                 day["missing_items"] += 1
+        for identity, shop in shops.items():
+            shop["templates"] = list(breakdown[identity].values())
     return {"dates": [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)],
             "shops": list(shops.values())}
 

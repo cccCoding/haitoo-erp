@@ -108,6 +108,18 @@ def agent_config(agent=Depends(agent_auth), db=Depends(get_db)):
         "protocol": 5, **config(owner, db), "permissions": permissions.access(db, owner)}
 
 
+@router.post("/agent/update-activation")
+def reserve_update(agent=Depends(agent_auth), db=Depends(get_db)):
+    # 与创建、重试、迁移共用公司锁，避免最后一次空闲检查与进程重启之间又有任务入队。
+    s.guard(db, agent.company_id)
+    device = db.get(MatrixDevice, agent.id)
+    if not device or s.updating(device) or s.update_blocked(db, agent.id):
+        return {"allowed": False}
+    device.update_state = {**device.update_state, "activation_until": (s.utcnow()+timedelta(seconds=120)).isoformat()}
+    db.commit()
+    return {"allowed": True}
+
+
 @router.post("/agent/heartbeat")
 def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db)):
     s.guard(db, agent.company_id)
@@ -133,11 +145,15 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
         device.sync_at = None
         for access in db.scalars(select(MatrixAccess).where(MatrixAccess.agent_id == agent.id)): access.available = False
         device.hub_identity = payload.hub_identity
+    reservation = device.update_state["activation_until"] if device.update_state and s.updating(device) else None
+    before = s.executor_snapshot(device) if reservation else None
     device.version, device.hub_connected = payload.version, payload.hub_connected
     device.capabilities = payload.capabilities
     device.local_paused = payload.local_paused
     # 状态仅取公开枚举，不接收路径、异常原文或凭据。
     device.update_state = {k: str(v)[:100] for k,v in payload.update_state.items() if k in {"status", "version", "plugin_version", "plugin_digest", "error_code", "target_version", "progress", "distribution", "failed_sha256", "release_id"}}
+    if reservation and before == s.executor_snapshot(device):
+        device.update_state["activation_until"] = reservation
     device.update_state["manual_required"] = payload.update_state.get("manual_required") is True
     device.update_state["manual_flash_selection"] = payload.update_state.get("manual_flash_selection") is True
     device.update_state["manual_flash_recheck"] = payload.update_state.get("manual_flash_recheck") is True
@@ -712,6 +728,7 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
     from . import flash_sales
     if "promotion.flash_sale.renew" in run.frozen["config"]["tasks"] and flash_sales.has_unresolved(db,item.id):
         s.fail("请先在秒杀活动明细中逐项核对未解决的续期，不能整项重试或取消")
+    if payload.action in {"retry","retransmit"}: s.require_retry_device(item, run)
     if payload.action=="confirm-submitted":
         if not item.upload_task_id:s.fail("没有可确认的上品文件")
         if item.submission not in {'request_sent','unknown'}:s.fail('仅结果未知的提交可以人工确认，明确未提交项不能改记成功')
@@ -747,6 +764,7 @@ def resolve(identity:int,payload:Resolve,actor=Depends(matrix_user),db=Depends(g
         if payload.action=="retransmit":
             if not db.scalar(select(MatrixCollection.id).where(MatrixCollection.item_id==identity)):s.fail("没有持久化采集包")
             item.result={**item.result,"retransmit_only":True}
+        s.require_stable(db.get(MatrixDevice, item.agent_id))
         item.status,item.stage,item.error="queued","queued",None
     else:
         if item.submission in {"request_sent","unknown"}:s.fail("提交结果未知，须先核对已提交或未提交")
@@ -792,6 +810,7 @@ def retry_collection(identity: int, payload: CollectionRetry, actor=Depends(matr
     elif run.status in s.ACTIVE:
         s.fail("整次重试需要等待本次运行结束")
     device = db.get(MatrixDevice, run.agent_id)
+    s.require_stable(device)
     if not device or not device.update_state.get("collection_steps"):
         s.fail("请更新原执行设备的连接器后重试")
     executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"),
@@ -803,6 +822,7 @@ def retry_collection(identity: int, payload: CollectionRetry, actor=Depends(matr
         selected = [step for step in steps if (not payload.step or step == payload.step) and not s.collection_step_done(item, step)]
         if not selected:
             continue
+        s.require_retry_device(item, run)
         item.result = {**item.result, "collection_retry_steps": selected, "attention_executor": executor,
                        "collection_progress": {key: value for key, value in item.result.get("collection_progress", {}).items() if key not in selected}}
         item.status, item.stage, item.error = "queued", "queued", None

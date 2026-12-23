@@ -68,6 +68,161 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             db.commit()
             return ids
 
+    def test_release_filter_and_activation_reservation(self):
+        from app.hub_v5.connector_releases import router as connector_router
+        from types import SimpleNamespace
+        self.app.include_router(connector_router)
+        path = '/agent/connector-releases?platform=macos&arch=arm64'
+        plan = self.plan()
+        preview = self.request('POST',f"/hub-v5/plans/{plan['id']}/preview",json={}).json()
+        self.assertTrue(self.ar('POST','/agent/update-activation',json={}).json()['allowed'])
+        result = self.client.post(f"/hub-v5/plans/{plan['id']}/runs", json={
+            'preview_token':preview['preview_token'],'expected_revision':plan['revision']},
+            headers={'Authorization':f'Bearer {self.tokens[1]}','Idempotency-Key':str(uuid4())})
+        self.assertEqual(result.status_code,409,result.text)
+        with self.sessions() as db:
+            device = db.get(MatrixDevice,1)
+            device.update_state = {**device.update_state,'activation_until':(datetime.utcnow()-timedelta(seconds=1)).isoformat()}
+            db.commit()
+        with patch('app.hub_v5.connector_releases.applicable',return_value=[SimpleNamespace(id=77,manifest={})]):
+            self.assertTrue(self.ar('GET',path).json())
+            self.make_run(plan)
+            self.assertEqual(self.ar('GET',path).json(),[])
+            self.assertEqual(self.ar('GET',path+'&checking_staged=true').status_code,409)
+            self.assertTrue(self.ar('GET',path,2).json())
+
+    def test_activation_excludes_queue_and_running(self):
+        run, _ = self.make_run()
+        item = run['items'][0]['id']
+        def reserve():
+            return self.ar('POST','/agent/update-activation',json={}).json()['allowed']
+        self.assertFalse(reserve())
+        self.assertEqual(self.ar('GET','/agent/releases?platform=macos&arch=arm64').json(), [])
+        response = self.ar('POST',f'/agent/items/{item}/claim',json={})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertFalse(reserve())
+        with self.sessions() as db:
+            db.get(MatrixItem,item).status = 'failed'
+            db.commit()
+        self.assertTrue(reserve())
+        self.beat()
+        self.assertFalse(reserve())
+        with self.sessions() as db:
+            self.assertTrue(s.updating(db.get(MatrixDevice,1)))
+        result = self.ar('POST','/agent/heartbeat',json={'install_uuid':str(UUID(int=1)),
+            'version':'5.6.5','hub_connected':True,'capabilities':{'shop.collect':['MY']}})
+        self.assertEqual(result.status_code,200,result.text)
+        with self.sessions() as db:
+            self.assertFalse(s.updating(db.get(MatrixDevice,1)))
+
+    def transfer_setup(self):
+        from app.hub_v5.management import platform_router
+        from app.security import create_access_token
+        from tests.test_supply_catalog import TEST_PASSWORD_HASH
+        self.app.include_router(platform_router)
+        self.sync(2,[{'container_code':'env-1','name':'测试环境','group_name':'分组A','site':'MY'}])
+        run,_ = self.make_run()
+        with self.sessions() as db:
+            admin = User(id=80,company_id=None,email='super@example.com',name='平台管理员',
+                         role=Role.SUPER_ADMIN,password_hash=TEST_PASSWORD_HASH)
+            db.add(admin)
+            db.get(HubAgent,1).last_seen_at = datetime.utcnow()-timedelta(hours=2)
+            db.get(MatrixDevice,2).version = '5.6.5'
+            db.commit()
+            self.tokens[80] = create_access_token(admin)
+        return run, '/admin/matrix/companies/1/agents/1/transfer'
+
+    def test_offline_diagnostics_transfer_and_replace(self):
+        run, path = self.transfer_setup()
+        item = run['items'][0]['id']
+        for suffix in ('',f"/{run['id']}"):
+            response = self.request('GET','/admin/matrix/companies/1/runs'+suffix,uid=80)
+            self.assertEqual(response.status_code,200,response.text)
+            queue = response.json()['items'][0]['queue']
+            self.assertIn('离线',queue['reason'])
+            self.assertTrue(queue['last_seen_at'])
+        body = {'target_id':2,'replace':True}
+        self.assertEqual(self.request('POST',path,json=body).status_code,403)
+        self.assertEqual(self.request('POST',path,uid=80,json={'target_id':3}).status_code,404)
+        preview = self.request('POST',path,uid=80,json=body)
+        self.assertEqual(preview.status_code,200,preview.text)
+        self.assertEqual(preview.json()['item_ids'],[item])
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixItem,item).agent_id,1)
+        body['confirmation'] = preview.json()['confirmation']
+        result = self.request('POST',path,uid=80,json=body)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(self.request('POST',path,uid=80,json=body).status_code,409)
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixPlan,run['plan_id']).agent_id,2)
+            self.assertEqual(db.get(MatrixRun,run['id']).agent_id,2)
+            self.assertFalse(db.get(HubAgent,1).is_active)
+            self.assertEqual(db.query(MatrixAudit).filter_by(action='device.replace').one().actor_id,80)
+        response = self.ar('POST',f'/agent/items/{item}/claim',2,json={})
+        self.assertEqual(response.status_code,200,response.text)
+
+    def test_queue_reason_shows_lock_then_pause_and_retry_time(self):
+        from app.hub_v5.queue_status import queue_status
+        run,_ = self.make_run()
+        item = run['items'][0]['id']
+        with self.sessions() as db:
+            row = db.get(MatrixItem,item)
+            db.add(HubRuntimeLock(company_id=1,container_code='env-1',matrix_item_id=391))
+            event = s.event(db,row,"collection.retry",{})
+            db.commit()
+            info = queue_status(db,1,[run['id']])[item]
+            self.assertIn('#391',info['reason'])
+            self.assertEqual(info['since'],s.instant(event.created_at))
+            db.get(MatrixDevice,1).local_paused = True
+            db.commit()
+            self.assertIn('本机已暂停',queue_status(db,1,[run['id']])[item]['reason'])
+
+    def test_transfer_preserves_completed_results_and_rejects_unsafe_retry(self):
+        run, path = self.transfer_setup()
+        item = run['items'][0]['id']
+        with self.sessions() as db:
+            saved = MatrixItem(company_id=1,agent_id=1,environment_id=999,run_id=run['id'],
+                               status='succeeded',stage='succeeded',result={'saved':True})
+            db.add(saved)
+            db.get(MatrixItem,item).result={'retransmit_only':True}
+            db.commit()
+            saved_id = saved.id
+        payload = {'target_id':2}
+        self.assertEqual(self.request('POST',path,uid=80,json=payload).status_code,409)
+        with self.sessions() as db:
+            db.get(MatrixItem,item).result={'attention_executor':run['executor']}
+            db.commit()
+        preview = self.request('POST',path,uid=80,json=payload).json()
+        self.assertEqual(preview['item_ids'],[item])
+        result = self.request('POST',path,uid=80,json={**payload,'confirmation':preview['confirmation']})
+        self.assertEqual(result.status_code,200,result.text)
+        with self.sessions() as db:
+            saved = db.get(MatrixItem,saved_id)
+            self.assertEqual((saved.status,saved.agent_id,saved.result),('succeeded',1,{'saved':True}))
+            self.assertEqual(db.get(MatrixItem,item).result['attention_executor']['agent_version'],'5.6.5')
+
+    def test_transfer_revalidates_and_preserves_old_device(self):
+        run, path = self.transfer_setup()
+        body = {'target_id':2}
+        body['confirmation'] = self.request('POST',path,uid=80,json=body).json()['confirmation']
+        with self.sessions() as db:
+            db.get(MatrixDevice,2).version='5.6.6'
+            db.commit()
+        self.assertEqual(self.request('POST',path,uid=80,json=body).status_code,409)
+        body['confirmation'] = self.request('POST',path,uid=80,json={'target_id':2}).json()['confirmation']
+        with self.sessions() as db:
+            db.get(MatrixDevice,2).hub_identity='other'
+            db.commit()
+        self.assertEqual(self.request('POST',path,uid=80,json=body).status_code,409)
+        with self.sessions() as db:
+            db.get(MatrixDevice,2).hub_identity='team-1'
+            db.commit()
+        self.assertEqual(self.request('POST',path,uid=80,json=body).status_code,200)
+        with self.sessions() as db:
+            self.assertTrue(db.get(HubAgent,1).is_active)
+            self.assertEqual(db.get(MatrixPlan,run['plan_id']).agent_id,1)
+            self.assertEqual(db.get(MatrixRun,run['id']).agent_id,2)
+
     def strategy_input(self, **extra):
         return super().strategy_input(**{'attributes':{'product_property/100157':'棉','product_property/100198':'花朵'},**extra})
 
@@ -402,6 +557,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         for identity in (self.env, other):
             response = self.request('POST', f'/hub-v5/environments/{identity}/orders/import', files={'file':('orders.csv', data)})
             self.assertEqual(response.status_code, 200, response.text)
+        self.add_shop_product_template(f'/hub-v5/environments/{self.env}', name='A')
         path = '/hub-v5/orders/analysis'
         params = {'start':'2026-11-25', 'end':'2026-11-26'}
         result = self.request('GET', path, params=params).json()
@@ -409,6 +565,11 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         self.assertEqual({row['id'] for row in result['shops']}, {self.env, other})
         for row in result['shops']:
             self.assertIsNone(row['covered_through'])
+            if row['id'] == self.env:
+                self.assertCountEqual(row['templates'], [
+                    {'name':'A', 'effective':7, 'total':7}, {'name':None, 'effective':0, 'total':3}])
+            else:
+                self.assertEqual(row['templates'], [{'name':None, 'effective':7, 'total':10}])
             self.assertEqual(row['daily'], {'2026-11-25': {'orders':2, 'effective':1, 'sales':10,
                                                          'valid_sales':7, 'missing_items':0}})
         local = self.client.get(path, params=params, headers={'Authorization':f'Bearer {self.tokens[1]}',
@@ -524,6 +685,9 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
             })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(range_only.status_code, 200, range_only.text)
+        analysis = self.request('GET', '/hub-v5/orders/analysis', params={'start':'2026-12-01', 'end':'2026-12-10'}).json()
+        self.assertCountEqual(analysis['shops'][0]['templates'], [
+            {'name':None, 'effective':11, 'total':11}, {'name':'M05L', 'effective':0, 'total':9}])
         range_result = range_only.json()
         self.assertNotIn('summary', range_result)
         self.assertEqual(range_result['selected_summary'], {
@@ -720,6 +884,10 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         with self.sessions.begin() as db:
             db.get(ProductTemplate, 1).name = 'M05L'
             db.add(ProductTemplate(id=10, company_id=1, name='Y1', supply_public=True))
+        analysis = self.request('GET', '/hub-v5/orders/analysis', params={'start':'2026-10-01', 'end':'2026-10-01'}).json()
+        self.assertEqual({row['name']: row['total'] for row in analysis['shops'][0]['templates']}, {None:2, 'Y1':1})
+        with self.sessions() as db:
+            self.assertIsNone(db.scalar(select(MatrixShopProductTemplate).where(MatrixShopProductTemplate.name == 'Y1')))
         orders = self.request('GET', path + '/orders').json()['orders']
         assignments = {row['order_number']: row['items'][0].get('template') for row in orders}
         self.assertIsNone(assignments['101'])

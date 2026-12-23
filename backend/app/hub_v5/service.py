@@ -146,6 +146,34 @@ def audit(db, actor, action, identity, payload):
     db.add(MatrixAudit(company_id=actor.company_id, actor_id=actor.id, action=action, subject_id=identity, payload=payload))
 
 
+def executor_snapshot(device):
+    return {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"),
+            "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
+
+
+def update_blocked(db, agent_id):
+    # 不使用领取队列判断空闲，暂停、权限过滤及队列分页都不能隐藏尚未结束的任务。
+    return any(db.scalar(select(model.id).where(model.agent_id == agent_id,
+        model.status.in_(("queued", "running")), *conditions).limit(1)) is not None
+        for model, conditions in ((MatrixItem, ()), (HubUploadTask, ()),
+                                  (MatrixAttentionCheck, (MatrixAttentionCheck.expires_at > utcnow(),))))
+
+
+def updating(device):
+    return bool(device and device.update_state.get("activation_until", "") > utcnow().isoformat())
+
+
+def require_stable(device):
+    if updating(device):
+        fail("连接器正在切换版本，请等待更新后重新预览")
+
+
+def require_retry_device(item, run):
+    # 迁移只改变待执行项的归属。旧设备上的历史结果不能随同其他环境重新入队。
+    if item.agent_id != run.agent_id:
+        fail("该环境由迁移前的设备执行，请核对历史结果后在新设备重新预览")
+
+
 def device_view(db, agent):
     device = db.get(MatrixDevice, agent.id)
     owner = db.get(User, agent.user_id)
@@ -499,6 +527,7 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
     if not all_filtered and set(target_ids) != {e.id for e in envs}: fail("所选环境不再可用")
     errors, summaries, strategies = [], [], {}
     if not agent.last_seen_at or agent.last_seen_at<utcnow()-timedelta(seconds=45):errors.append('执行设备离线')
+    if updating(device): errors.append("连接器正在切换版本，请更新后重新预览")
     if not device.hub_connected:errors.append('HubStudio连接异常')
     if device.paused or device.local_paused:errors.append('执行设备已暂停领取')
     if config.get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
@@ -540,7 +569,7 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
         for key, value in strategies.items()}
     operation_name = operation.name if operation else "同步商品" if config.get("products_only") else "临时执行"
     frozen = {"environments": summaries, "config": copy.deepcopy(config), "operation_id": operation.id if operation else None, "operation_revision": operation.revision if operation else None, "operation_name": operation_name, "agent_id": agent_id, "strategies": strategy_refs, "errors": errors,
-        "executor": {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}}
+        "executor": executor_snapshot(device)}
     row = MatrixPreview(company_id=actor.company_id, owner_id=actor.id, plan_id=plan.id if plan else None, revision=revision,
         token_hash=digest(raw), payload=frozen, expires_at=utcnow() + timedelta(minutes=5))
     db.add(row)
@@ -577,6 +606,9 @@ def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True,
     agent = db.get(HubAgent, pv.payload["agent_id"]); device = db.get(MatrixDevice, pv.payload["agent_id"])
     require_local_agent(db, pv.payload["agent_id"])
     if not agent or not agent.is_active or agent.user_id != actor.id or not device: fail("设备授权已变更")
+    require_stable(device)
+    if pv.payload.get("executor") and pv.payload["executor"] != executor_snapshot(device):
+        fail("连接器或插件已更新，请重新预览")
     if "listing.catalog" in pv.payload["config"]["tasks"]: enabled(db, actor.company_id, True)
     confirm_title_selections(db, actor, pv.payload["strategies"])
     for target in pv.payload["environments"]:
@@ -626,7 +658,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
         key = PROFILE_KEYS.get((environment_site(env), env.shop_type))
         def rank(choice):
             access, agent, device = choice
-            ready = bool(agent.last_seen_at and agent.last_seen_at>now-timedelta(seconds=45) and device.hub_connected and not device.paused and not device.local_paused
+            ready = bool(not updating(device) and agent.last_seen_at and agent.last_seen_at>now-timedelta(seconds=45) and device.hub_connected and not device.paused and not device.local_paused
                 and (not manual_flash_selection or device.update_state.get("manual_flash_selection"))
                 and (not manual_flash_recheck or device.update_state.get("manual_flash_recheck"))
                 and (not products_only or device.update_state.get("products_only"))
@@ -941,7 +973,7 @@ def claim(db, agent, item_id):
     collection_retry = item.result.get("collection_retry_steps")
     steps = collection_retry or config.get("collection_steps")
     expected_executor = item.result.get("attention_executor") or run.frozen.get("executor")
-    actual_executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"), "plugin_digest": device.update_state.get("plugin_digest", "builtin")}
+    actual_executor = executor_snapshot(device)
     if not retransmit and expected_executor and expected_executor != actual_executor: reject_queued(db, item, "执行器或插件版本已变化，请重新预览创建运行")
     if run.frozen["config"].get("manual_flash_selection") and not device.update_state.get("manual_flash_selection"):
         reject_queued(db, item, "执行设备需要更新连接器才能手动续期所选活动")
