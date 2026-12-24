@@ -1,4 +1,5 @@
 import {request} from './api.js'
+import './product-url.js'
 // 只在扩展后台修改队列。弹窗关闭、Service Worker 休眠后仍可继续。
 const save = batch => chrome.storage.session.set({batch})
 const alarmName = 'tk-batch'
@@ -18,11 +19,7 @@ function links(text) {
     let url
     try { url = new URL(value) } catch {}
     const main = ['www.tiktok.com','tiktok.com'].includes(url?.hostname)
-    const shop = url?.hostname==='shop.tiktok.com'
-    const product = shop
-      ? /^\/my\/pdp(?:\/[^/]+)?\/([1-9]\d{0,31})\/?$/
-      : /^\/view\/product\/([1-9]\d{0,31})\/?$/
-    const id = (main || shop) && url.pathname.match(product)?.[1]
+    const id = tkProductId(url)
     const short = ['vt.tiktok.com','vm.tiktok.com'].includes(url?.hostname)
       ? /^\/[\w-]+\/?$/.test(url.pathname)
       : main && /^\/t\/[\w-]+\/?$/.test(url.pathname)

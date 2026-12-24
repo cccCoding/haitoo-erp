@@ -4,6 +4,8 @@ import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 
 const load = name => readFileSync(new URL('../'+name,import.meta.url),'utf8')
+const scripts = JSON.parse(load('manifest.json')).content_scripts[0]
+const content = scripts.js.map(load).join('\n')
 const parse = vm.runInNewContext(load('parser.js')+'; readTkProduct')
 // 取自四个 MY 分享页的真实序号、规格顺序和重叠关系。测试不保留跟踪参数或图片文件。
 const samples = [
@@ -83,7 +85,7 @@ test('插件消息到采集提交，仅提交链接',async()=>{
     if(url.endsWith('/items')){submitted=JSON.parse(init.body);return Response.json({id:1})}
     throw Error('未知请求')
   }
-  vm.runInNewContext(load('api.js').replace('export ','')+load('worker.js').replace(/^import .*$/gm,''),
+  vm.runInNewContext(load('product-url.js')+load('api.js').replace('export ','')+load('worker.js').replace(/^import .*$/gm,''),
     {chrome,fetch,URL,crypto,AbortSignal})
   const product_id=samples[2][0],origin='https://www.tiktok.com'
   const run=type=>new Promise(resolve=>listener({type,product_id,body:parse(fixture(samples[2]),product_id)},
@@ -108,7 +110,7 @@ test('首次采集和再次打开已采集商品都只显示不可点击的状�
     exists=true
     return {id:1,gallery:6,sku:1}
   }}}
-  vm.runInNewContext(load('content.js'),{document,chrome,location:{pathname:'/view/product/'+product_id},
+  vm.runInNewContext(load('product-url.js')+load('content.js'),{document,chrome,location:new URL('https://www.tiktok.com/view/product/'+product_id),
     tkPanel:()=>({}),readTkProduct:()=>parse(fixture(samples[0]),product_id),
     setInterval(){},window:{addEventListener:(_,cb)=>{focus=cb}}})
   await new Promise(resolve=>setImmediate(resolve))
@@ -148,7 +150,7 @@ function batchFixture(){
     }
     return Response.json({exists:url.endsWith(samples[1][0])})
   }
-  const source=['api.js','batch.js','worker.js'].map(load).join('\n').replace(/^import .*$/gm,'').replaceAll('export ','')
+  const source=['product-url.js','api.js','batch.js','worker.js'].map(load).join('\n').replace(/^import .*$/gm,'').replaceAll('export ','')
   vm.runInNewContext(source,{chrome,crypto,URL,fetch,AbortSignal,Date:{now:()=>batch?.deadline || 0}})
   const send=({text,...message},sender={tab:{windowId:42},frameId:0,origin:'https://erp.test',url:'https://erp.test/tk-collection'})=>{
     if (text) urls=text.split(/\s+/)
@@ -191,7 +193,7 @@ test('批量任务自动查重、提交并在同一标签页继续，其他标�
     const shadow={querySelector:()=>({style:{}})}
     document.createElement=()=>({style:{},attachShadow:()=>shadow})
     document.documentElement={append(){}}
-    vm.runInNewContext(load('parser.js')+load('content.js'),{document,location:new URL(sender.url),
+    vm.runInNewContext(content,{document,location:new URL(sender.url),
       chrome:{runtime:{sendMessage:m=>send(m,sender)}},window:{addEventListener(){}},setInterval(){}})
     await new Promise(resolve=>setImmediate(resolve))
     assert.equal(state().index,i+1)
@@ -340,4 +342,91 @@ test('反复打开插件只转发一次重试请求，旧页面标记不影响�
   assert.equal(sent.length,1)
   assert.equal(sent[0].batchId,event.data.batchId)
   assert.equal(responses.length,1)
+})
+
+// 两个 MY 桌面商品样本的共同结构。轮播末尾是款式预览，尺码行不带图。
+function shopFixture(sender, count, styles) {
+  const button={style:{}},hint={style:{}}
+  const image=(alt,index)=>({alt,src:'https://p16-oec-sg.ibyteimg.com/shop/'+index+'.webp?size=800'})
+  const title='Set dua helai wanita'
+  const cards=Array.from({length:styles},(_,i)=>{
+    const label='Warna '+(i+1)
+    return {querySelector:q=>q.endsWith('img')?image(label,i):{textContent:label}}
+  })
+  const row={children:cards,querySelector:()=>true}
+  const slides=Array.from({length:count+1},(_,i)=>({
+    classList:{contains:()=>false},dataset:{index:String(i)},
+    querySelector:q=>q==='video'?null:i===count?image('Warna 1',100):image(title,i)
+  }))
+  const detail={parentElement:{querySelector:()=>({children:slides})},
+    querySelectorAll:()=>[{querySelector:()=>null},row]}
+  const document={
+    title,documentElement:{append(){}},
+    createElement:()=>({style:{},attachShadow:()=>({querySelector:q=>q==='button'?button:hint})}),
+    querySelector:q=>q==='h1'?{textContent:title,closest:()=>detail}:q.startsWith('link')?{href:sender.url}:null
+  }
+  return {document,button,hint,cards,slides}
+}
+
+const shopOrigin='https://shop.tiktok.com'
+function shopPage(id,slug='') {
+  return {origin:shopOrigin,url:shopOrigin+'/my/pdp/'+slug+id+'?source=product_detail',
+    frameId:0,tab:{id:7},documentId:id}
+}
+async function openShop(sender,send,count,styles) {
+  const fixture=shopFixture(sender,count,styles)
+  const messages=[]
+  vm.runInNewContext(content,{document:fixture.document,URL,location:new URL(sender.url),
+    chrome:{runtime:{sendMessage:m=>{messages.push(m);return send(m,sender)}}},
+    window:{addEventListener(){}},setInterval(){}})
+  await new Promise(resolve=>setImmediate(resolve))
+  return {...fixture,messages}
+}
+
+test('Shop 数字链接手动查重、采集，截掉预览图并保留全部款式',async()=>{
+  assert.ok(scripts.matches.includes('https://shop.tiktok.com/my/pdp/*'))
+  const {send,posts}=batchFixture()
+  const id='1738753198187513586'
+  const {button,hint,messages}=await openShop(shopPage(id),send,5,5)
+  assert.equal(button.textContent,'采集商品')
+  await button.onclick({isTrusted:true})
+  assert.deepEqual(messages.map(m=>m.type),['claim','check','check','capture'])
+  const {body}=messages.at(-1)
+  assert.equal(body.title,'Set dua helai wanita')
+  assert.equal(body.gallery.length,5)
+  assert.equal(body.sku[4].label,'Warna 5')
+  assert.deepEqual(posts,[id])
+  assert.equal(hint.textContent,'已采集')
+  const duplicate=await openShop(shopPage(samples[1][0],'shirt/'),send,5,5)
+  assert.equal(duplicate.button.hidden,true)
+  assert.equal(duplicate.hint.textContent,'已采集')
+})
+
+test('批量跳转到带名称的 Shop 页时保存 9 张展示图、10 张款式图并跳过重复商品',async()=>{
+  const {send,posts,reports,state}=batchFixture()
+  const id='1738040228760094244'
+  await send({type:'start',text:shopPage(id,'baju-kurung/').url+'\nhttps://vt.tiktok.com/Test/'})
+  const {messages}=await openShop(shopPage(id,'baju-kurung/'),send,9,10)
+  const body=messages.find(m=>m.type==='capture').body
+  assert.equal(body.gallery.length,9)
+  assert.equal(body.sku.length,10)
+  assert.equal(body.sku[9].label,'Warna 10')
+  await openShop(shopPage(samples[1][0]),send,5,5)
+  assert.deepEqual(posts,[id])
+  assert.deepEqual(reports.map(r=>r.status),['saved','skipped'])
+  assert.equal(state().status,'已完成')
+})
+
+test('拒绝 Shop 伪造来源、商品 ID 不符、缺图及款式错配',async()=>{
+  const {send}=batchFixture()
+  const sender=shopPage('123')
+  for (const origin of [shopOrigin,'https://shop.tiktok.com.example.org'])
+    assert.ok((await send({type:'check',product_id:origin===shopOrigin?'456':'123'},{...sender,origin})).error)
+  const parseShop=vm.runInNewContext(load('product-url.js')+load('shop-parser.js')+';readShopProduct',{URL})
+  const {document,cards,slides}=shopFixture(sender,5,5)
+  assert.throws(()=>parseShop(document,'456'),/切换/)
+  slides[1].querySelector=()=>null
+  assert.throws(()=>parseShop(document,'123'),/图片/)
+  cards[2].querySelector=()=>null
+  assert.throws(()=>parseShop(document,'123'),/款式/)
 })

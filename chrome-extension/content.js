@@ -11,7 +11,8 @@
   </style><div><button>采集商品</button><span role="status"></span></div>`
   document.documentElement.append(host)
   const button = shadow.querySelector('button'), hint = shadow.querySelector('span')
-  const id = () => location.pathname.match(/^\/view\/product\/([1-9]\d{0,31})\/?$/)?.[1]
+  const id = () => tkProductId(location)
+  const shop = location.origin==='https://shop.tiktok.com'
   const wait = ms => new Promise(resolve=>setTimeout(resolve, ms))
   let current, busy = false, revision = 0
   async function send(type, body, key) {
@@ -38,7 +39,9 @@
     try {
       for (let step=0;step<32;step++) {
         if (product !== id()) throw Error('商品已切换')
-        if (!tkPanel(document)) {
+        if (shop) {
+          try { return readShopProduct(document, product) } catch (e) { error=e }
+        } else if (!tkPanel(document)) {
           const later = [...document.querySelectorAll('button')].find(b=>/^(以后再说|Not now|Maybe later|Nanti)$/i.test(b.innerText.trim()))
           if (later) later.click()
           else if (step%5===0) {
@@ -81,19 +84,26 @@
       if (key) await chrome.runtime.sendMessage({type:'finish',product_id:current,key,...outcome})
     }
   }
-  async function sync(force=false, initial=false) {
+  let claimed=false
+  async function sync(force=false) {
     if (busy || (!force && current===id())) return
     const request = ++revision
     const changed = current !== id()
     current=id()
     host.hidden=!current
-    if (!current) return
+    if (!current || (shop && (document.title==='Security Check' ||
+        document.querySelector('meta[name="ssr-challenge-config"]')))) {
+      host.hidden=true
+      current=undefined
+      return
+    }
     if (changed) {
       button.hidden = true
       hint.textContent = ''
     }
     try {
-      if (initial) {
+      if (!claimed) {
+        claimed=true
         busy=true
         let claim
         try { claim=await send('claim') } finally { busy=false }
@@ -106,7 +116,7 @@
       }
     } catch(e) { if (request===revision) show('采集商品',e.message) }
   }
-  sync(true,true)
+  sync(true)
   setInterval(()=>sync(),1000)
   window.addEventListener('focus',()=>sync(true))
 })()

@@ -1,6 +1,7 @@
 import {restoreBridge} from './bridge.js'
 import {batchMessage} from './batch.js'
 import {request} from './api.js'
+import './product-url.js'
 
 chrome.storage.local.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'})
 
@@ -8,9 +9,9 @@ async function handle(message, sender) {
   const {type,product_id,body,key}=message
   if(type==="tk-image") return downloadForERP(message.url,sender)
   if (["start","stop","clear"].includes(type)) return batchMessage(message,sender)
-  if (!/^https:\/\/(www\.)?tiktok\.com$/.test(sender.origin) ||
-      new URL(sender.url).pathname.replace(/\/$/,'')!=='/view/product/'+product_id ||
-      !/^[1-9]\d{0,31}$/.test(product_id)) throw Error('商品页面无效')
+  const page = new URL(sender.url)
+  if (sender.origin!==page.origin || !product_id || tkProductId(page)!==product_id)
+    throw Error('商品页面无效')
   if (type==="claim" || type==="finish") return batchMessage(message,sender)
   if (key) await batchMessage(message,sender)
   const {session}=await chrome.storage.local.get('session')
