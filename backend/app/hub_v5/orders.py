@@ -366,15 +366,16 @@ def report_date(receipt):
     return datetime.fromisoformat(snapshot).astimezone(settlements.REPORT_ZONE).date().isoformat()
 
 
-def order_analysis(db, actor, start, end):
+def analysis_shops(db, actor, ids=None):
     from .models import MatrixEnvironment as Env, MatrixShop
-    validate_trend_range(start, end)
     query = s.environment_query(db, actor, {"site": "MY"}).outerjoin(
         MatrixShop, (MatrixShop.id == Env.shop_id) & (MatrixShop.company_id == actor.company_id)
-    ).with_only_columns(Env.id, Env.name, Env.container_code, MatrixShop.name)
+    ).with_only_columns(Env.id, Env.name, Env.container_code, MatrixShop.name, Env.shop_id)
+    if ids is not None:
+        query = query.where(Env.id.in_(ids))
     shops = {identity: {"id": identity, "name": shop or name, "environment": name, "code": code,
-                       "covered_through": None, "daily": {}}
-             for identity, name, code, shop in db.execute(query)}
+                       "covered_through": None, "daily": {}, "shop_id": shop_id}
+             for identity, name, code, shop, shop_id in db.execute(query)}
     if shops:
         # 与单店相同，按当前店铺类型取最后一次全量回执，避免逐店查询。
         receipt = MatrixItem.result["order_sync"]
@@ -388,6 +389,16 @@ def order_analysis(db, actor, start, end):
         for identity, report in db.execute(select(ranked.c.id, ranked.c.receipt).where(ranked.c.position == 1)):
             shops[identity]["covered_through"] = report_date(report)
 
+    return shops
+
+
+def order_analysis(db, actor, start, end):
+    from .models import MatrixEnvironment as Env
+    validate_trend_range(start, end)
+    shops = analysis_shops(db, actor)
+    if shops:
+        for shop in shops.values():
+            shop.pop("shop_id")
         matchers = shop_templates.analysis_matchers(db, actor, shops.keys())
         breakdown = defaultdict(dict)
         order = MatrixSettlementOrder

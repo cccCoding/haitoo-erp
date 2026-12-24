@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {analyzeOrders} from '../src/hub/order-analysis.ts'
+import {analyzeOrders, shopPerformance} from '../src/hub/order-analysis.ts'
 
 const dates = ['2026-12-01','2026-12-02','2026-12-03']
 const shops = [
@@ -44,4 +44,18 @@ test('销量详情跨店合并同名模板，选店后与卡片合计一致', ()
   assert.equal(templates.reduce((n,t)=>n+t.total,0),summary.sales)
   assert.equal(templates.reduce((n,t)=>n+t.effective,0),summary.valid_sales)
   assert.deepEqual(analyzeOrders(data,new Set([1])).templates,[{id:'M05L',name:'M05L',effective:2,total:5}])
+})
+
+test('店铺表现按选店范围计算占比，搜索不改变分母，未知销量排在末尾',()=>{
+  const report = analyzeOrders({dates,shops:shops.map(shop=>({...shop,
+    name:'女装'+shop.id,environment:'Env'+shop.id,code:'990'+shop.id}))},null)
+  const rows = (term,sort)=>shopPerformance(report,term,sort)
+  assert.deepEqual(rows('','effective').map(r=>r.shop.id),[2,1])
+  assert.deepEqual(rows('','valid_sales').map(r=>r.shop.id),[1,2])
+  assert.deepEqual(rows('','sales').map(r=>r.shop.id),[1,2])
+  assert.equal(rows('','rate')[0].rate,2/3)
+  assert.deepEqual(rows('女装1','orders')[0].counts,[1,0,null])
+  assert.equal(rows('9901','share')[0].share,1/3)
+  assert.equal(rows('env2','effective')[0].shop.id,2)
+  assert.deepEqual(rows('不存在','effective'),[])
 })

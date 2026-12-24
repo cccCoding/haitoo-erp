@@ -5,7 +5,7 @@ import {label, matrixRequestError, matrixTime, shopTypeLabel} from './matrix'
 import {type FlashRow as Activity, type ShopGroup, groupActivities, syncAge, renewalLabels as results, exclusion as reason, reviewSelection} from './flash-dashboard'
 
 type Shop = {id:number; name:string; environment:string; code:string; site:string|null; group:string; shop_type:string|null}
-type Summary = Shop & {ongoing:number; scheduled:number; due_24h:number; expired_72h:number; coverage:string; observed:string|null; busy:boolean; supported:boolean}
+type Summary = Shop & {ongoing:number; scheduled:number; due_24h:number; expired_72h:number; unrenewed_72h:number; coverage:string; observed:string|null; busy:boolean; supported:boolean}
 type Data = {matched_shops?:number[]; groups?:ShopGroup[]; shop_total?:number; as_of:string; shops:Summary[]; options:Shop[]; items:Activity[]; total:number; attention:number}
 type Operation = 'sync'|'renew'
 type RecordRow = {id:number; operation:Operation; created:string; scheduled:boolean; status:string; shops:number; done:number; counts:Record<string,number>; total:number}
@@ -83,7 +83,7 @@ const cards=computed(()=>[
   ['覆盖店铺',shops.value.filter(s=>s.ongoing).length+'/'+shops.value.length,'active'],
   ['进行中',shops.value.reduce((v,s)=>v+s.ongoing,0),'ongoing'],
   ['即将到期（24 小时内）',shops.value.reduce((v,s)=>v+s.due_24h,0),'due24'],
-  ['最近已到期（近 3 天）',shops.value.reduce((v,s)=>v+s.expired_72h,0),'expired'],
+  ['最近到期未续（近 3 天）',shops.value.reduce((v,s)=>v+s.unrenewed_72h,0),'expired'],
   ['待处理',data.value.attention,'attention']
 ] as const)
 function showPicker(){
@@ -99,7 +99,7 @@ function applyPicker(){
 function params(){
   const scoped=scope.value||group.value||type.value||site.value
   return {environment_ids:scoped?inScope.value.map(s=>s.id):null,
-    coverage:coveredOnly.value?'active':'',include_empty:true,status:status.value,renewal:renewal.value,
+    coverage:coveredOnly.value?'active':'',include_empty:true,status:status.value==='expired'?'expired_unrenewed':status.value,renewal:renewal.value,
     search:term.value,
     page:page.value,page_size:shopSize.value,
     grouped:isGrouped.value,group_limits:isGrouped.value?limits.value:{}}
@@ -330,8 +330,9 @@ onUnmounted(()=>{disposed=true;++request;clearInterval(timer)})
     <button @click="load()" :disabled="busy">刷新数据</button>
   </div>
   <div class="cards">
-    <button v-for="[name,value,k] in cards" :key="k" :class="k" :title="k==='expired'?'过去 72 小时内已到期的活动':undefined" @click="switchView('activities',k)">
-      <span>{{name}}</span><strong :class="{yellow:(k==='due24'||k==='expired')&&Number(value)>0}">{{value}}</strong>
+    <button v-for="[name,value,k] in cards" :key="k" :class="k" :title="k==='expired'?'过去 72 小时内已到期的活动，未续期包含所有尚未确认续期成功的活动':undefined" @click="switchView('activities',k)">
+      <span>{{name}}</span>
+      <strong :class="{yellow:(k==='due24'||k==='expired')&&Number(value)>0}">{{value}}</strong>
     </button>
   </div>
   <div v-for="r in progress" :key="r.id" class="bar progress" role="status">
@@ -360,10 +361,10 @@ onUnmounted(()=>{disposed=true;++request;clearInterval(timer)})
     <template v-if="view==='activities'">
       <div class="bar pad criteria">
         <label class="muted">续期状态
-          <select v-model="renewal" aria-label="续期状态" @change="reset"><option v-for="(name,k) in results" :key="k" :value="k">{{k?name:'全部'}}</option></select>
+          <select v-model="renewal" aria-label="续期状态" @change="reset"><option v-for="(name,k) in results" :key="k" :value="k" :disabled="status==='expired' && k==='published'">{{k?name:'全部'}}</option></select>
         </label>
         <div class="bar states" role="group" aria-label="活动状态">
-          <button v-for="(name,k) in states" :key="k" class="chip" :class="{active:status===k}" :aria-pressed="status===k" @click="status=String(k);reset()">{{k==='expired'?'最近已到期':name}}</button>
+          <button v-for="(name,k) in states" :key="k" class="chip" :class="{active:status===k}" :aria-pressed="status===k" @click="status=String(k);if(k==='expired' && renewal==='published') renewal='';reset()">{{k==='expired'?'最近到期未续':name}}</button>
         </div>
         <button v-if="coveredOnly" class="chip active" aria-label="清除仅覆盖店铺限制" @click="coveredOnly=false;reset()">仅覆盖店铺 ×</button>
       </div>
@@ -392,7 +393,7 @@ onUnmounted(()=>{disposed=true;++request;clearInterval(timer)})
         <thead><tr>
           <th><input type="checkbox" aria-label="全选当前页" :checked="pageSelection.checked" :indeterminate="pageSelection.partial" @change="toggleGroups(blocks,!pageSelection.checked)"></th>
           <th>店铺 / 环境编号</th><th>未开始</th><th>进行中</th><th>即将到期</th>
-          <th>最近已到期</th><th>覆盖状态</th><th>最近同步</th><th>操作</th>
+          <th title="过去 72 小时内已到期且尚未确认续期成功的活动">最近到期未续</th><th>覆盖状态</th><th>最近同步</th><th>操作</th>
         </tr></thead>
         <tbody>
           <template v-for="g in blocks" :key="g.shop">
@@ -409,7 +410,7 @@ onUnmounted(()=>{disposed=true;++request;clearInterval(timer)})
               <td>{{g.summary.observed||g.summary.scheduled?g.summary.scheduled:'—'}}</td>
               <td>{{g.summary.observed||g.summary.ongoing?g.summary.ongoing:'—'}}</td>
               <td :class="{yellow:g.summary.due_24h>0}">{{g.summary.observed||g.summary.due_24h?g.summary.due_24h:'—'}}</td>
-              <td :class="{yellow:g.summary.expired_72h>0}">{{g.summary.observed||g.summary.expired_72h?g.summary.expired_72h:'—'}}</td>
+              <td :class="{yellow:g.summary.unrenewed_72h>0}">{{g.summary.observed||g.summary.expired_72h?g.summary.unrenewed_72h:'—'}}</td>
               <td><span class="coverage" :class="g.summary.coverage">{{coverage[g.summary.coverage]}}</span></td>
               <td><span :class="g.summary.sync.tone" :title="matrixTime(g.summary.observed)">{{g.summary.sync.text}}</span><small v-if="g.summary.busy">任务执行中</small><small v-else-if="!g.summary.supported">暂不支持同步</small></td>
               <td @click.stop>

@@ -541,7 +541,7 @@ class AttentionReport(AttemptInput):
 
 class FlashDashboard(Input):
     environment_ids: list[int] | None = None
-    status: Literal["", "ongoing", "scheduled", "expired", "terminated", "unknown", "soon"] = ""
+    status: Literal["", "ongoing", "scheduled", "expired", "terminated", "unknown", "soon", "expired_unrenewed"] = ""
     renewal: Literal["", "eligible", "published", "running", "attention", "failed", "skipped", "cancelled", "none"] = ""
     hours: int = Field(default=24, ge=1, le=8760)
     stale_hours: int | None = Field(default=None, ge=1, le=8760)  # 兼容旧页面，不参与覆盖状态判断

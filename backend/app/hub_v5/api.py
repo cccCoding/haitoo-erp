@@ -1052,6 +1052,13 @@ def store_order_statuses(identity: int, actor=Depends(matrix_user), db=Depends(g
     return {"statuses": orders.order_statuses(db, actor, identity)}
 
 
+@router.post("/orders/opportunities")
+def matrix_opportunities(start: date, end: date, environment_ids: list[int],
+                         actor=Depends(matrix_user), db=Depends(get_db)):
+    from .opportunities import opportunities
+    return opportunities(db, actor, start, end, environment_ids)
+
+
 @router.get("/orders/analysis")
 def matrix_order_analysis(start: date, end: date, actor=Depends(matrix_user), db=Depends(get_db)):
     return orders.order_analysis(db, actor, start, end)

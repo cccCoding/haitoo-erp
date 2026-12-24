@@ -64,8 +64,11 @@ def query(db, actor, p):
     def count(condition):
         return func.count(case((condition, 1)))
 
-    totals = base.with_only_columns(Activity.environment_id, count(active).label("ongoing"),
+    # 每个来源活动最多一条续期记录，只有已发布后继才算续期成功。
+    published = and_(Renewal.activity_id == Activity.id, Renewal.company_id == company, Renewal.stage == "published")
+    totals = base.outerjoin(Renewal, published).with_only_columns(Activity.environment_id, count(active).label("ongoing"),
         count(expiring(24)).label("due_24h"), count(recent_expired).label("expired_72h"),
+        count(and_(recent_expired, Renewal.id.is_(None))).label("unrenewed_72h"),
         count(scheduled).label("scheduled"), count(soon).label("soon"), count(state == "unknown").label("unknown"),
         count(and_(scheduled, Activity.starts_at.is_(None))).label("undated"),
         func.min(case((scheduled, Activity.starts_at))).label("first_start"),
@@ -88,6 +91,7 @@ def query(db, actor, p):
         shops.append(dict(**option, observed=s.instant(observed), coverage=coverage(row, observed),
             ongoing=row.ongoing if row else 0, scheduled=row.scheduled if row else 0, soon=row.soon if row else 0,
             due_24h=row.due_24h if row else 0, expired_72h=row.expired_72h if row else 0,
+            unrenewed_72h=row.unrenewed_72h if row else 0,
             next_end=s.instant(row.next_end) if row else None, busy=env.id in busy,
             supported=bool(key and (not device or s.device_supports(device, flash.COLLECT_TASK, key, env.container_code)))))
 
@@ -112,7 +116,9 @@ def query(db, actor, p):
     eligible = and_(state != "unknown", Activity.environment_id.not_in(busy), Activity.id.in_(candidates))
     if p.activity_ids is not None:
         listing = listing.where(Activity.id.in_(p.activity_ids))
-    if p.status == "expired" and not (p.start or p.end):
+    if p.status == "expired_unrenewed":
+        listing = listing.where(recent_expired, or_(Renewal.id.is_(None), Renewal.stage != "published"))
+    elif p.status == "expired" and not (p.start or p.end):
         listing = listing.where(recent_expired)
     elif p.status:
         listing = listing.where(soon if p.status == "soon" else state == p.status)
@@ -141,7 +147,7 @@ def query(db, actor, p):
         earliest = func.min(case((active, Activity.ends_at)))
         grouped = listing.with_only_columns(shop).group_by(shop)
         shop_order = (earliest.is_(None), earliest, func.min(Activity.ends_at))
-        if p.status == "expired" and p.order == "desc":
+        if p.status in ("expired", "expired_unrenewed") and p.order == "desc":
             shop_order = (func.max(Activity.ends_at).desc(),)
         matched = list(db.scalars(grouped.order_by(*shop_order, shop)))
         # 空店没有活动行。仅在未限制活动条件时补齐，并且搜索必须匹配店铺本身。

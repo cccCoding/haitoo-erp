@@ -103,6 +103,23 @@ class FlashSaleTests(MatrixTests):
         expired = self.dashboard(grouped=True, status='expired', order='desc')
         self.assertEqual(expired['total'], expired['shops'][0]['expired_72h'])
         self.assertEqual([a['external'] for a in expired['items']], ['latest', 'past'])
+        self.assertEqual(expired['shops'][0]['unrenewed_72h'], 2)
+        self.assertEqual(self.dashboard(status='expired_unrenewed')['total'], 2)
+        with self.sessions() as db:
+            for activity, stage in zip(expired['items'], ('published', 'failed')):
+                db.add(MatrixFlashRenewal(company_id=1, activity_id=activity['id'], item_id=item, stage=stage))
+            db.commit()
+        pending = self.dashboard(grouped=True, status='expired_unrenewed')
+        self.assertEqual([a['external'] for a in pending['items']], ['past'])
+        self.assertEqual(pending['total'], pending['shops'][0]['unrenewed_72h'])
+        with self.sessions() as db:
+            db.scalar(select(MatrixFlashRenewal).where(MatrixFlashRenewal.stage == 'failed')).stage = 'published'
+            db.commit()
+        empty = self.dashboard(grouped=True, status='expired_unrenewed', include_empty=True)
+        self.assertEqual((empty['total'], empty['matched_shops']), (0, []))
+        for filters in (dict(status='ongoing'), dict(shops_only=True), dict(renewal='published')):
+            shop = self.dashboard(**filters)['shops'][0]
+            self.assertEqual((shop['unrenewed_72h'], shop['expired_72h']), (0, 2))
 
     def test_dashboard_operation_history(self):
         sync, _ = self.readonly_sync()

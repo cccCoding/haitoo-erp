@@ -3,11 +3,13 @@ import {computed, onUnmounted, ref, shallowRef, watch} from 'vue'
 import axios, {type AxiosInstance} from 'axios'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import {financeRangePreset} from '../finance'
+import MatrixOpportunities from './MatrixOpportunities.vue'
+import MatrixAnalysisInfo from './MatrixAnalysisInfo.vue'
 import MatrixOrderChart from './MatrixOrderChart.vue'
 import MatrixSalesDialog from './MatrixSalesDialog.vue'
 import MatrixShopShare from './MatrixShopShare.vue'
 import {display, matrixRequestError, percent} from './matrix'
-import {analyzeOrders, type AnalysisData} from './order-analysis'
+import {analyzeOrders, shopPerformance, type ShopSort, type AnalysisData} from './order-analysis'
 
 const props = defineProps<{api:AxiosInstance; token:string}>()
 const emit = defineEmits<{unauthorized:[]}>()
@@ -65,6 +67,10 @@ watch(range, refresh, {deep:true, immediate:true})
 onUnmounted(() => controller?.abort())
 
 const report = computed(() => analyzeOrders(data.value, selected.value))
+const mode = ref<'products'|'templates'|'shops'>('products')
+const shopSearch = ref('')
+const shopSort = ref<ShopSort>('effective')
+const performanceRows = computed(()=>shopPerformance(report.value, shopSearch.value, shopSort.value))
 const shopShares = computed(() => report.value.rows.map(row => ({
   id:row.shop.id, name:row.shop.name, code:row.shop.code, value:row[trend.value],
 })))
@@ -90,7 +96,11 @@ const salesDetails = computed(() => {
 <template>
   <section class="analysis mx-panel" :aria-busy="loading">
     <div class="toolbar">
-      <div><h2>订单分析</h2><small>本机可见的马来西亚店铺 · UTC+8</small></div>
+      <div>
+        <div class="analysis-title">
+          <h2>订单分析</h2>
+        </div>
+      </div>
       <button class="shop-control" :disabled="loading || !data.shops.length" aria-haspopup="dialog" @click="openPicker">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11v10h16V11M3 9l2-6h14l2 6a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0ZM10 21v-6h4v6"/></svg>
         {{selected ? '已选 '+report.rows.length+' / '+data.shops.length+' 家' : '全部店铺（'+data.shops.length+'）'}}
@@ -123,10 +133,6 @@ const salesDetails = computed(() => {
       </div>
       <MatrixSalesDialog v-if="showDetails" label="筛选范围" :sales="salesDetails" @close="showDetails=false"
         :note="range.start+' 至 '+range.end+' · '+report.rows.length+' 家店铺'"/>
-      <p>有效订单和有效销量排除已取消、未付款订单。
-        <span v-if="incomplete" class="warn">{{incomplete}} 家店铺有未统计日期，汇总仅含已知数据。</span>
-        <span v-if="report.summary.missing_items" class="warn">{{report.summary.missing_items}} 单缺少商品明细，销量仅含已知件数。</span>
-      </p>
       <div class="charts">
         <div>
           <h3 aria-live="polite">每日趋势 · {{metrics[trend]}}</h3>
@@ -137,23 +143,51 @@ const salesDetails = computed(() => {
           <MatrixShopShare :key="trend" :shops="shopShares" :total="report.summary[trend]" :unit="isSales ? '件' : '单'"/>
         </div>
       </div>
-      <div class="heading"><h3>店铺表现</h3><small>按有效订单从高到低排列 · 共 {{report.rows.length}} 家</small></div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>店铺 / 环境编号</th><th title="本店有效订单 ÷ 所选店铺有效订单合计">有效订单贡献占比</th><th title="本店有效订单 ÷ 本店总订单">本店订单有效率</th><th v-for="label in metrics" :key="label">{{label}}</th><th>已统计天数</th></tr></thead>
-          <tbody>
-            <tr v-for="row in report.rows" :key="row.shop.id">
-              <td>{{row.shop.name}}<small>{{row.shop.code}}</small></td>
-              <td><div v-if="report.summary.effective && row.effective!==null" class="share">
-                <i><b :style="{width:percent(row.effective/report.summary.effective)}"/></i>{{percent(row.effective/report.summary.effective,1)}}
-              </div><template v-else>—</template></td>
-              <td>{{row.orders && row.effective!==null ? percent(row.effective/row.orders,1) : '—'}}</td>
-              <td v-for="(_,key) in metrics" :key="key">{{display(row[key])}}</td>
-              <td :class="{warn:row.known<days.length}">{{row.known}} / {{days.length}}<small v-if="row.missing_items">{{row.missing_items}} 单缺明细</small></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <MatrixOpportunities v-model:mode="mode" :api="api" :token="token" :ids="report.rows.map(row=>row.shop.id)"
+        :start="range.start" :end="range.end" @unauthorized="emit('unauthorized')">
+        <template #shop-tools>
+          <input v-model="shopSearch" class="shop-query" type="search" placeholder="搜索店铺、环境名称或编号" aria-label="搜索店铺表现"/>
+          <select v-model="shopSort" class="shop-sort" aria-label="店铺排序方式">
+            <option v-for="(label,key) in metrics" :key="key" :value="key">{{label}}优先</option>
+            <option value="rate">订单有效率优先</option>
+            <option value="share">贡献占比优先</option>
+          </select>
+        </template>
+        <template #shops>
+          <div class="shop-meta">
+            <small>显示 {{performanceRows.length}} / {{report.rows.length}} 家</small>
+            <MatrixAnalysisInfo label="统计说明">
+              <p>每日趋势按有效订单统计，灰色短线表示未统计。</p>
+              <p>贡献占比按全部已选店铺计算，搜索不改变占比。</p>
+            </MatrixAnalysisInfo>
+          </div>
+          <div v-if="performanceRows.length" class="scroll">
+            <table>
+              <thead><tr><th>店铺 / 环境编号</th><th>每日趋势</th><th title="本店有效订单 ÷ 所选店铺有效订单合计">有效订单贡献占比</th><th title="本店有效订单 ÷ 本店总订单">本店订单有效率</th><th v-for="label in metrics" :key="label">{{label}}</th><th>已统计天数</th></tr></thead>
+              <tbody>
+                <tr v-for="row in performanceRows" :key="row.shop.id">
+                  <td>{{row.shop.name}}<small>{{row.shop.code}}</small></td>
+                  <td>
+                    <div class="shop-trend" :aria-label="row.shop.name+'每日有效订单'">
+                      <span v-for="(count,index) in row.counts" :key="index"
+                        :title="data.dates[index]+' · '+(count===null?'未统计':count+' 单')"
+                        :class="{unknown:count===null,zero:count===0}"
+                        :style="{height:count ? Math.max(2,28*count/row.peak)+'px' : '2px'}"/>
+                    </div>
+                  </td>
+                  <td><div v-if="row.share!==null" class="share">
+                    <i><b :style="{width:percent(row.share)}"/></i>{{percent(row.share,1)}}
+                  </div><template v-else>—</template></td>
+                  <td>{{percent(row.rate,1)}}</td>
+                  <td v-for="(_,key) in metrics" :key="key">{{display(row[key])}}</td>
+                  <td :class="{warn:row.known<days.length}">{{row.known}} / {{days.length}}<small v-if="row.missing_items">{{row.missing_items}} 单缺明细</small></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else>没有匹配的店铺，请调整搜索条件。</p>
+        </template>
+      </MatrixOpportunities>
     </template>
     <dialog ref="picker" aria-label="选择店铺">
       <h3>选择店铺</h3>
@@ -178,8 +212,10 @@ const salesDetails = computed(() => {
 
 <style scoped>
 .analysis{container-type:inline-size;padding:18px 20px;color:var(--erp-text);font-size:13px;font-variant-numeric:tabular-nums}
-.toolbar,.heading,.actions,footer,.switch,.share{display:flex;align-items:center;gap:10px}
+.toolbar,.actions,footer,.switch,.share{display:flex;align-items:center;gap:10px}
 .toolbar,.actions{flex-wrap:wrap}
+.analysis-title,.shop-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.shop-meta{justify-content:space-between;margin:8px 0}
 .toolbar>div:first-child{margin-right:auto}
 h2,h3,p{margin:0}
 h2{font-size:16px}
@@ -219,7 +255,6 @@ p{margin:12px 0}
 .stats .trend-toggle{display:block;width:100%;height:100%;min-width:0;padding:15px 18px;text-align:left;white-space:normal;color:var(--erp-text);border:1px solid var(--erp-border);border-radius:9px}
 .stats button[aria-pressed=true],.stats button[aria-pressed=true]:hover:enabled{background:var(--erp-primary-soft);border-color:var(--erp-primary-border);color:var(--erp-primary)}
 strong{display:block;font-size:25px;margin-top:6px;overflow-wrap:anywhere}
-.heading{margin:16px 0 10px;padding-top:16px;border-top:1px solid var(--erp-border)}
 .charts{display:grid;grid-template-columns:minmax(0,1fr) clamp(400px,34%,510px);gap:20px;margin-top:16px;padding-top:16px;border-top:1px solid var(--erp-border)}
 .charts h3{margin-bottom:10px}
 .charts>div+div{border-left:1px solid var(--erp-border);padding-left:20px}
@@ -228,6 +263,13 @@ strong{display:block;font-size:25px;margin-top:6px;overflow-wrap:anywhere}
   .charts>div+div{border-left:0;padding-left:0;border-top:1px solid var(--erp-border);padding-top:16px}
 }
 .stats button[aria-pressed=true] span{color:var(--erp-primary);font-weight:600}
+.shop-query,.shop-sort{height:34px;margin:0;min-width:0;padding:6px 10px;border:1px solid var(--erp-control-border);border-radius:7px;background:var(--erp-surface);color:var(--erp-text);font:inherit;font-size:12px}
+.shop-query{flex:0 1 220px}
+.shop-sort{width:152px}
+.shop-trend{display:flex;align-items:flex-end;justify-content:space-around;width:90px;height:30px;margin-left:auto;background:var(--erp-surface-subtle)}
+.shop-trend span{flex:1;max-width:8px;min-width:0;background:var(--erp-primary)}
+.shop-trend .unknown{background:var(--erp-control-border)}
+.shop-trend .zero{background:var(--erp-primary-soft)}
 .scroll{max-height:480px;overflow:auto}
 .analysis table{width:100%;border-collapse:collapse}
 .analysis :is(th,td){padding:11px 14px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--erp-border);font-size:12px}

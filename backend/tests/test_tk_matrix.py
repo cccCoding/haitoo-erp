@@ -587,6 +587,75 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                 cursor = end + timedelta(days=1)
             self.assertEqual(cursor, today + timedelta(days=1))
 
+    def test_opportunities_match_skus_deduplicate_and_filter_shops(self):
+        run, _ = self.make_run()
+        item, creds = self.claim(run)
+        shop = self.bind(item, creds)
+        package = self.analysis_package()
+        for i, product in enumerate(package['products']):
+            for j, sku in enumerate(product['skus']):
+                sku['external_id'] = str(10000 + 10*i + j)
+        self.assertEqual(self.upload(item, creds, package)[1].status_code, 200)
+        other = self.sync(2, [{'container_code':'second', 'name':'第二店','site':'MY'}])[0]
+        with self.sessions() as db:
+            db.get(MatrixEnvironment, other).shop_id = shop
+            db.commit()
+        for identity in (self.env, other):
+            base = f'/hub-v5/environments/{identity}'
+            self.add_shop_product_template(base, name='S0')
+            data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status,SKU ID\n'
+                    '99,18/11/2026 12:00:00,S0-S,1,已完成,10000\n'
+                    '100,25/11/2026 12:00:00,S0-S,2,已完成,10000\n'
+                    '100,25/11/2026 12:00:00,S0-M,1,已完成,10001\n'
+                    '101,26/11/2026 12:00:00,S0-M,4,已取消,10001\n'
+                    '102,26/11/2026 12:00:00,S0-M,4,未付款,10001\n')
+            self.assertEqual(self.request('POST', base+'/orders/import',files={'file':('data.csv',data.encode())}).status_code,200)
+        path = '/hub-v5/orders/opportunities'
+        params = dict(start='2026-11-25',end='2026-12-01')
+        def get(ids):
+            return self.request('POST',path,params=params,json=ids)
+        self.assertEqual(get([]).status_code,422)
+        self.assertEqual(get([self.env,999999]).status_code,404)
+        one = get([self.env]).json()['products'][0]
+        self.assertEqual((one['orders'],one['sales'],one['previous'],one['first']),(1,3,1,'2026-11-18'))
+        result = get([self.env,other]).json()
+        self.assertEqual(len(result['products']),1)
+        row = result['products'][0]
+        self.assertEqual((row['orders'],row['sales'],row['listed'],len(row['skus']),len(row['history'])),(2,6,2,4,2))
+        template = next(t for t in result['templates'] if t['name']=='S0')
+        self.assertEqual((template['orders'],template['sales'],template['active_sold']),(2,6,2))
+        local = self.client.post(path, params=params, json=[self.env,other], headers={
+            'Authorization':f'Bearer {self.tokens[1]}','X-Matrix-Install-UUID':str(UUID(int=1))})
+        self.assertEqual(local.status_code,404)
+
+    def test_opportunities_completed_days_and_partial_imports(self):
+        base = f'/hub-v5/environments/{self.env}'
+        data = 'Order ID,Created Time,Seller SKU,Quantity,Order Status\n'
+        for number, (day, code) in enumerate([(11,'A'),(12,'B'),(11,'E'),(12,'F')]*5 + [(11,'F')] + [(12,'A')]*4 + [(13,'C')]*8
+                                             + [(12,'D'),(13,'D'),(13,'D')], 1):
+            data += f'{number},{day}/11/2026 12:00:00,{code},1,已完成\n'
+        self.assertEqual(self.request('POST', base+'/orders/import',files={'file':('data.csv',data.encode())}).status_code,200)
+        def get(start):
+            result = self.request('POST','/hub-v5/orders/opportunities',json=[self.env],
+                                  params=dict(start=start,end='2026-11-13')).json()
+            return {row['name']:row for row in result['products']}
+        with patch.object(s,'utcnow',return_value=datetime(2026,11,13,3)):
+            rows = get('2026-11-12')
+            self.assertIn('潜力款',rows['D']['tags'])
+            self.assertNotIn('潜力款',rows['C']['tags'])
+            self.assertFalse(rows['A']['listings'])
+            self.assertNotIn('订单下滑',rows['B']['tags'])
+            shops = {self.env:dict(id=self.env,name='店',code='demo',shop_id=None,covered_through='2026-11-13',daily={})}
+            with patch('app.hub_v5.orders.analysis_shops',return_value=shops):
+                rows = get('2026-11-13')
+            self.assertEqual((rows['C']['orders'],rows['C']['recent']),(8,0))
+            self.assertNotIn('快速起量',rows['C']['tags'])
+            self.assertEqual(rows['B']['orders'],0)
+            self.assertNotIn('订单下滑',rows['B']['tags'])
+            self.assertIn('订单下滑',rows['E']['tags'])
+            self.assertIn('快速起量',rows['F']['tags'])
+            self.assertEqual((rows['A']['baseline'],rows['A']['recent']),(5,4))
+
     def test_matrix_order_analysis(self):
         other = self.sync(2, [{'container_code':'second','name':'第二店','site':'MY'}])[0]
         data = ('Order ID,Created Time,Seller SKU,Quantity,Order Status\n'

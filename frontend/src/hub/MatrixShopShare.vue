@@ -2,8 +2,8 @@
 import {computed, ref} from 'vue'
 import {display, percent} from './matrix'
 
-type Shop = {id:number; name:string; code:string; value:number|null}
-const props = defineProps<{shops:Shop[]; total:number|null; unit:'单'|'件'}>()
+type Shop = {id:number; name:string; code?:string; value:number|null; colorIndex?:number}
+const props = defineProps<{shops:Shop[]; total:number|null; unit:'单'|'件'; legendLabel?:string}>()
 const palette = ['#2456e8','#0eae98','#f5a524','#8961df','#ed7080','#38a5dc','#86b641','#db6e35']
 const hovered = ref<number|null>(null)
 const slices = computed(() => {
@@ -11,7 +11,8 @@ const slices = computed(() => {
   return [...props.shops].sort((a,b) => (b.value ?? -1) - (a.value ?? -1)).map((shop,index) => {
     const ratio = props.total && shop.value !== null ? shop.value / props.total : null
     const size = (ratio ?? 0) * 100
-    const color = size ? palette[index] ?? `hsl(${index*137.5%360} 60% 48%)` : 'var(--erp-border)'
+    const colorIndex = shop.colorIndex ?? index
+    const color = size ? palette[colorIndex] ?? `hsl(${colorIndex*137.5%360} 60% 48%)` : 'var(--erp-border)'
     const start = offset
     offset += size
     return {...shop, start, size, color, share: size > 0 && size < 0.05 ? '<0.1%' : percent(ratio,1)}
@@ -40,9 +41,9 @@ const active = computed(() => slices.value.find(slice => slice.id === hovered.va
         <span v-if="active">{{active.share}}</span>
       </div>
     </div>
-    <ul aria-label="各店铺数量与占比" @pointerleave="hovered=null">
+    <ul :aria-label="legendLabel ?? '各店铺数量与占比'" @pointerleave="hovered=null">
       <li v-for="slice in slices" :key="slice.id" :class="{highlight:active?.id===slice.id}"
-        :title="slice.name+' · '+slice.code" @pointerenter="hovered=slice.id" @pointerdown="hovered=slice.id">
+        :title="slice.code ? slice.name+' · '+slice.code : slice.name" @pointerenter="hovered=slice.id" @pointerdown="hovered=slice.id">
         <i :style="{background:slice.color}"></i>
         <span>{{slice.name}}</span>
         <span>{{slice.value===null ? '未统计' : display(slice.value)+' '+unit}}</span>

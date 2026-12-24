@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {computed, onUnmounted, ref, watch} from 'vue'
 import axios, {type AxiosInstance} from 'axios'
+import MatrixOpportunities from './MatrixOpportunities.vue'
+import MatrixAnalysisInfo from './MatrixAnalysisInfo.vue'
 import MatrixOrderChart from './MatrixOrderChart.vue'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
 import MatrixSalesDialog from './MatrixSalesDialog.vue'
@@ -99,10 +101,14 @@ onUnmounted(() => trendRequest?.abort())
     <div class="trend-date">
       <FinanceDateRangePicker v-model:start="start" v-model:end="end" :required="false" :clearable="false" :teleport-to="'#'+dateLayer"/>
     </div>
+    <MatrixAnalysisInfo v-if="!loading && !error && selectedSummary && (selectedSummary.orders.missing_days || selectedSummary.sales.missing_days)"
+      warning label="数据不完整" :hint="'订单已统计 '+knownDays.length+' / '+days.length+' 天，销量仅含已知件数'">
+      <p v-if="selectedSummary.orders.missing_days">{{selectedSummary.orders.missing_days}} 天缺少订单数据。</p>
+      <p v-if="selectedSummary.sales.missing_days">{{selectedSummary.sales.missing_days}} 天销量数据不完整，仅汇总已知件数。</p>
+    </MatrixAnalysisInfo>
   </div>
   <div :id="dateLayer"></div>
   <section v-if="cards.length" class="trend-overview" aria-label="订单与销量概览">
-    <p class="trend-rule">有效统计排除已取消和未付款的订单。销量按商品件数统计。</p>
     <div v-for="metric in summaryMetrics" :key="metric.key" class="trend-metric-group">
       <h3>{{metric.title}}</h3>
       <div class="trend-stats">
@@ -130,6 +136,8 @@ onUnmounted(() => trendRequest?.abort())
       <MatrixOrderChart :days="days"/>
     </template>
   </section>
+  <MatrixOpportunities v-if="active && daily && !error" :api="api" :token="token" :ids="[environmentId]"
+    :start="start" :end="end" :revision="ordersRevision" @unauthorized="emit('unauthorized')"/>
   <MatrixSalesDialog v-if="active && details" :label="details.label" :note="details.note" :sales="details.sales" @close="closeDetails"/>
 </template>
 
@@ -140,7 +148,8 @@ onUnmounted(() => trendRequest?.abort())
 .trend-date :deep(.finance-range-trigger){min-height:38px;padding:6px 12px;border-radius:6px;font-size:12px}
 .order-trend{margin:0 0 16px;padding:14px 16px 10px;border:1px solid var(--erp-border);border-radius:10px;background:var(--erp-surface)}
 .trend-header h3{margin:0;color:var(--erp-text);font-size:14px}
-.trend-header p{margin:4px 0 0;color:var(--erp-muted);font-size:12px}
+.trend-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.trend-header p{margin:0;color:var(--erp-muted);font-size:12px}
 .trend-periods{display:inline-flex;flex:none;gap:3px;padding:3px;border:1px solid var(--erp-border);border-radius:999px;background:var(--erp-surface-subtle)}
 .trend-periods .trend-period{
   min-width:70px;min-height:30px;padding:4px 10px;border:1px solid transparent;border-radius:999px;
@@ -153,7 +162,6 @@ onUnmounted(() => trendRequest?.abort())
 }
 .trend-periods .trend-period:focus-visible{outline:2px solid var(--erp-primary);outline-offset:2px}
 .trend-overview{display:grid;gap:12px;margin:0 0 16px}
-.trend-rule{margin:0;color:var(--erp-muted);font-size:12px;line-height:1.55}
 .trend-metric-group h3{margin:0 0 7px;color:var(--erp-text);font-size:14px}
 .trend-stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
 .trend-metric-card{display:flex;flex-direction:column;align-items:stretch;min-width:0;min-height:106px;padding:12px;border:1px solid var(--erp-border);border-radius:9px;background:var(--erp-surface-subtle)}

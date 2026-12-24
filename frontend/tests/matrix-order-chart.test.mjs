@@ -39,7 +39,7 @@ test('店铺占比按当前数量排序，区分零值、缺失和单店全占�
   }
 })
 
-test('店铺详情和订单分析的销量弹窗分别计算两列占比，合计为零时显示横线', async () => {
+test('店铺详情和订单分析的销量弹窗默认只展示有效销量环形图，合计为零时显示横线', async () => {
   const server = await createServer({server:{middlewareMode:true,hmr:false},appType:'custom'})
   try {
     const {default:Dialog} = await server.ssrLoadModule('/src/hub/MatrixSalesDialog.vue')
@@ -52,13 +52,21 @@ test('店铺详情和订单分析的销量弹窗分别计算两列占比，合�
       await renderToString(h(Dialog,{label,note:'今天',sales:{
         effective:String(effective),total:'8',missing:'',templates,
       }}),ctx)
-      return [...ctx.teleports.body.matchAll(/<(?:th|td)\b[^>]*>([^<]+)</g)].map(match=>match[1].trim())
+      return ctx.teleports.body
     }
-    const headers = ['产品模板','有效销量（件）/占比','总销量（件）/占比']
-    assert.deepEqual(await render('筛选范围',2),[...headers,
-      'M05L','2（100.0%）','3（37.5%）','未归类','0（0.0%）','5（62.5%）','合计','2（100.0%）','8（100.0%）'])
-    assert.deepEqual(await render('历史',0),[...headers,
-      'M05L','0（—）','3（37.5%）','未归类','0（—）','5（62.5%）','合计','0（—）','8（100.0%）'])
+    for (const label of ['筛选范围','所选范围','今日','昨日','近 7 天','近 30 天','历史']) {
+      const html = await render(label,2)
+      assert.equal(html.match(/<svg/g).length,1)
+      assert.doesNotMatch(html,/<table|NaN|Infinity/)
+      assert.match(html,/aria-pressed="true"[^>]*>有效销量/)
+      assert.match(html,/aria-pressed="false"[^>]*>总销量/)
+      assert.match(html,/M05L · 2 件 · 100.0%/)
+      assert.match(html,/未归类.*0 件.*0.0%/s)
+      assert.doesNotMatch(html,/62.5%|37.5%/)
+    }
+    const empty = await render('历史',0)
+    assert.match(empty,/暂无占比/)
+    assert.doesNotMatch(empty,/NaN|Infinity|0.0%/)
   } finally {
     await server.close()
   }
