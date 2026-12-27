@@ -966,6 +966,12 @@ def flash_scan(identity:int,payload:FlashScan,agent=Depends(agent_auth),db=Depen
     return flash_sales.scan(db,agent,identity,payload)
 
 
+@router.post("/agent/items/{identity}/flash-sales/refresh")
+def flash_refresh(identity:int,payload:FlashScan,agent=Depends(agent_auth),db=Depends(get_db)):
+    from . import flash_sales
+    return flash_sales.scan(db,agent,identity,payload,refresh_only=True)
+
+
 @router.post("/agent/items/{identity}/flash-sales/{renewal_id}/step")
 def flash_step(identity:int,renewal_id:int,payload:FlashStep,agent=Depends(agent_auth),db=Depends(get_db)):
     from . import flash_sales

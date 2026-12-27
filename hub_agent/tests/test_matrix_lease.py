@@ -29,6 +29,23 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.enabled = True
         self.runtime.run_attention = AsyncMock(return_value=False)
 
+    async def test_refresh_after_renewal(self):
+        self.runtime.progress = AsyncMock()
+        self.runtime.check_stop = AsyncMock()
+        ui = SimpleNamespace(scan=AsyncMock(return_value=[{'external_id':'new'}]))
+        rpc = AsyncMock()
+        await self.runtime.refresh_after_renewal(ui, rpc)
+        ui.scan.assert_awaited_once_with()
+        rpc.assert_awaited_once_with('refresh', {'complete':True,'scope':'all','activities':ui.scan.return_value})
+        rpc.reset_mock()
+        ui.scan.side_effect = RuntimeError('分页不完整')
+        await self.runtime.refresh_after_renewal(ui, rpc)
+        rpc.assert_not_awaited()
+        self.assertIn('手动同步', self.runtime.progress.await_args.args[1])
+        ui.scan.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.runtime.refresh_after_renewal(ui, rpc)
+
     async def test_retry_blocks_business_until_renewed_then_stops_after_report(self):
         runtime = self.runtime
         self.client.post.side_effect = [self.claim, httpx.ReadTimeout('timeout'), ERPRequestError(503, 'busy'),

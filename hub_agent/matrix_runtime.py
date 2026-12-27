@@ -539,6 +539,20 @@ class MatrixRuntime:
             logger.warning('矩阵领取暂不可用：%s',detail)
             return False
 
+    async def refresh_after_renewal(self, ui, rpc):
+        try:
+            await self.progress('flash_scan', '续期已完成，正在同步全店秒杀活动')
+            ui.sync_only = True
+            activities = await ui.scan()
+            await rpc('refresh', {'complete':True, 'scope':'all', 'activities':activities})
+        except Exception as exc:
+            await self.check_stop()
+            logger.warning('续期后同步活动失败：%s', execution_error(exc))
+            try:
+                await self.progress('flash_scan', '续期结果已保存，全店活动同步未确认，请稍后手动同步活动')
+            except Exception as error:
+                logger.warning('同步提示上报失败：%s', execution_error(error))
+
     async def prepare_flash_page(self, page, login_session, flash_task, builtin, *, shop_type='cross_border'):
         ui = flash_sales.MerchantFlashPage(page, self.check_stop, self.progress, shop_type=shop_type,
                                           sync_only=flash_task == flash_sales.COLLECT_TASK, login_session=login_session)
@@ -781,6 +795,8 @@ class MatrixRuntime:
                             message = '秒杀续期存在待核对活动，请查看活动明细' if flash_task == flash_sales.TASK else '秒杀活动同步缺少完成回执'
                             raise RuntimeError(message)
                         flash_completed = True
+                        if flash_task == flash_sales.TASK:
+                            await self.refresh_after_renewal(flash_ui, flash_rpc)
                     if not selected_steps and 'shop.collect' in tasks and item.get('collection_status') != 'committed':
                         if listing_pending or flash_task:
                             await tiktok.open_environment(page,site,self.check_stop,self.progress,login_session=login_session,**profile_args)

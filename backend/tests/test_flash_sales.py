@@ -313,6 +313,23 @@ class FlashSaleTests(MatrixTests):
         invalid=self.request('POST','/hub-v5/plans',json={'name':'非法间隔','operation_id':op['id'],'agent_id':1,'environment_ids':[self.env],'schedule_mode':'interval'})
         self.assertEqual(invalid.status_code,422)
 
+    def test_refresh_after_renewal_only_updates_snapshot(self):
+        _,item,creds=self.flash_run()
+        base=f'/agent/items/{item}/flash-sales'
+        payload={**creds,'complete':True,'activities':[self.observation('other')]}
+        self.scan_flash(item,creds,[self.observation('gone',100)])
+        self.assertEqual(self.ar('POST',base+'/refresh',json=payload).status_code,409)
+        summary=self.ar('POST',base+'/complete',json=creds).json()
+        self.assertTrue(summary['complete'])
+        self.assertEqual(self.ar('POST',base+'/refresh',json={**payload,'scope':'ongoing'}).status_code,422)
+        response=self.ar('POST',base+'/refresh',json=payload)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual([a['external'] for a in self.dashboard()['items']],['other'])
+        with self.sessions() as db:
+            self.assertEqual(db.get(MatrixItem,item).result['flash_sale'],summary)
+            self.assertIsNone(db.scalar(select(MatrixFlashRenewal)))
+            self.assertEqual(db.scalar(select(MatrixFlashSnapshot)).activity_count,1)
+
     def test_publish_intents_and_confirmed_window(self):
         run,item,creds=self.flash_run()
         record=self.scan_flash(item,creds,[self.observation()])[0];rid=record['id']
@@ -328,6 +345,10 @@ class FlashSaleTests(MatrixTests):
         response=self.step_flash(item,creds,rid,'published',evidence='平台ID及起止时间已核对',**valid)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(self.step_flash(item,creds,rid,'published',evidence='平台ID及起止时间已核对',**valid).status_code,200)
+        base=f'/agent/items/{item}/flash-sales'
+        self.assertEqual(self.ar('POST',base+'/complete',json=creds).status_code,200)
+        stale=self.ar('POST',base+'/refresh',json={**creds,'complete':True,'activities':[]})
+        self.assertEqual(stale.status_code,409)
         result=self.finish_flash(item,creds);self.assertEqual(result.status_code,200,result.text)
         self.assertEqual(result.json()['status'],'succeeded')
         path=f"/hub-v5/runs/{run['id']}"

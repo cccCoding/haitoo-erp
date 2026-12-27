@@ -793,7 +793,8 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                     events, report = await self.run_flash_task([task], shop_type=shop_type, config=config)
                     binding = ['seller:700', 'bind:700'] if shop_type == 'local' else ['bind:environment']
                     lookup = 'lookup:700' if manual else 'scan:all' if task == flash_sales.COLLECT_TASK else 'scan:ongoing'
-                    self.assertEqual(events, ['activity', *binding, lookup, 'scan', 'complete'])
+                    refresh = ['scan:all', 'refresh'] if task == flash_sales.TASK else []
+                    self.assertEqual(events, ['activity', *binding, lookup, 'scan', 'complete', *refresh])
                     self.assertEqual(report['status'], 'succeeded')
 
     async def test_flash_then_collection_skips_confirmed_listing_and_keeps_completed_renewal(self):
@@ -802,7 +803,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
         for tasks in ([flash_sales.TASK, 'shop.collect'], ['listing.catalog', flash_sales.TASK, 'shop.collect']):
             with self.subTest(tasks=tasks):
                 events, report = await self.run_flash_task(tasks, submission='confirmed', product_failure=True)
-                self.assertEqual(events, ['activity', 'bind:environment', 'scan:ongoing', 'scan', 'complete', 'products'])
+                self.assertEqual(events, ['activity', 'bind:environment', 'scan:ongoing', 'scan', 'complete', 'scan:all', 'refresh', 'products'])
                 self.assertEqual(report['status'], 'partial_success')
 
     async def test_flash_local_binding_rejects_a_different_store_before_scan(self):
@@ -824,7 +825,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             return await rpc('complete', {})
 
         events, report = await self.run_flash_task([flash_sales.TASK], config={'threshold_hours': 12}, plugin=plugin)
-        self.assertEqual(events, ['plugin:activity', 'bind:environment', 'complete'])
+        self.assertEqual(events, ['plugin:activity', 'bind:environment', 'complete', 'activity', 'scan:all', 'refresh'])
         self.assertEqual(report['status'], 'succeeded')
 
     async def run_flash_task(self, tasks, *, shop_type='cross_border', config=None, submission='not_started',
@@ -842,7 +843,7 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 if reject_binding:
                     raise RuntimeError('本土店与历史绑定不一致')
                 return {'identity': {'environment_id': 7}}
-            if suffix in {'scan', 'complete'}:
+            if suffix in {'scan', 'complete', 'refresh'}:
                 events.append(suffix)
                 return {'renewals': []} if suffix == 'scan' else {'complete': True}
             self.assertEqual(suffix, 'report')
@@ -866,8 +867,10 @@ class EnvironmentExecutionTests(unittest.IsolatedAsyncioTestCase):
             return params['seller_id']
 
         async def scan(ui, scope='all'):
+            if ui.api_params is None:
+                await ui.init_api()
             self.assertIsNotNone(ui.api_params)
-            self.assertEqual(ui.sync_only, flash_sales.COLLECT_TASK in tasks)
+            self.assertEqual(ui.sync_only, flash_sales.COLLECT_TASK in tasks or 'complete' in events)
             events.append('scan:' + scope)
             return []
 

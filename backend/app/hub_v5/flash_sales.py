@@ -273,7 +273,7 @@ def eligible(activity, config, now):
     return activity.status=="ongoing" and now < activity.ends_at <= now+timedelta(hours=config.get("flash_sale", {}).get("threshold_hours",24))
 
 
-def scan(db, agent, item_id, payload):
+def scan(db, agent, item_id, payload, *, refresh_only=False):
     item, attempt, run = checked(db, agent, item_id, payload, writing=True)
     now = s.utcnow()
     records, blocked, skipped, reviews = [], [], [], []
@@ -282,6 +282,15 @@ def scan(db, agent, item_id, payload):
     manual_review=bool(run.frozen['config'].get('manual_flash_recheck'))
     shop_type = s.frozen_target(run, item).get('shop_type', 'cross_border')
     scope = (Activity.company_id==agent.company_id, Activity.environment_id==item.environment_id, Activity.shop_type==shop_type)
+    if refresh_only:
+        if read_only or not item.result.get('flash_sale', {}).get('complete'):
+            s.fail('仅允许已完成续期的任务刷新活动')
+        if payload.scope != 'all':
+            s.fail('续期后同步必须提交完整快照', 422)
+        # 平台列表可能落后于发布回执，不能把刚核验的新活动标为消失。
+        published = {r.new_activity_id for r in rows(db, item.id) if r.stage == 'published' and r.new_activity_id}
+        if not published.issubset({a.external_id for a in payload.activities}):
+            s.fail('平台列表尚未返回全部新活动，请稍后同步')
     if read_only and payload.scope!='all':s.fail('独立活动同步必须提交完整快照',422)
     if payload.scope=='ongoing' and (selected is not None or any(a.status!='ongoing' for a in payload.activities)):
         s.fail('进行中查询与运行范围不符',422)
@@ -305,6 +314,8 @@ def scan(db, agent, item_id, payload):
         if observed.starts_at is not None:activity.starts_at=utc(observed.starts_at)
         activity.name, activity.status, activity.ends_at = observed.name, observed.status, utc(observed.ends_at)
         activity.observed_at, activity.source_item_id = now, item.id
+        if refresh_only:
+            continue
         db.flush()
         renewal = db.scalar(select(Renewal).where(Renewal.activity_id==activity.id))
         if manual_review and renewal and renewal.item_id!=item.id and activity.id in selected:
@@ -340,15 +351,21 @@ def scan(db, agent, item_id, payload):
                 blocked.append({'activity_id':activity.id,'external_id':activity.external_id,'name':activity.name,'renewal_id':renewal.id,
                     'run_id':old_item.run_id,'stage':renewal.stage,'reason':reason})
                 s.event(db,item,'flash.blocked',{'stage':'flash_attention','renewal_id':renewal.id,'message':reason})
-    # 重试不能丢掉旧记录；失联前的意图仍需只读核对。
-    for renewal in rows(db,item.id):
-        if renewal not in records: records.append(renewal)
     if payload.scope=='all':
         snapshot=db.scalar(select(Snapshot).where(Snapshot.company_id==agent.company_id,Snapshot.environment_id==item.environment_id,Snapshot.shop_type==shop_type))
         if not snapshot:
             snapshot=Snapshot(company_id=agent.company_id,environment_id=item.environment_id,shop_type=shop_type)
             db.add(snapshot)
         snapshot.observed_at,snapshot.source_item_id,snapshot.activity_count=now,item.id,len(payload.activities)
+        if refresh_only:
+            db.flush()
+            reconcile_manual_links(db, item, payload.activities)
+            s.event(db,item,"flash.refresh",{"stage":"flash_scan","message":f"续期后已同步全店秒杀活动 {len(payload.activities)} 个"})
+            db.commit()
+            return {"activity_count":len(payload.activities)}
+    # 重试不能丢掉旧记录；失联前的意图仍需只读核对。
+    for renewal in rows(db,item.id):
+        if renewal not in records: records.append(renewal)
     ids = [r.id for r in records]
     if selected is not None:
         observed={a.external_id for a in payload.activities}
