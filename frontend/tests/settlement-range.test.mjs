@@ -23,3 +23,20 @@ test('settlement range is exclusive, defaults to 90 days and shows batch count',
     await server.close()
   }
 })
+
+test('广告周期默认近30天，可独立选择五档周期', async()=>{
+  const server = await createServer({server:{middlewareMode:true,hmr:{server:createHttpServer()}},appType:'custom'})
+  try {
+    const {default:Picker} = await server.ssrLoadModule('/src/hub/AdRangePicker.vue')
+    for (const modelValue of [undefined,7,30,90,180,365]) {
+      const html = await renderToString(h(Picker,{modelValue}))
+      const radios = html.match(/<input[^>]+type="radio"[^>]*>/g)
+      assert.equal(radios.length,5)
+      const checked = radios.filter(input=>input.includes('checked'))
+      assert.equal(checked.length,1)
+      assert.ok(checked[0].includes('value="'+(modelValue??30)+'"'))
+    }
+  } finally {
+    await server.close()
+  }
+})

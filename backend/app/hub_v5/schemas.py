@@ -12,8 +12,8 @@ SETTLEMENT_TASK = "shop.settlements.collect"
 ORDERS_TASK = "shop.orders.collect"
 REPORTS_TASK = "shop.reports.collect"
 COLLECTION_REPORTS_CAPABILITY = "shop.collect.reports"
-CollectionStep = Literal["orders", "products", "product_list", "analysis", "settlements"]
-CollectionSelection = Annotated[list[CollectionStep], Field(min_length=1, max_length=4)]
+CollectionStep = Literal["orders", "products", "product_list", "analysis", "settlements", "ads"]
+CollectionSelection = Annotated[list[CollectionStep], Field(min_length=1, max_length=5)]
 
 
 class Input(BaseModel):
@@ -115,6 +115,7 @@ class OperationInput(Input):
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
     collection_steps: CollectionSelection | None = None
     settlement_range: SettlementRange | None = None
+    ad_range: Literal[7, 30, 90, 180, 365] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
 
     @field_validator("tasks")
@@ -226,6 +227,7 @@ class ManualPreviewInput(PreviewInput):
     flash_sale: FlashRenewalConfig = Field(default_factory=FlashRenewalConfig)
     collection_steps: CollectionSelection | None = None
     settlement_range: SettlementRange | None = None
+    ad_range: Literal[7, 30, 90, 180, 365] | None = None
 
     @field_validator("tasks", "environment_ids")
     @classmethod

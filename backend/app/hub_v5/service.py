@@ -27,8 +27,8 @@ TASK_LABELS = {
     ORDERS_TASK: "同步订单",
     REPORTS_TASK: "同步订单和结算单",
 }
-COLLECTION_TASKS = {"orders": ORDERS_TASK, "products": "shop.collect", "product_list": "shop.collect", "analysis": "shop.collect", "settlements": SETTLEMENT_TASK}
-COLLECTION_LABELS = {"orders": "订单", "products": "商品", "product_list": "商品列表", "analysis": "商品分析", "settlements": "结算单"}
+COLLECTION_TASKS = {"ads": "shop.collect", "orders": ORDERS_TASK, "products": "shop.collect", "product_list": "shop.collect", "analysis": "shop.collect", "settlements": SETTLEMENT_TASK}
+COLLECTION_LABELS = {"ads": "广告数据", "orders": "订单", "products": "商品", "product_list": "商品列表", "analysis": "商品分析", "settlements": "结算单"}
 MARKETS = {"MY", "ID"}
 SHOP_TYPES = {"cross_border": "跨境店", "local": "本土店"}
 PROFILE_KEYS = {("MY", "cross_border"): "MY", ("MY", "local"): "MY:local"}
@@ -57,6 +57,8 @@ def execution_tasks(config, steps=None):
 
 
 def collection_steps_supported(device, steps, key, container_code):
+    if "ads" in steps and not device.update_state.get("ad_overview"):
+        return False
     if {"product_list", "analysis"}.intersection(steps) and not device.update_state.get("split_products"):
         return False
     return device.update_state.get("collection_steps") and all(
@@ -392,6 +394,10 @@ def validate_operation(db, actor, config, *, require_strategy=True):
 
 def configure_settlement_range(config, selected, operation=None):
     steps = config.get("collection_steps")
+    if "ads" in (steps or []):
+        config.setdefault("ad_range", operation.config.get("ad_range", 30) if operation else 30)
+    elif "ad_range" in config:
+        fail("仅广告采集可指定广告周期", 422)
     enabled = ("shop.collect" in config["tasks"] and (steps is None or "settlements" in steps)
                and not config.get("products_only"))
     if enabled or SETTLEMENT_TASK in config["tasks"] or REPORTS_TASK in config["tasks"]:
@@ -597,7 +603,7 @@ def preview(db, actor, plan_id, payload, operation_id=None, manual_config=None, 
             "selected_titles": [row["title"] for row in value["title_selection"].get("titles", [])]}
             for key, value in strategies.items()}, "tasks": config["tasks"],
         "flash_sale": config.get("flash_sale", {"threshold_hours":24}), "agent_id": agent_id,
-        "collection_steps": config.get("collection_steps")}
+        "ad_range": config.get("ad_range"), "collection_steps": config.get("collection_steps")}
 
 
 def create_run(db, actor, plan_id, payload, key, operation_id=None, commit=True, request_context=None):
@@ -649,6 +655,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
     guard(db, actor.company_id); enabled(db, actor.company_id)
     config = {"tasks": payload.tasks, "strategies": payload.strategies if "listing.catalog" in payload.tasks else {}, "flash_sale": payload.flash_sale.model_dump()}
     if payload.collection_steps is not None: config["collection_steps"] = payload.collection_steps
+    if payload.ad_range is not None: config["ad_range"] = payload.ad_range
     if selected_flash_ids is not None: config["selected_flash_ids"] = selected_flash_ids
     if manual_flash_selection: config["manual_flash_selection"] = True
     if manual_flash_recheck: config["manual_flash_recheck"] = True
@@ -685,7 +692,7 @@ def manual_preview(db, actor, payload, selected_flash_ids=None, *, manual_flash_
     batches = [preview(db, actor, None, PreviewInput(environment_ids=ids), manual_config=config, manual_agent_id=agent_id, commit=False) for agent_id, ids in groups.items()]
     if commit: db.commit()
     return {"batches": batches, "tasks": config["tasks"], "errors": [error for batch in batches for error in batch["errors"]],
-        "environment_count": len(envs), "collection_steps": config.get("collection_steps")}
+        "environment_count": len(envs), "ad_range": config.get("ad_range"), "collection_steps": config.get("collection_steps")}
 
 
 def manual_runs(db, actor, payload, key):
@@ -810,7 +817,7 @@ def release_guard(db, item):
 
 
 def collection_step_done(item, step):
-    if step in ("product_list", "analysis"):
+    if step in ("product_list", "analysis", "ads"):
         return bool(item.result.get(step + "_saved_at"))
     if step == "products":
         return item.collection_status == "committed"
@@ -821,8 +828,8 @@ def collection_step_done(item, step):
 
 def require_collection_step(item, run, step):
     selected = run.frozen["config"].get("collection_steps")
-    if selected is None and step in ("analysis", "product_list"):
-        fail("任务未选择独立商品步骤", 403)
+    if selected is None and step in ("analysis", "product_list", "ads"):
+        fail("任务未选择独立采集步骤", 403)
     if selected is not None and (step not in selected or step not in item.result.get("collection_retry_steps", selected)):
         fail("本次执行未选择该采集步骤", 403)
 
@@ -830,7 +837,7 @@ def require_collection_step(item, run, step):
 def has_saved_result(item):
     return bool(item.submission == "confirmed" or item.collection_status == "committed"
         or item.result.get("flash_sale", {}).get("complete") or item.result.get("settlement_sync", {}).get("batches")
-        or item.result.get("order_sync"))
+        or item.result.get("ads_saved_at") or item.result.get("order_sync"))
 
 
 def collection_result(db, item, run, message):

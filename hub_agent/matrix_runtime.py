@@ -19,6 +19,7 @@ from hubstudio import HubstudioClient
 from updater import UpdateManager,VERSION,keys,target,atomic
 from plugin_manager import load_plugin
 from error_diagnostics import execution_error, safe_text
+import ad_overview
 from plugins import tiktok, flash_sales, orders, settlements
 from seller_login import SellerLogin
 
@@ -26,7 +27,7 @@ logger=logging.getLogger(__name__)
 MY_LOCAL_VERIFIED_TASKS = frozenset({'shop.collect', 'listing.catalog', flash_sales.COLLECT_TASK, flash_sales.TASK, 'attention.check'})
 REPORTS_TASK = 'shop.reports.collect'
 COLLECTION_REPORTS_CAPABILITY = 'shop.collect.reports'
-COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'product_list': '商品列表', 'analysis': '商品分析', 'settlements': '结算单'}
+COLLECTION_STEP_LABELS = {'orders': '订单', 'products': '商品', 'product_list': '商品列表', 'analysis': '商品分析', 'settlements': '结算单', 'ads': '广告数据'}
 PRODUCTS_PER_PART = 100
 FINAL_SUBMISSIONS = {'confirmed', 'rejected'}
 
@@ -150,7 +151,7 @@ class MatrixRuntime:
             **({'my_local_pilot_environment':self.local_pilot_environment} if self.typed_shop_profiles and self.local_pilot_environment else {}),
             'update_state':{**(self.updater.reported_state() if self.updater else {}),'plugin_version':getattr(self.adapter(),'VERSION','builtin'),
                 'plugin_digest':getattr(self.adapter(),'DIGEST','builtin'),'manual_flash_selection':True,'manual_flash_recheck':True,
-                'products_only':True,'collection_steps':True,'split_products':True}}
+                'products_only':True,'collection_steps':True,'split_products':True,'ad_overview':True}}
         try:
             result=await self._device_heartbeat(payload)
         except ERPRequestError as error:
@@ -441,7 +442,7 @@ class MatrixRuntime:
         item = self.claim['item']
         site = self.claim['environment']['site']
         local = profile_args.get('shop_type') == 'local'
-        done = {'orders': item['result'].get('order_sync'), 'products': item.get('collection_status') == 'committed',
+        done = {'ads': item['result'].get('ads_saved_at'), 'orders': item['result'].get('order_sync'), 'products': item.get('collection_status') == 'committed',
                 'settlements': item['result'].get('settlement_sync', {}).get('complete')}
 
         for section in ('product_list', 'analysis'):
@@ -478,6 +479,11 @@ class MatrixRuntime:
                             journal.pop(cache + '_part_size', None)
                             atomic(self.journal(), journal)
                         raise
+                elif step == 'ads':
+                    package = await ad_overview.collect(page, site, self.claim['config']['ad_range'],
+                                                        self.check_stop, self.progress, login, **profile_args)
+                    await bind_seller(package['seller_id'] if local else None)
+                    await self.upload_request('POST', self.path('ads'), json={**self.credentials(), **package})
                 elif step == 'orders':
                     if not local and not self.fixed_order_directory().is_dir():
                         await bind_seller()
@@ -603,6 +609,7 @@ class MatrixRuntime:
             profile_args={'shop_type':'local'} if is_local else {}
             cached = {step for step, saved in (
                 ('product_list', item['result'].get('product_list_saved_at') or journal.get('product_list_collection')),
+                ('ads', item['result'].get('ads_saved_at')),
                 ('analysis', item['result'].get('analysis_saved_at') or journal.get('analysis_collection')),
                 ('products', collection_committed or journal.get('collection')),
                 ('orders', item['result'].get('order_sync') or self.fixed_order_directory().is_dir()),

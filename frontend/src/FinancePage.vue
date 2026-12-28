@@ -739,10 +739,10 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
           </table></div>
         </template>
         <template v-else-if="tab==='ads'">
-          <p class="finance-footnote">广告日期按北京时间筛选，仅显示已导入数据。广告费在概览扣减，不分摊到订单；汇总按店铺、币种换算后取分，可能与逐行人民币金额合计存在尾差。</p>
-          <div class="finance-table-scroll"><table class="finance-table"><thead><tr><th>广告日期</th><th>店铺</th><th>原币成本</th><th>币种</th><th>人民币汇率</th><th>人民币金额</th><th>状态</th></tr></thead><tbody>
-            <tr v-for="row in list.items" :key="row.id"><td>{{row.cost_date}}</td><td>{{row.shop_name}}</td><td>{{row.amount}}</td><td>{{row.currency}}</td><td>{{row.rate ?? '待设置'}}</td><td>{{amount(row.cny_amount)}}</td><td><span class="finance-badge" :class="row.status==='缺汇率' ? 'warning' : 'complete'">{{row.status}}</span></td></tr>
-            <tr v-if="!list.total && !listLoading"><td colspan="7" class="finance-empty-cell">当前店铺与日期范围没有广告导入记录</td></tr>
+          <p class="finance-footnote">广告日期按北京时间筛选，矩阵同步广告概览成本，同日同币种以手工导入为准。广告费在概览扣减，不分摊到订单；汇总按店铺、币种换算后取分，可能与逐行人民币金额合计存在尾差。</p>
+          <div class="finance-table-scroll"><table class="finance-table"><thead><tr><th>广告日期</th><th>店铺</th><th>来源</th><th>原币成本</th><th>币种</th><th>人民币汇率</th><th>人民币金额</th><th>状态</th></tr></thead><tbody>
+            <tr v-for="row in list.items" :key="row.id"><td>{{row.cost_date}}</td><td>{{row.shop_name}}</td><td>{{row.source==='matrix'?'矩阵采集':'手工导入'}}</td><td>{{row.amount}}</td><td>{{row.currency}}</td><td>{{row.rate ?? '待设置'}}</td><td>{{amount(row.cny_amount)}}</td><td><span class="finance-badge" :class="row.status==='缺汇率' ? 'warning' : 'complete'">{{row.status}}</span></td></tr>
+            <tr v-if="!list.total && !listLoading"><td colspan="8" class="finance-empty-cell">当前店铺与日期范围没有广告记录</td></tr>
           </tbody></table></div>
         </template>
         <TitlePagination v-if="tab==='skus'||tab==='ads'" class="finance-list-pagination"

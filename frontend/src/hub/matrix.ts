@@ -13,7 +13,18 @@ export const collectionStepOptions = [
  {id:'settlements',label:'结算单'},
  {id:'product_list',label:'商品列表'},
  {id:'analysis',label:'商品分析'},
+ {id:'ads',label:'广告数据'},
 ] as const
+export const adRanges = [7,30,90,180,365] as const
+export type AdRange = typeof adRanges[number]
+export type ShopSync = {ids:number[]} & ({step:'orders'} | {step:'ads';days:AdRange})
+export function shopSyncPayload(sync:ShopSync) {
+ const ids=[...new Set(sync.ids)]
+ if(!ids.length||ids.length>1000)throw new Error('请选择 1 至 1000 家店铺')
+ return {tasks:['shop.collect'],collection_steps:[sync.step],environment_ids:ids,all_filtered:false,
+  ...(sync.step==='ads'?{ad_range:sync.days}:{})}
+}
+export const adRangeLabel = (days:AdRange) => ({7:'近 7 天',30:'近 30 天',90:'近 3 个月',180:'近 6 个月',365:'近 12 个月'})[days]
 export const historicalSteps = [...collectionStepOptions, {id:'products',label:'商品（列表及分析）'}] as const
 export type CollectionStep = typeof historicalSteps[number]['id']
 
@@ -190,7 +201,7 @@ Object.assign(statusLabels,{
  opening_orders:'打开全部订单',collection_orders:'采集订单总数',
  collection_reports_skipped:'跳过订单和结算单采集',
  checking_environment:'检查环境权限',starting_environment:'启动环境',connecting_browser:'连接浏览器',
- identity_confirmed:'店铺身份已确认',collection_window:'设置采集窗口',collecting_product_list:'采集商品列表',collecting_analysis:'采集商品分析',collecting_products:'采集商品列表',
+ identity_confirmed:'店铺身份已确认',collection_window:'设置采集窗口',collecting_product_list:'采集商品列表',collecting_analysis:'采集商品分析',collecting_ads:'采集广告数据',collecting_products:'采集商品列表',
  collecting_orders:'采集订单',collecting_settlements:'采集结算单',
  collection_checked:'核对采集结果',validating_collection:'校验采集包',collection_committed:'快照已保存',
  downloading_file:'下载货盘文件',file_verified:'文件校验通过',checking_listing_result:'核对上品结果',

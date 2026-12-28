@@ -20,7 +20,7 @@ from ..supply_common import digest
 from ..finance_import import MAX_BYTES
 from .models import *
 from .schemas import *
-from . import service as s, collections as c, listing, orders, permissions, settlements, shop_templates
+from . import ad_analysis, ads, service as s, collections as c, listing, orders, permissions, settlements, shop_templates
 
 router = APIRouter(prefix="/hub-v5", tags=["TK矩阵管理"])
 OrderStatusValue = Annotated[str, StringConstraints(min_length=1, max_length=120)]
@@ -158,6 +158,7 @@ def heartbeat(payload: Heartbeat, agent=Depends(agent_auth), db=Depends(get_db))
     device.update_state["manual_flash_selection"] = payload.update_state.get("manual_flash_selection") is True
     device.update_state["manual_flash_recheck"] = payload.update_state.get("manual_flash_recheck") is True
     device.update_state["products_only"] = payload.update_state.get("products_only") is True
+    device.update_state["ad_overview"] = payload.update_state.get("ad_overview") is True
     device.update_state["split_products"] = payload.update_state.get("split_products") is True
     device.update_state["collection_steps"] = payload.update_state.get("collection_steps") is True
     if payload.my_local_pilot_environment:
@@ -813,6 +814,7 @@ def retry_collection(identity: int, payload: CollectionRetry, actor=Depends(matr
     device = db.get(MatrixDevice, run.agent_id)
     s.require_stable(device)
     if not device or not device.update_state.get("collection_steps") or (
+            "ads" in steps and not device.update_state.get("ad_overview") or
             {"product_list", "analysis"}.intersection(steps) and not device.update_state.get("split_products")):
         s.fail("请更新原执行设备的连接器后重试")
     executor = {"agent_version": device.version, "plugin_version": device.update_state.get("plugin_version", "builtin"),
@@ -1261,3 +1263,20 @@ def flash_history(sync: bool = False, page: int = Query(1, ge=1), run_id: int | 
                   actor=Depends(matrix_user), db=Depends(get_db)):
     from . import flash_dashboard as dashboard
     return dashboard.history(db, actor, operation or ("sync" if sync else "renew"), page, run_id, environment_ids)
+
+
+@router.post("/agent/items/{identity}/ads")
+def save_ads(identity: int, payload: ads.AdReport, agent=Depends(agent_auth), db=Depends(get_db)):
+    return ads.save(db, agent, identity, payload)
+
+
+@router.get("/environments/{identity}/ads")
+def ad_days(identity: int, days: int = Query(30), actor=Depends(matrix_user), db=Depends(get_db)):
+    if days not in (7, 30, 90, 180, 365):
+        s.fail("广告查询周期无效", 422)
+    return ads.daily(db, actor, identity, days)
+
+
+@router.post("/ads/analysis")
+def analyze_ads(payload: ad_analysis.AnalysisQuery, actor=Depends(matrix_user), db=Depends(get_db)):
+    return ad_analysis.analysis(db, actor, payload)

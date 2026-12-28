@@ -139,6 +139,9 @@ def process(db, job):
         return
     model = MatrixLocalSettlementLine if link.identity["type"] == "local" else MatrixSettlementLine
     if job.numbers is None:
+        if not job.cursor:
+            from .hub_v5.ads import sync_costs
+            sync_costs(db, link)
         numbers = list(db.scalars(select(Source.order_number).where(*source_scope(link),
             Source.order_number > job.cursor, (Source.order_created_at.is_not(None) | exists().where(model.order_id == Source.id)))
             .distinct().order_by(Source.order_number).limit(PAGE)))

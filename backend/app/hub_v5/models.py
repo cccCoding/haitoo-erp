@@ -425,3 +425,25 @@ class MatrixAttentionCheck(TenantRow, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     result: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class MatrixAdDaily(TenantRow, Base):
+    __tablename__ = "matrix_ad_daily"
+    __table_args__ = (
+        UniqueConstraint("company_id", "matrix_shop_id", "owner_id", "stat_date", "currency", name="uq_matrix_ad_day"),
+        Index("ix_matrix_ad_finance", "company_id", "matrix_shop_id", "stat_date"),
+    )
+    owner_id: Mapped[int]
+    matrix_shop_id: Mapped[int]
+    environment_id: Mapped[int]
+    seller_id: Mapped[str] = mapped_column(String(30))
+    stat_date: Mapped[date]
+    timezone: Mapped[str] = mapped_column(String(64))
+    currency: Mapped[str] = mapped_column(String(3))
+    cost: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    sku_orders: Mapped[int]
+    gross_revenue: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    cost_per_order: Mapped[Decimal | None] = mapped_column(Numeric(24, 6))
+    roi: Mapped[Decimal | None] = mapped_column(Numeric(24, 6))
+    item_id: Mapped[int]
+    updated_at: Mapped[datetime]

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import {useSyncSelection} from './useSyncSelection'
+import type {ShopSync} from './matrix'
 import {computed, onUnmounted, ref, shallowRef, watch} from 'vue'
 import axios, {type AxiosInstance} from 'axios'
 import FinanceDateRangePicker from '../FinanceDateRangePicker.vue'
@@ -12,7 +14,7 @@ import {display, matrixRequestError, percent} from './matrix'
 import {analyzeOrders, shopPerformance, type ShopSort, type AnalysisData} from './order-analysis'
 
 const props = defineProps<{api:AxiosInstance; token:string}>()
-const emit = defineEmits<{unauthorized:[]}>()
+const emit = defineEmits<{sync:[request:ShopSync];unauthorized:[]}>()
 const presets = {today:'今天', yesterday:'昨天', last7:'近 7 天', last30:'近 30 天', thisMonth:'本月'} as const
 const range = ref(financeRangePreset('last7'))
 type Preset = keyof typeof presets
@@ -71,6 +73,7 @@ const mode = ref<'products'|'templates'|'shops'>('products')
 const shopSearch = ref('')
 const shopSort = ref<ShopSort>('effective')
 const performanceRows = computed(()=>shopPerformance(report.value, shopSearch.value, shopSort.value))
+const {checked,all,toggleAll}=useSyncSelection(()=>performanceRows.value.map(row=>row.shop.id))
 const shopShares = computed(() => report.value.rows.map(row => ({
   id:row.shop.id, name:row.shop.name, code:row.shop.code, value:row[trend.value],
 })))
@@ -150,22 +153,24 @@ const salesDetails = computed(() => {
           <select v-model="shopSort" class="shop-sort" aria-label="店铺排序方式">
             <option v-for="(label,key) in metrics" :key="key" :value="key">{{label}}优先</option>
             <option value="rate">订单有效率优先</option>
-            <option value="share">贡献占比优先</option>
           </select>
         </template>
         <template #shops>
           <div class="shop-meta">
             <small>显示 {{performanceRows.length}} / {{report.rows.length}} 家</small>
+            <button type="button" class="batch-sync" :disabled="loading||!checked.length"
+              @click="emit('sync',{ids:[...checked],step:'orders'})">批量同步{{checked.length?'（'+checked.length+'）':''}}</button>
             <MatrixAnalysisInfo label="统计说明">
               <p>每日趋势按有效订单统计，灰色短线表示未统计。</p>
-              <p>贡献占比按全部已选店铺计算，搜索不改变占比。</p>
             </MatrixAnalysisInfo>
           </div>
           <div v-if="performanceRows.length" class="scroll">
             <table>
-              <thead><tr><th>店铺 / 环境编号</th><th>每日趋势</th><th title="本店有效订单 ÷ 所选店铺有效订单合计">有效订单贡献占比</th><th title="本店有效订单 ÷ 本店总订单">本店订单有效率</th><th v-for="label in metrics" :key="label">{{label}}</th><th>已统计天数</th></tr></thead>
+              <thead><tr><th class="sync-check"><input type="checkbox" aria-label="全选当前店铺" :checked="all"
+                :indeterminate="!!checked.length&&!all" :disabled="loading||!performanceRows.length" @change="toggleAll"></th><th>店铺 / 环境编号</th><th>每日趋势</th><th title="本店有效订单 ÷ 本店总订单">本店订单有效率</th><th v-for="label in metrics" :key="label">{{label}}</th><th>已统计天数</th></tr></thead>
               <tbody>
                 <tr v-for="row in performanceRows" :key="row.shop.id">
+                  <td class="sync-check"><input type="checkbox" v-model="checked" :value="row.shop.id" :disabled="loading" :aria-label="'选择同步 '+row.shop.name"></td>
                   <td>{{row.shop.name}}<small>{{row.shop.code}}</small></td>
                   <td>
                     <div class="shop-trend" :aria-label="row.shop.name+'每日有效订单'">
@@ -175,9 +180,6 @@ const salesDetails = computed(() => {
                         :style="{height:count ? Math.max(2,28*count/row.peak)+'px' : '2px'}"/>
                     </div>
                   </td>
-                  <td><div v-if="row.share!==null" class="share">
-                    <i><b :style="{width:percent(row.share)}"/></i>{{percent(row.share,1)}}
-                  </div><template v-else>—</template></td>
                   <td>{{percent(row.rate,1)}}</td>
                   <td v-for="(_,key) in metrics" :key="key">{{display(row[key])}}</td>
                   <td :class="{warn:row.known<days.length}">{{row.known}} / {{days.length}}<small v-if="row.missing_items">{{row.missing_items}} 单缺明细</small></td>
@@ -212,9 +214,10 @@ const salesDetails = computed(() => {
 
 <style scoped>
 .analysis{container-type:inline-size;padding:18px 20px;color:var(--erp-text);font-size:13px;font-variant-numeric:tabular-nums}
-.toolbar,.actions,footer,.switch,.share{display:flex;align-items:center;gap:10px}
+.toolbar,.actions,footer,.switch{display:flex;align-items:center;gap:10px}
 .toolbar,.actions{flex-wrap:wrap}
 .analysis-title,.shop-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.shop-meta .batch-sync{margin-right:auto}
 .shop-meta{justify-content:space-between;margin:8px 0}
 .toolbar>div:first-child{margin-right:auto}
 h2,h3,p{margin:0}
@@ -274,10 +277,7 @@ strong{display:block;font-size:25px;margin-top:6px;overflow-wrap:anywhere}
 .analysis table{width:100%;border-collapse:collapse}
 .analysis :is(th,td){padding:11px 14px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--erp-border);font-size:12px}
 .analysis th{position:sticky;top:0;background:var(--erp-surface-subtle);font-weight:500}
-.analysis :is(th,td):first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:150px}
-.share{justify-content:flex-end}
-.share i,.share b{display:block;height:6px;border-radius:4px;background:var(--erp-primary)}
-.share i{width:80px;background:var(--erp-primary-soft)}
+.analysis :is(th,td):nth-child(2){text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:150px}
 dialog{width:min(420px,92vw);padding:20px;border:0;border-radius:12px;color:inherit;box-shadow:0 16px 60px #14284a29}
 dialog::backdrop{background:#15243a55}
 .search{display:flex;align-items:center;gap:9px;margin:16px 0 10px;padding:0 11px;border:1px solid var(--erp-control-border);border-radius:8px;color:var(--erp-muted)}
@@ -310,4 +310,9 @@ footer{justify-content:flex-end}
   .stats .trend-toggle{padding:10px}
   .metric .details{bottom:6px;right:4px}
 }
+.analysis .sync-check{width:34px;text-align:center;padding-inline:8px}
+.analysis .sync-check input{width:15px;height:15px;margin:0;vertical-align:middle;accent-color:var(--erp-primary);cursor:pointer}
+.analysis button.batch-sync{width:auto;background:var(--erp-primary);color:white;border-color:transparent}
+.analysis button.batch-sync:hover:enabled{background:var(--erp-primary-hover);color:white}
+.analysis button.batch-sync:disabled{opacity:.5;cursor:not-allowed}
 </style>

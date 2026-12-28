@@ -17,8 +17,10 @@ import MatrixDevices from './MatrixDevices.vue'
 import MatrixRunViewer from './MatrixRunViewer.vue'
 import FlashDashboard from './FlashDashboard.vue'
 import FlashSalesPanel from './FlashSalesPanel.vue'
+import MatrixAdAnalysis from './MatrixAdAnalysis.vue'
 import MatrixOrderAnalysis from './MatrixOrderAnalysis.vue'
 import MatrixOrderTrend from './MatrixOrderTrend.vue'
+import MatrixAdsPanel from './MatrixAdsPanel.vue'
 import MatrixOrdersPanel from './MatrixOrdersPanel.vue'
 import MatrixShopProductsPanel from './MatrixShopProductsPanel.vue'
 import MatrixShopSettingsPanel from './MatrixShopSettingsPanel.vue'
@@ -26,7 +28,7 @@ import MatrixAttentionPanel from './MatrixAttentionPanel.vue'
 import MatrixRunHistory from './MatrixRunHistory.vue'
 import {createRunViewer,formatRunLogs} from './run-viewer'
 import MatrixTaskOptions from './MatrixTaskOptions.vue'
-import {collectionStepOptions, type CollectionStep} from './matrix'
+import {adRangeLabel, adRanges, shopSyncPayload, type ShopSync, collectionStepOptions, type CollectionStep} from './matrix'
 import PlanShopSelect from './PlanShopSelect.vue'
 import {localInstallIdentity} from './local-agent'
 const props=defineProps<{token:string;user:any;readOnly?:boolean;tabQueryKey?:string}>()
@@ -51,8 +53,8 @@ api.interceptors.response.use(response=>{
 })
 const auth=()=>({headers:{Authorization:`Bearer ${props.token}`}})
 const tabQueryKey=computed(()=>props.tabQueryKey||'tab')
-const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='flash-sales'?'flash-sales':!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
-const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
+const tab=computed(()=>!props.readOnly&&route.query[tabQueryKey.value]==='ad-analysis'?'ad-analysis':!props.readOnly&&route.query[tabQueryKey.value]==='flash-sales'?'flash-sales':!props.readOnly&&route.query[tabQueryKey.value]==='order-analysis'?'order-analysis':route.query[tabQueryKey.value]==='automation'?'automation':'environments')
+const detailTabs=[{id:'orders',label:'历史订单'},{id:'order-analysis',label:'订单分析'},{id:'products',label:'商品'},{id:'ads',label:'店铺广告'},{id:'flash-sales',label:'秒杀活动'},{id:'settings',label:'店铺设置'}] as const
 type ShopTab=(typeof detailTabs)[number]['id']
 const shopTabs=computed(()=>props.readOnly?detailTabs.filter(entry=>entry.id==='products'):detailTabs)
 const shopDetailKey=computed(()=>tab.value==='environments'&&typeof route.query.shop_detail==='string'?route.query.shop_detail:'')
@@ -434,6 +436,7 @@ function editOperation(o?:any){
 function collectionOptions(value:any){
  if(!value.tasks.includes('shop.collect'))return {}
  return {
+  ...(value.collection_steps?.includes('ads')?{ad_range:value.ad_range??30}:{}),
   ...(value.collection_steps?{collection_steps:value.collection_steps}:{}),
   ...(!value.collection_steps||value.collection_steps.includes('settlements')?{settlement_range:value.settlement_range}:{})
  }
@@ -456,8 +459,18 @@ async function loadManualPreview(request:string){
  const {data}=await api.post('/hub-v5/manual/preview',JSON.parse(request),auth())
  previewData.value={...data,manual:true};manualPreviewRequest=request;previewNeedsRefresh.value=false
 }
+const shopSync=ref<ShopSync>()
+function openShopSync(request:ShopSync){
+ if(props.readOnly||busy.value||!localDevice.value||!request.ids.length)return
+ shopSync.value=request
+ previewData.value=null
+ manualPreviewRequest=''
+ executeKey.value=''
+ notice.value=''
+ dialog.value='shopSync'
+}
 async function submitManual(){await perform(async()=>{
- const payload={tasks:manual.value.tasks,flash_sale:manual.value.flash_sale,...collectionOptions(manual.value),strategies:strategyPayload(manual.value,manualListingProfiles.value),environment_ids:selected.value,all_filtered:allFiltered.value,filters:filterParams(appliedFilters.value)}
+ const payload=dialog.value==='shopSync'&&shopSync.value?shopSyncPayload(shopSync.value):{tasks:manual.value.tasks,flash_sale:manual.value.flash_sale,...collectionOptions(manual.value),strategies:strategyPayload(manual.value,manualListingProfiles.value),environment_ids:selected.value,all_filtered:allFiltered.value,filters:filterParams(appliedFilters.value)}
  const request=JSON.stringify(payload)
  if(request!==manualPreviewRequest||!previewData.value||previewData.value.errors.length){
   previewData.value=null;manualPreviewRequest='';executeKey.value=''
@@ -590,6 +603,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <nav class="mx-tabs" role="tablist" aria-label="矩阵页面">
         <button role="tab" :aria-selected="tab==='environments'" :class="{active:tab==='environments'}" @click="setTab('environments')">环境列表 <b>{{total}}</b></button>
         <button v-if="!readOnly" role="tab" :aria-selected="tab==='order-analysis'" :class="{active:tab==='order-analysis'}" @click="setTab('order-analysis')">订单分析</button>
+        <button v-if="!readOnly" role="tab" :aria-selected="tab==='ad-analysis'" :class="{active:tab==='ad-analysis'}" @click="setTab('ad-analysis')">广告分析</button>
         <button v-if="!readOnly" role="tab" :aria-selected="tab==='flash-sales'" :class="{active:tab==='flash-sales'}" @click="setTab('flash-sales')">秒杀管理</button>
         <button role="tab" :aria-selected="tab==='automation'" :class="{active:tab==='automation'}" @click="setTab('automation')">自动运营</button>
       </nav>
@@ -601,7 +615,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
   <AgentUpdateHelp v-if="route.query.connector_update_help==='1'" :token="token" :read-only="readOnly" :distribution="route.query.distribution==='internal'?'internal':'signed'"/>
   <div v-if="devices.some(d=>updateRecovery(d.update_state).needed)" class="mx-notice" role="status">有连接器更新需要人工处理，当前版本和授权保留。<button @click="openDevices">查看设备更新指导</button></div>
   <div v-if="pairingCode&&!readOnly" class="mx-notice mx-pairing" role="status"><p>确认连接此电脑，连接器将同步 HubStudio 环境并接收矩阵任务。</p><button class="primary" :disabled="busy" @click="authorizeConnector">授权此电脑连接器</button></div>
-  <template v-if="!dialog"><div v-if="feedbackMessage&&(!shopDetailKey||feedbackSource!=='notice')" class="mx-feedback" :class="{'is-error':feedbackSource==='error'}" :role="feedbackSource==='error'?'alert':'status'" aria-live="polite"><span>{{feedbackMessage}}</span><button v-if="feedbackSource==='sync'&&syncHelp" @click="openDevices">前往设备管理</button></div></template>
+  <template v-if="!dialog"><div v-if="feedbackMessage&&(!shopDetailKey||shopTab==='ads'||feedbackSource!=='notice')" class="mx-feedback" :class="{'is-error':feedbackSource==='error'}" :role="feedbackSource==='error'?'alert':'status'" aria-live="polite"><span>{{feedbackMessage}}</span><button v-if="feedbackSource==='sync'&&syncHelp" @click="openDevices">前往设备管理</button></div></template>
   <div v-if="!readOnly&&localDeviceError" class="mx-banner" role="alert">{{localDeviceError}}<button :disabled="busy" @click="refresh">重新检测</button></div>
   <div v-if="configLoaded&&!config.enabled" class="mx-banner">公司矩阵功能尚未启用，请联系平台管理员开启。</div>
   <section v-if="shopDetailKey" class="mx-panel mx-shop-detail" aria-labelledby="mx-shop-title">
@@ -647,6 +661,9 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
         <div v-else-if="orderShopTab" :id="`mx-shop-panel-${orderShopTab}`" role="tabpanel" tabindex="0" :aria-labelledby="`mx-shop-tab-${orderShopTab}`">
           <p class="mx-shop-empty">当前仅支持马来西亚站点的{{orderShopTab==='orders'?'订单':'订单趋势'}}</p>
         </div>
+      </div>
+      <div v-if="!readOnly && shopTab==='ads'" id="mx-shop-panel-ads" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-ads">
+        <MatrixAdsPanel @sync="openShopSync" :key="shopEnvironment.id" :api="api" :environment-id="shopEnvironment.id" :token="token" @unauthorized="emit('unauthorized')" />
       </div>
       <div v-if="!readOnly" v-show="shopTab==='flash-sales'" id="mx-shop-panel-flash-sales" class="mx-shop-content" role="tabpanel" tabindex="0" aria-labelledby="mx-shop-tab-flash-sales">
         <FlashSalesPanel v-if="visitedShopTabs.includes('flash-sales')" :key="shopEnvironment.id" :install-uuid="readOnly?undefined:localIdentity"
@@ -725,8 +742,13 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       @open-run="(id,item)=>openRun({id},item)" @changed="loadRuns()" @unauthorized="emit('unauthorized')"/>
     <div v-else class="mx-access-state">连接本机设备后可管理秒杀活动</div>
   </template>
+  <template v-if="tab==='ad-analysis'">
+    <MatrixAdAnalysis @sync="openShopSync" v-if="localDevice" :key="localIdentity" :api="api" :token="token"
+      @unauthorized="emit('unauthorized')" @shop="shop=>router.push({query:{...listQuery('environments'),shop_detail:shop.id+':'+shop.code,shop_tab:'ads'}})"/>
+    <div v-else class="mx-access-state">连接本机设备后可查看广告分析</div>
+  </template>
   <template v-if="tab==='order-analysis'">
-    <MatrixOrderAnalysis v-if="localDevice" :key="localIdentity" :api="api" :token="token" @unauthorized="emit('unauthorized')"/>
+    <MatrixOrderAnalysis @sync="openShopSync" v-if="localDevice" :key="localIdentity" :api="api" :token="token" @unauthorized="emit('unauthorized')"/>
     <div v-else class="mx-access-state">连接本机设备后可查看店铺订单分析</div>
   </template>
   <div v-if="tab==='automation'" class="mx-automation">
@@ -737,7 +759,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-plan-table"><thead><tr><th>计划 / 设备</th><th>操作方案</th><th>店铺</th><th>执行时间（UTC+8）</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in plans" :key="p.id"><td><b :title="p.name">{{p.name}}</b><small :title="devices.find(d=>d.id===p.agent_id)?.name">{{devices.find(d=>d.id===p.agent_id)?.name||'设备不可用'}}</small></td><td><span :title="p.operation_name">{{p.operation_name}}</span></td><td>{{p.environment_ids.length}} 个</td><td>每日 {{p.times.join('、')}}<small>{{p.next_fire_at?`下次 ${timeText(p.next_fire_at)}`:'定时已暂停'}}</small></td><td><span class="mx-status-pill" :class="{enabled:p.scheduled}">{{p.scheduled?'已启用':'已暂停'}}</span><small v-if="p.last_fire">{{({created:'已创建运行',missed:'未执行',waiting_device:'未执行 · 待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'} as any)[p.last_fire.status]}}</small></td><td><div class="mx-auto-actions"><button :disabled="readOnly||busy||!config.enabled" @click="preview(p)">{{p.tasks?.includes('promotion.flash_sale.renew')?'立即检查':'立即运行'}}</button><button :disabled="readOnly||busy||!config.enabled" @click="togglePlan(p)">{{p.scheduled?'暂停':'启用'}}</button><button @click="edit(p)">{{readOnly?'查看':'编辑'}}</button></div></td></tr><tr v-if="!plans.length"><td colspan="6" class="mx-list-empty">{{operations.length?'暂无运营计划，点击右上角新建。':'先在左侧创建操作方案，再添加运营计划。'}}</td></tr></tbody></table></div>
     </section>
   </div>
-  <div v-if="tab!=='order-analysis'&&tab!=='flash-sales'" class="mx-bottom">
+  <div v-if="tab!=='ad-analysis'&&tab!=='order-analysis'&&tab!=='flash-sales'" class="mx-bottom">
     <section class="mx-panel mx-runs-panel"><div class="mx-summary"><h2>全部运行记录 <small>{{runTotal}}</small></h2><button :disabled="busy" @click="perform(loadRuns)">刷新</button></div>
       <div class="mx-runs-scroll"><table class="mx-runs-table"><thead><tr><th>ID</th><th>运行 / 操作</th><th>设备</th><th>范围</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="r in runs" :key="r.id" :class="{'is-current':run?.id===r.id}"><td>#{{r.id}}</td><td><b>{{taskNames(r.tasks)}}</b><small>{{r.plan_name||'临时执行'}} · {{r.trigger==='scheduled'?'定时':'手动'}}</small></td><td>{{r.device_name||`设备 #${r.agent_id}`}}</td><td><span class="mx-run-scope">{{runEnvironmentScope(r.items)}}</span></td><td>{{timeText(r.created_at)}}</td><td><span class="mx-state" :class="runDisplayStatus(r)">{{label(runDisplayStatus(r))}}</span></td><td><div class="mx-row-actions"><button :disabled="busy" @click="openRun(r)">详情</button><button v-if="r.status==='queued'&&canManageRun(r)" :disabled="busy||r.stop_requested" :aria-label="`取消运行 #${r.id}`" @click="cancelQueuedRun(r)">{{r.stop_requested?'取消中…':'取消'}}</button></div></td></tr><tr v-if="!runs.length"><td colspan="7" class="mx-list-empty">暂无运行记录</td></tr></tbody></table></div>
       <footer class="mx-pagination"><span>共 {{runTotal}} 次运行</span><label>每页 <select v-model.number="runSize" :disabled="busy" @change="runPage=1;perform(loadRuns)"><option :value="25">25</option><option :value="50">50</option></select></label><button :disabled="busy||runPage<=1" @click="runPage--;perform(loadRuns)">上一页</button><span>{{runPage}} / {{runPages}}</span><button :disabled="busy||runPage>=runPages" @click="runPage++;perform(loadRuns)">下一页</button></footer>
@@ -750,7 +772,10 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 <MatrixRunViewer v-if="['run','resolve'].includes(dialog)&&access.enabled&&run&&flashItemId===null" :run="run" :events="events" :item-id="runItemId" v-model:view="runView" :loading="logsLoading" :error="logsError" :more="logsMore" :busy="busy" :from-history="runFromHistory" :can-manage="!!canManageRun(run)" :resolving="dialog==='resolve'" :notice="logNotice" :retry-error="retryError" @retry-listing="retryListing" @retry-collection="retryCollection" @close="close" @back="backToHistory" @select="selectRunItem" @refresh="logs" @copy="copyLogs" @resolve="resolveItem" @flash-sales="flashItemId=$event">
 <template #resolution><MatrixAttentionPanel :install-uuid="readOnly?undefined:localIdentity" v-if="resolution.item" :key="resolution.item.id" :token="token" :item-id="resolution.item.id" @changed="resolutionChanged" @close="dialog='run';logs()" @unauthorized="emit('unauthorized')"/></template>
 </MatrixRunViewer>
-<div v-if="dialog&&!['run','resolve','history'].includes(dialog)&&access.enabled" class="modal-backdrop mx-backdrop" @click.self="dismiss"><section :key="dialog" v-dialog-focus="{close:dismiss,busy}" class="modal-card mx-dialog" :class="{'mx-dialog-devices':dialog==='devices','mx-dialog-override':dialog==='override','mx-dialog-manual':dialog==='manual','mx-dialog-editor':['operation','plan'].includes(dialog),'mx-dialog-preview':dialog==='preview'}" role="dialog" aria-modal="true" aria-labelledby="matrix-dialog-title"><div class="mx-summary"><h2 id="matrix-dialog-title">{{({devices:'设备管理',plan:editing?'编辑运营计划':'新建运营计划',deletePlan:'删除运营计划',operation:operationEditing?'编辑操作方案':'新建操作方案',deleteOperation:'删除操作方案',manual:'临时批量执行',preview:'执行预览',run:'运行详情',history:historyScope?'店铺运行记录':'全部运行记录',resolve:'人工核对',override:'批量设置站点/类型/活跃',releases:'签名升级与插件分发'} as any)[dialog]}}</h2><button :disabled="busy" aria-label="关闭弹窗" @click="dialog==='deletePlan'?dialog='plan':dialog==='deleteOperation'?dialog='operation':close()">关闭</button></div>
+<div v-if="dialog&&!['run','resolve','history'].includes(dialog)&&access.enabled" class="modal-backdrop mx-backdrop" @click.self="dismiss"><section :key="dialog" v-dialog-focus="{close:dismiss,busy}" class="modal-card mx-dialog" :class="{'mx-dialog-sync':dialog==='shopSync','mx-dialog-devices':dialog==='devices','mx-dialog-override':dialog==='override','mx-dialog-manual':dialog==='manual','mx-dialog-editor':['operation','plan'].includes(dialog),'mx-dialog-preview':dialog==='preview'}" role="dialog" aria-modal="true" aria-labelledby="matrix-dialog-title"><div class="mx-summary"><h2 id="matrix-dialog-title">{{({devices:'设备管理',plan:editing?'编辑运营计划':'新建运营计划',deletePlan:'删除运营计划',operation:operationEditing?'编辑操作方案':'新建操作方案',deleteOperation:'删除操作方案',manual:'临时批量执行',shopSync:shopSync?.step==='ads'?'同步店铺广告':'同步店铺订单',preview:'执行预览',run:'运行详情',history:historyScope?'店铺运行记录':'全部运行记录',resolve:'人工核对',override:'批量设置站点/类型/活跃',releases:'签名升级与插件分发'} as any)[dialog]}}</h2><button :disabled="busy" aria-label="关闭弹窗" @click="dialog==='deletePlan'?dialog='plan':dialog==='deleteOperation'?dialog='operation':close()">
+  <svg v-if="dialog==='shopSync'" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+  <template v-else>关闭</template>
+</button></div>
 <div v-if="dialog==='devices'&&feedbackMessage" class="mx-feedback" :class="{'is-error':feedbackSource==='error'}" :role="feedbackSource==='error'?'alert':'status'" aria-live="polite"><span>{{feedbackMessage}}</span><button v-if="feedbackSource==='sync'&&syncHelp" @click="openDevices">前往设备管理</button></div>
 <p v-else-if="dialogError" class="mx-feedback is-error" role="alert">{{dialogError}}</p>
 <template v-if="dialog==='devices'">
@@ -785,6 +810,21 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
  </div>
 </div></form>
 <template v-if="dialog==='deleteOperation'"><p>确定删除操作方案「{{operationEditor.name}}」？</p><div class="mx-actions"><button :disabled="busy" @click="dialog='operation'">取消</button><button class="mx-danger" :disabled="busy" @click="deleteOperation">确认删除</button></div></template>
+<form v-if="dialog==='shopSync'&&shopSync" class="mx-form" @submit.prevent="submitManual">
+  <p class="mx-sync-scope">已选 <b>{{shopSync.ids.length}} 家店铺</b>，同步{{shopSync.step==='ads'?'广告概览和可用余额':'订单数据'}}。</p>
+  <fieldset v-if="shopSync.step==='ads'" class="mx-sync-range" :disabled="busy">
+    <legend>广告采集周期</legend>
+    <label v-for="days in adRanges" :key="days">
+      <input type="radio" name="ad-range" :data-dialog-initial="shopSync.days===days?true:undefined" v-model="shopSync.days" :value="days">
+      <span>{{adRangeLabel(days)}}</span>
+    </label>
+  </fieldset>
+  <ul v-if="previewData?.errors.length" class="error" role="alert"><li v-for="(message,i) in previewData.errors" :key="i">{{message}}</li></ul>
+  <div class="mx-task-footer mx-task-footer-actions">
+    <button type="button" :disabled="busy" @click="close">取消</button>
+    <button class="primary" :disabled="busy">{{busy?'提交中…':'开始同步'}}</button>
+  </div>
+</form>
 <form v-if="dialog==='manual'" class="mx-form mx-manual-form" @submit.prevent="submitManual">
 <p class="mx-manual-intro">已选择 <b>{{selectedCount}}</b> 个环境，系统自动分配执行设备。</p>
 <MatrixTaskOptions v-model="manual" legend="选择操作" :busy="busy"
@@ -793,7 +833,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
  :requires-strategy="profile=>manualHasFullSelection||appliedFilters.shop_type===profile.shopType"/>
 <ul v-if="previewData?.manual&&previewData.errors.length" class="error" role="alert"><li v-for="(message,i) in previewData.errors" :key="i">{{message}}</li></ul>
 <div class="mx-task-footer mx-task-footer-actions"><button type="button" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy||!manual.tasks.length||missingCollectionSteps(manual)">{{busy?'提交中…':'创建并执行'}}</button></div></form>
-<template v-if="dialog==='preview'&&previewData"><p>{{previewData.manual?'临时批量执行':'计划立即运行'}} · {{taskNames(previewData.tasks)}}<template v-if="previewData.collection_steps">（{{collectionStepOptions.filter(step=>previewData.collection_steps.includes(step.id)).map(step=>step.label).join('、')}}）</template> · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span>
+<template v-if="dialog==='preview'&&previewData"><p>{{previewData.manual?'临时批量执行':'计划立即运行'}} · {{taskNames(previewData.tasks)}}<template v-if="previewData.collection_steps">（{{collectionStepOptions.filter(step=>previewData.collection_steps.includes(step.id)).map(step=>step.label).join('、')}}）</template><template v-if="previewData.ad_range"> · 广告{{adRangeLabel(previewData.ad_range)}}</template> · {{previewData.environment_count}} 个环境 · {{previewBatches.length}} 台设备</p><ul v-if="previewData.errors.length" class="error"><li v-for="(e,i) in previewData.errors" :key="i">{{e}}</li></ul><section v-for="batch in previewBatches" :key="batch.agent_id" class="mx-preview-batch"><h3>{{devices.find(d=>d.id===batch.agent_id)?.name||`设备 #${batch.agent_id}`}} <small>{{batch.environments.length}} 个环境</small></h3><div v-for="(s,site) in batch.strategies" :key="site" class="mx-device-card"><b>{{String(site)==='MY:local'?'MY 本土店':'MY 跨境店'}} · {{s.name}}</b><span>每店 {{s.link_count}} 个商品组 · {{s.sku_count}} SKU · 售价 {{s.price}} MYR</span>
       <details v-if="s.selected_titles?.length">
         <summary>{{s.sync_enabled ? '个人 + 模板标题' : '个人标题'}}（已选 {{s.selected_titles.length}} 条<span v-if="s.available_count != null">，可用 {{s.available_count}} 条</span>）</summary>
         <ol class="mx-personal-title-preview"><li v-for="(title, index) in s.selected_titles" :key="title">【{{s.title_origins?.[index] === 'template' ? '模板' : '个人'}}】{{title}}</li></ol>
@@ -870,7 +910,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .matrix .primary:hover,.mx-dialog .primary:hover{border-color:var(--erp-primary);background:var(--erp-primary-hover);color:#fff}
 .matrix .mx-danger,.mx-dialog .mx-danger{color:#b84a51;border-color:#edcdd0;background:#fff}
 .mx-tabs{display:flex;align-items:stretch;align-self:stretch;gap:20px;min-width:0;margin:0;padding:0;background:transparent}
-.matrix .mx-tabs button{gap:7px;width:auto;min-width:0;min-height:44px;margin:0 0 -1px;padding:0 2px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:#778092;font-size:13px;font-weight:500}
+.matrix .mx-tabs button{white-space:nowrap;gap:7px;width:auto;min-width:0;min-height:44px;margin:0 0 -1px;padding:0 2px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:#778092;font-size:13px;font-weight:500}
 .matrix .mx-tabs button.active{border-bottom-color:var(--erp-primary);background:transparent;color:var(--erp-primary);font-weight:600}
 .mx-tabs b{min-width:20px;padding:1px 6px;border-radius:10px;background:#ebeef3;color:#7a8292;text-align:center;font-size:10px;font-weight:600;line-height:16px}
 .mx-tabs button.active b{background:var(--erp-primary-soft);color:var(--erp-primary)}
@@ -1002,7 +1042,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 @media(max-width:700px){
  .mx-automation{grid-template-columns:1fr}
  .matrix.page{padding:12px}
- .mx-tabs{gap:20px}.matrix .mx-tabs button{min-height:40px}
+ .mx-tabs{overflow-x:auto;gap:16px}.matrix .mx-tabs button{min-height:40px}
  .mx-device-count{padding-left:8px;font-size:11px}
  .mx-summary{gap:6px 10px;padding:10px 12px}.mx-summary span{font-size:11px}
  .mx-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:12px 12px 8px}
@@ -1059,5 +1099,28 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
  .mx-device-heading b{flex-basis:100%}.mx-device-heading>small{width:auto;margin-left:auto}
  .mx-connection-status{grid-template-columns:1fr 1.2fr;gap:10px}.mx-connection-status>div:last-child{grid-column:1/-1;flex-direction:row;gap:8px;align-items:center}
  .mx-advanced-item{align-items:flex-start;flex-direction:column;gap:8px}
+}
+
+.mx-dialog.mx-dialog-sync{width:min(492px,calc(100vw - 32px));padding:20px 24px}
+.mx-dialog-sync>.mx-summary{margin:0 0 6px;padding:0;border:0}
+.mx-dialog-sync .mx-summary h2{font-size:17px;font-weight:650;color:var(--erp-text)}
+.mx-dialog-sync .mx-summary button{width:30px;min-height:30px;margin-right:-6px;padding:4px;border:0;color:var(--erp-muted)}
+.mx-dialog-sync .mx-summary button:hover{background:var(--erp-surface-subtle);color:var(--erp-primary)}
+.mx-dialog-sync .mx-form{gap:20px;margin:0}
+.mx-dialog-sync .mx-sync-scope{margin:0;font-size:13px;line-height:20px;color:var(--erp-text-secondary)}
+.mx-sync-scope b{color:var(--erp-primary);font-weight:600}
+.mx-dialog-sync .mx-form .mx-sync-range{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;min-width:0;padding:0;border:0}
+.mx-sync-range legend{margin:0 0 9px;padding:0;font-size:13px;font-weight:600}
+.mx-dialog-sync .mx-form .mx-sync-range label{position:relative;display:block;cursor:pointer}
+.mx-dialog-sync .mx-sync-range input[type=radio]{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:inherit}
+.mx-sync-range span{display:block;text-align:center;white-space:nowrap;line-height:34px;border:1px solid var(--erp-control-border);border-radius:7px;color:var(--erp-text-secondary)}
+.mx-sync-range label:hover span{border-color:var(--erp-primary-border)}
+.mx-sync-range input:checked+span{background:var(--erp-primary-soft);border-color:var(--erp-primary);color:var(--erp-primary);font-weight:600}
+.mx-sync-range input:focus-visible+span{outline:2px solid var(--erp-primary-border);outline-offset:2px}
+.mx-sync-range:disabled{opacity:.6}
+.mx-dialog-sync .mx-task-footer button{min-height:36px;padding-inline:16px;font-size:13px}
+@media(max-width:500px){
+ .mx-dialog.mx-dialog-sync{padding:16px}
+ .mx-dialog-sync .mx-form .mx-sync-range{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 </style>

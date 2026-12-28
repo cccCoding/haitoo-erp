@@ -20,11 +20,4 @@ const name = useId()
   </div>
 </template>
 
-<style scoped>
-.settlement-range{flex:1 0 100%;min-width:0;display:grid;gap:8px;font-size:13px;margin-top:6px}
-.ranges{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(104px,100%),1fr));gap:6px}
-.ranges label{display:flex;align-items:center;justify-content:center;gap:5px;min-height:34px;border:1px solid var(--erp-border);border-radius:6px;cursor:pointer;background:white}
-.ranges input{margin:0;width:14px;height:14px;accent-color:var(--erp-primary)}
-.ranges label:has(:checked){color:var(--erp-primary);border-color:currentColor;background:var(--erp-surface-subtle)}
-small{color:var(--erp-text-secondary);font-size:12px;line-height:1.5}
-</style>
+<style scoped src="./range-picker.css"></style>

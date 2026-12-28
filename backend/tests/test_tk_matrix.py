@@ -2249,7 +2249,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
     def start_selected_collection(self, steps, **options):
         with self.sessions() as db:
             device = db.get(MatrixDevice, 1)
-            device.update_state = {**device.update_state, 'collection_steps': True, 'split_products': True}
+            device.update_state = {**device.update_state, 'collection_steps': True, 'split_products': True, 'ad_overview': True}
             device.capabilities = {**device.capabilities, 'shop.orders.collect': ['MY'], 'shop.settlements.collect': ['MY']}
             db.commit()
         preview = self.direct_manual_preview(collection_steps=steps, **options)
@@ -2257,6 +2257,127 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
         queued = self.direct_manual_run(preview, str(uuid4()))
         self.assertEqual(queued.status_code, 200, queued.text)
         return queued.json()['items'][0]
+
+    def check_batch_sync(self, step, **options):
+        ids = self.sync(1, [dict(name=f'店铺{i}', container_code=f'sync-{i}', site='MY') for i in range(3)], version=int(datetime.now().timestamp())+1)
+        selected = [ids[0], ids[2]]
+        run = self.start_selected_collection([step], environment_ids=selected, all_filtered=False, **options)
+        with self.sessions() as db:
+            config = db.get(MatrixRun, run['id']).frozen['config']
+            self.assertEqual(config['collection_steps'], [step])
+            self.assertEqual(config.get('ad_range'), options.get('ad_range'))
+            targets = db.scalars(select(MatrixItem.environment_id).where(MatrixItem.run_id == run['id']))
+            self.assertCountEqual(list(targets), selected)
+
+    def test_ad_batch_sync(self):
+        self.check_batch_sync('ads', ad_range=90)
+
+    def test_order_batch_sync(self):
+        self.check_batch_sync('orders')
+
+    def test_ad_analysis_currency_scope_gaps_weighted_ratios(self):
+        ids = self.sync(2, [dict(name=f'店铺{i}',container_code=f'ads-{i}',site='MY',group_name='广告组')
+                            for i in range(3)])
+        with self.sessions() as db:
+            for i, identity in enumerate(ids):
+                env=db.get(MatrixEnvironment,identity)
+                shop=MatrixShop(environment_id=identity,company_id=1,site='MY',name=env.name,shop_type='cross_border')
+                db.add(shop)
+                db.flush()
+                env.shop_id=shop.id
+                def insert(day, cost, revenue, orders, owner=1):
+                    db.add(MatrixAdDaily(company_id=1, owner_id=owner, matrix_shop_id=shop.id,
+                        environment_id=identity, seller_id=str(i+1), stat_date=date(2026,12,day),
+                        timezone='Asia/Kuala_Lumpur', currency='MYR' if i==2 else 'USD',
+                        cost=cost, gross_revenue=revenue, sku_orders=orders, item_id=1, updated_at=datetime.utcnow()))
+                insert(25, [10,30,900][i], [50,30,900][i], [1,4,90][i])
+                insert(25, 200, 100, 10, owner=2)
+                if not i:
+                    insert(23, 2, 6, 1)
+                    insert(27, 0, 0, 0)
+            db.commit()
+        url='/hub-v5/ads/analysis'
+        args=dict(start='2026-12-25',end='2026-12-27',compare=ids)
+        response=self.request('POST',url,json=args)
+        self.assertEqual(response.status_code,200,response.text)
+        result=response.json()
+        self.assertEqual((len(result['rows']),result['summary']['active']),(3,2))
+        self.assertEqual([result['summary'][k] for k in ('cost','cpo','roi')],[40,8,2])
+        self.assertEqual(result['previous']['cost'],2)
+        self.assertEqual(result['rows'][0]['share'],0.75)
+        self.assertIsNone(result['rows'][-1]['cost'])
+        self.assertEqual([p['cost'] for p in result['points']],[40,None,0])
+        self.assertEqual(set(result['points'][0]['lines']),set(map(str,ids[:2])))
+        for grain in ['week','month']:
+            view=self.request('POST',url,json={**args,'grain':grain,'group':'广告组','ids':[ids[0]]}).json()
+            self.assertEqual(len(view['points']),1)
+            self.assertEqual(view['points'][0]['roi'],5)
+        self.assertEqual(self.request('POST',url,json={**args,'currency':'MYR'}).json()['summary']['cost'],900)
+        self.assertEqual(self.request('POST',url,json=args,uid=2).json()['rows'],[])
+        self.assertEqual(self.request('POST',url,json={**args,'compare':list(range(1,12))}).status_code,422)
+        self.assertEqual(self.request('POST',url+'/export',json=args).status_code,404)
+
+
+    def test_ad_period_independent_of_settlement_and_old_device(self):
+        self.assertEqual(self.operation(collection_steps=['ads'])['ad_range'], 30)
+        options = dict(collection_steps=['orders','settlements','product_list','analysis','ads'],
+                       ad_range=365, settlement_range=60)
+        config = self.operation(**options)
+        self.assertEqual((config['ad_range'], config['settlement_range']), (365,60))
+        self.assertTrue(self.direct_manual_preview(collection_steps=['ads'])['errors'])
+        run = self.start_selected_collection(options['collection_steps'],
+                                             ad_range=365, settlement_range=60)
+        with self.sessions() as db:
+            frozen = db.get(MatrixRun,run['id']).frozen['config']
+            self.assertEqual((frozen['ad_range'], frozen['settlement_range']), (365,60))
+
+    def test_ad_overview_daily_finance_and_manual_priority(self):
+        from app.models import FinanceAdCost, FinanceLink, FinanceShop, FinanceSyncJob
+        from app import finance_match, finance_sync
+        today = date.today()
+        for days in (30, 7):
+            run = self.start_selected_collection(['ads'], **({'ad_range': days} if days == 7 else {}))
+            item, creds = self.claim(run)
+            endpoint = f'/agent/items/{item}'
+            bound = self.ar('POST', endpoint+'/environment-target', json=creds)
+            shop = bound.json()['shop_id']
+            rows = [dict(stat_date=(today-timedelta(days=i)).isoformat(), cost=str(days), sku_orders=1,
+                         gross_revenue='30', roi='1', cost_per_order='30') for i in reversed(range(days+1))]
+            body = dict(**creds, rows=rows, seller_id='123', currency='USD', timezone='Asia/Kuala_Lumpur',
+                        balance='27.20' if days == 30 else '0.00')
+            self.assertEqual(self.ar('POST', endpoint+'/ads', json={**body,'rows':rows[:-1]}).status_code, 422)
+            if days == 7:
+                self.assertEqual(self.ar('POST', endpoint+'/ads', json={**body,'seller_id':'987'}).status_code, 409)
+            for _ in range(2):
+                result = self.ar('POST', endpoint+'/ads', json=body)
+                self.assertEqual(result.status_code, 200, result.text)
+            status = self.ar('POST', endpoint+'/report', json={**creds,'status':'succeeded'})
+            self.assertEqual(status.json()['status'], 'succeeded', status.text)
+            historical = (today-timedelta(days=14)).isoformat()
+            result = self.request('POST', '/hub-v5/ads/analysis', json={
+                'start': historical, 'end': historical, 'ids': [self.env]})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(float(result.json()['rows'][0]['balance']), float(body['balance']))
+            with self.sessions() as db:
+                if days == 30:
+                    self.assertIsNone(db.scalar(select(FinanceAdCost)))
+                    key = finance_match.identity(db.get(MatrixEnvironment,self.env), db.get(MatrixShop,shop))
+                    db.add(FinanceShop(id=87, company_id=1, name='广告店铺'))
+                    db.add(FinanceLink(company_id=1, shop_id=87, matrix_shop_id=shop, environment_id=self.env,
+                                       identity=key, created_by=1))
+                    db.add(FinanceAdCost(company_id=1, shop_id=87, cost_date=today, currency='USD', amount=42))
+                    job = FinanceSyncJob(company_id=1, shop_id=87, numbers=None)
+                    db.add(job)
+                    db.flush()
+                    finance_sync.process(db, job)
+                    db.commit()
+                costs = {r.cost_date:r for r in db.scalars(select(FinanceAdCost))}
+                self.assertEqual(len(costs),31)
+                self.assertEqual(costs[today].amount,42)
+                self.assertEqual(costs[today-timedelta(days=1)].amount,days)
+                self.assertEqual(costs[today-timedelta(days=8)].amount,30)
+        view = self.request('GET',f'/hub-v5/environments/{self.env}/ads?days=90')
+        self.assertEqual(len(view.json()['items']),31)
 
     def standalone_analysis(self):
         data=self.analysis_package()

@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import AdRangePicker from './AdRangePicker.vue'
 import SettlementRangePicker from './SettlementRangePicker.vue'
-import type {SettlementRange} from './matrix'
+import type {SettlementRange, AdRange} from './matrix'
 import {computed} from 'vue'
 import {collectionStepOptions, shopTypeLabel, type CollectionStep} from './matrix'
 
@@ -10,6 +11,7 @@ type Strategy = {id:number;name:string;link_count:number;sku_count:number;price:
 const config = defineModel<{
   tasks:string[]
   settlement_range?:SettlementRange
+  ad_range?:AdRange
   collection_steps?:CollectionStep[]|null
   strategies:Record<string,number|undefined>
   flash_sale:{threshold_hours:number}
@@ -26,7 +28,7 @@ defineProps<{
 }>()
 
 const selectedSteps = computed({
-  get:()=>config.value.collection_steps ?? collectionStepOptions.map(step=>step.id),
+  get:()=>config.value.collection_steps ?? collectionStepOptions.filter(step=>step.id!=='ads').map(step=>step.id),
   set:(steps:CollectionStep[])=>{config.value.collection_steps=steps},
 })
 </script>
@@ -65,6 +67,7 @@ const selectedSteps = computed({
           <span>{{step.label}}</span>
         </label>
         <SettlementRangePicker v-if="selectedSteps.includes('settlements')" v-model="config.settlement_range" />
+        <AdRangePicker v-if="selectedSteps.includes('ads')" v-model="config.ad_range" />
         <p v-if="!selectedSteps.length" class="matrix-task-error" role="alert">请至少选择一项采集内容。</p>
       </fieldset>
     </div>

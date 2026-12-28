@@ -405,11 +405,12 @@ def import_ad_costs(db, user, shop_id, filename, parsed):
             row = FinanceAdCost(company_id=user.company_id, shop_id=shop_id, cost_date=day, currency=currency)
             db.add(row)
             counts['created'] += 1
-        elif row.amount == amount:
+        elif row.amount == amount and row.matrix_shop_id is None:
             counts['unchanged'] += 1
             continue
         else:
             counts['updated'] += 1
+        row.matrix_shop_id = None
         row.amount = amount
     db.add(FinanceImport(company_id=user.company_id, shop_id=shop_id, created_by=user.id,
         kind='advertising', filename=(filename or '')[:255], counts=counts))
@@ -684,6 +685,7 @@ def list_ad_costs(scope=Depends(query_scope), page: int = Query(1, ge=1),
             rate = rates.rate(row.currency, row.shop_id)
             missing = rate is None and row.amount != 0
             items.append({'id': row.id, 'shop_id': row.shop_id, 'shop_name': names[row.shop_id],
+                'source': 'matrix' if row.matrix_shop_id else 'manual',
                 'cost_date': row.cost_date.isoformat(), 'currency': row.currency, 'amount': str(row.amount),
                 'rate': str(rate) if rate is not None else None,
                 'cny_amount': None if missing else money(row.amount * (rate if rate is not None else Decimal(0))),

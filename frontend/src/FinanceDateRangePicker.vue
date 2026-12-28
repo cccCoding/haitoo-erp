@@ -107,7 +107,7 @@ onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);window.
   </div>
   <Teleport :to="teleportTo" defer>
     <div v-if="open" ref="panel" class="finance-range-panel" :style="panelStyle" role="dialog" :aria-label="'选择'+label+'范围'" @keydown.esc.stop.prevent="close()">
-      <aside class="finance-range-presets" aria-label="快捷日期范围"><button v-for="item in presets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
+      <aside v-if="presets.length" class="finance-range-presets" aria-label="快捷日期范围"><button v-for="item in presets" :key="item.key" type="button" :class="{active:presetActive(item.key)}" :aria-pressed="presetActive(item.key)" @click="preset(item.key)">{{item.label}}</button></aside>
       <div class="finance-range-main">
         <div class="finance-range-inputs"><label>开始日期<input v-model="draftStart" type="date" aria-label="开始日期" @change="edited('start')"/></label><span aria-hidden="true">→</span><label>结束日期<input v-model="draftEnd" type="date" aria-label="结束日期" @change="edited('end')"/></label></div>
         <div class="finance-range-calendars">

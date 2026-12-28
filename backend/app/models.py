@@ -1120,6 +1120,8 @@ class FinanceExchangeRate(Base):
 
 class FinanceAdCost(Base):
     __tablename__ = "finance_ad_costs"
+    # NULL 表示手工导入，矩阵同步不得覆盖。
+    matrix_shop_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     __table_args__ = (
         UniqueConstraint("shop_id", "cost_date", "currency", name="uq_finance_ad_cost"),
         Index("ix_finance_ad_cost_scope_date", "company_id", "shop_id", "cost_date"),

@@ -208,7 +208,7 @@ test('legacy product and GMV timestamps use the same snapshot as shop details',(
 })
 
 test('商品列表与商品分析单独展示回执，未知曝光不计入占比',()=>{
- assert.deepEqual(collectionStepOptions.map(s=>s.id),['orders','settlements','product_list','analysis'])
+ assert.deepEqual(collectionStepOptions.map(s=>s.id),['orders','settlements','product_list','analysis','ads'])
  const item={status:'partial_success',collection_status:'committed',result:{
   product_list_saved_at:'2026-12-23T10:00:00Z',collection_progress:{analysis:{status:'failed',error:'分析超时'}},
  }}

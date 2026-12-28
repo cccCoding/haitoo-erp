@@ -51,7 +51,7 @@ export function analyzeOrders(data:AnalysisData, selected:Set<number>|null) {
   return {rows, summary, daily, templates}
 }
 
-export type ShopSort = 'effective'|'orders'|'valid_sales'|'sales'|'rate'|'share'
+export type ShopSort = 'effective'|'orders'|'valid_sales'|'sales'|'rate'
 
 export function shopPerformance(report:ReturnType<typeof analyzeOrders>, search:string, sort:ShopSort) {
   const term = search.trim().toLowerCase()
@@ -60,7 +60,6 @@ export function shopPerformance(report:ReturnType<typeof analyzeOrders>, search:
     .map(row=>({
       ...row,
       rate:row.orders && row.effective!==null ? row.effective/row.orders : null,
-      share:report.summary.effective && row.effective!==null ? row.effective/report.summary.effective : null,
     }))
     .sort((a,b)=>(b[sort] ?? -1)-(a[sort] ?? -1))
 }

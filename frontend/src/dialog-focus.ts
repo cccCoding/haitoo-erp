@@ -39,7 +39,8 @@ export const dialogFocus: ObjectDirective<HTMLElement, DialogOptions> = {
     document.addEventListener('keydown', state.keydown)
     queueMicrotask(() => {
       if (!element.isConnected || activeDialogs[activeDialogs.length - 1] !== element) return
-      const field = element.querySelector<HTMLElement>('input:not(:disabled):not([aria-hidden="true"]), select:not(:disabled):not([aria-hidden="true"]), textarea:not(:disabled)')
+      const field = element.querySelector<HTMLElement>('[data-dialog-initial]:not(:disabled)')
+        ?? element.querySelector<HTMLElement>('input:not(:disabled):not([aria-hidden="true"]), select:not(:disabled):not([aria-hidden="true"]), textarea:not(:disabled)')
       ;(field || focusable(element)[0] || element).focus()
     })
   },
