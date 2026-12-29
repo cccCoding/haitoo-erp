@@ -69,7 +69,12 @@ def commit(db):
         raise HTTPException(409, '数据发生冲突，请刷新后重试') from exc
 
 
-class LinkInput(BaseModel):
+class SyncSettings(BaseModel):
+    sync_settlements: bool = False
+    sync_ads: bool = False
+
+
+class LinkInput(SyncSettings):
     environment_id: int
     matrix_id: int
 
@@ -121,7 +126,7 @@ def add_shop(db, user, payload: ShopInput):
         except IntegrityError as exc:
             db.rollback()
             raise HTTPException(409, '已有同名店铺，请更换名称') from exc
-        queue_matrix_link(db, user, shop.id, source, payload.matrix.environment_id, key)
+        queue_matrix_link(db, user, shop.id, source, payload.matrix, key)
     return shop
 
 
@@ -1064,6 +1069,7 @@ def matrix_choices(user: User = Depends(admin), db: Session = Depends(get_db)):
         if shop.id not in bound and sync.identity(env, shop):
             choices.append(dict(value=env.id, name=shop.name, label=label, shop_type=shop.shop_type, matrix_id=shop.id))
     return dict(choices=choices, links={l.shop_id: dict(
+        sync_settlements=l.sync_settlements, sync_ads=l.sync_ads,
         name=names.get(l.environment_id, f"矩阵店铺 #{l.matrix_shop_id}") if sync.valid(db, l) else f"原矩阵店铺 #{l.matrix_shop_id}",
         synced_at=timestamp(l.synced_at), status=('身份变化，已暂停' if not sync.valid(db, l) else
         l.error or ('同步中' if l.shop_id in busy else '已同步'))) for l in links})
@@ -1084,8 +1090,9 @@ def matrix_source(db, user, payload):
     return source, key
 
 
-def queue_matrix_link(db, user, shop_id, source, environment_id, key):
-    db.add(FinanceLink(company_id=user.company_id, shop_id=shop_id, environment_id=environment_id,
+def queue_matrix_link(db, user, shop_id, source, settings: LinkInput, key):
+    db.add(FinanceLink(company_id=user.company_id, shop_id=shop_id, environment_id=settings.environment_id,
+                       sync_settlements=settings.sync_settlements, sync_ads=settings.sync_ads,
                        matrix_shop_id=source.id, identity=key, created_by=user.id))
     db.add(FinanceSyncJob(company_id=user.company_id, shop_id=shop_id))
     record(db, user.company_id, user.id, shop_id, 'link', dict(summary=f'关联 {source.name} #{source.id}'))
@@ -1100,9 +1107,28 @@ def link_matrix(shop_id: int, payload: LinkInput, user: User = Depends(admin), d
         raise HTTPException(400, '请重新选择同公司、同类型的马来西亚店铺')
     if db.get(FinanceLink, shop_id):
         raise HTTPException(409, '店铺已关联，请刷新后重试')
-    queue_matrix_link(db, user, shop_id, source, payload.environment_id, key)
+    queue_matrix_link(db, user, shop_id, source, payload, key)
     commit(db)
     return {'queued': True}
+
+
+@router.put('/shops/{shop_id}/matrix/settings')
+def update_matrix_settings(shop_id: int, payload: SyncSettings, user: User = Depends(admin), db: Session = Depends(get_db)):
+    lock_company(db, user)
+    shops_for(db, user, [shop_id])
+    link = db.get(FinanceLink, shop_id)
+    if not link or not sync.valid(db, link):
+        raise HTTPException(409, '请检查矩阵店铺身份与类型后重新关联')
+    queued = (payload.sync_settlements and not link.sync_settlements) or (payload.sync_ads and not link.sync_ads)
+    link.sync_settlements = payload.sync_settlements
+    link.sync_ads = payload.sync_ads
+    # 保留待处理的订单匹配任务，新增同步项从历史数据开始补齐。
+    if queued:
+        db.add(FinanceSyncJob(company_id=user.company_id, shop_id=shop_id))
+    record(db, user.company_id, user.id, shop_id, 'link', dict(
+        summary=f"同步设置：结算单{'开启' if link.sync_settlements else '关闭'}，广告费用{'开启' if link.sync_ads else '关闭'}"))
+    commit(db)
+    return {'queued': queued}
 
 
 @router.delete('/shops/{shop_id}/matrix')

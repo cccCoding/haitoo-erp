@@ -1173,6 +1173,8 @@ class FinanceLink(Base):
     matrix_shop_id: Mapped[int] = mapped_column(unique=True)
     environment_id: Mapped[int] = mapped_column(unique=True)
     identity: Mapped[dict] = mapped_column(JSON)
+    sync_settlements: Mapped[bool] = mapped_column(default=False)
+    sync_ads: Mapped[bool] = mapped_column(default=False)
     created_by: Mapped[int]
     synced_at: Mapped[datetime | None]
     error: Mapped[str] = mapped_column(String(255), default="")

@@ -40,7 +40,7 @@ def scope(company, shop, environment):
 
 def sync_costs(db, link, start=None, end=None):
     # 调用方已锁定公司。多成员命中同一日期时只取最近一次有效采集。
-    if not valid(db, link):
+    if not link.sync_ads or not valid(db, link):
         return
     source = scope(link.company_id, link.matrix_shop_id, link.environment_id)
     costs = select(FinanceAdCost).where(FinanceAdCost.company_id == link.company_id,

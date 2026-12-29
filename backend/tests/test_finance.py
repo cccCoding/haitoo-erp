@@ -1216,7 +1216,7 @@ class FinanceTests(TestCase):
             db.add(MatrixShop(id=2, company_id=1, environment_id=3, name='MY', site='MY', shop_type=kind))
             db.commit()
         self.link_url = f'/finance/shops/{self.shop}/matrix'
-        self.link_data = dict(environment_id=3, matrix_id=2)
+        self.link_data = dict(environment_id=3, matrix_id=2, sync_settlements=True)
 
     def matrix_write(self, owner=2, amount=10, local=False, day=10):
         from app.hub_v5.models import MatrixEnvironment
@@ -1229,6 +1229,61 @@ class FinanceTests(TestCase):
             save_report(db, 1, owner, env, parsed)
             db.commit()
 
+    def test_sync_settings_preserve_erp_and_history(self):
+        from app.finance_sync import run_jobs
+        from app.hub_v5.ads import sync_costs
+        from app.hub_v5.models import MatrixAdDaily
+        from app.models import FinanceLink, FinanceMatch
+
+        self.matrix_setup()
+        self.matrix_write()
+        self.collect_orders('o1')
+        self.ok(self.multi(erp(), erp('new')))
+        day = date(2026, 10, 10)
+        with self.sessions() as db:
+            db.add(MatrixAdDaily(company_id=1, owner_id=2, environment_id=3, matrix_shop_id=2,
+                seller_id='1', stat_date=day, timezone='Asia/Shanghai', currency='CNY', cost=3,
+                sku_orders=0, gross_revenue=0, item_id=1, updated_at=datetime.utcnow()))
+            db.commit()
+
+        def settings(bills, ads):
+            self.ok(self.request('PUT', self.link_url+'/settings',
+                                 json=dict(sync_settlements=bills, sync_ads=ads)))
+            link = self.ok(self.request('GET', '/finance/matrix'))['links'][str(self.shop)]
+            self.assertEqual((link['sync_settlements'], link['sync_ads']), (bills, ads))
+
+        def check(bill, cost, matched=('o1', 'new')):
+            run_jobs(self.sessions)
+            with self.sessions() as db:
+                self.assertEqual(db.scalar(select(FinanceBill.settlement)), bill)
+                self.assertEqual(db.scalar(select(FinanceAdCost.amount)), cost)
+                self.assertCountEqual(db.scalars(select(FinanceMatch.order_number).where(
+                    FinanceMatch.shop_id == self.shop)).all(), matched)
+
+        self.ok(self.request('PUT', self.link_url, json=dict(environment_id=3, matrix_id=2)))
+        check(None, None, ('o1',))
+        self.collect_orders('new')
+        self.matrix_write(amount=12)
+        check(None, None)
+        settings(False, True)
+        check(None, 3)
+        settings(True, False)
+        check(12, 3)
+        with self.sessions() as db:
+            db.scalar(select(MatrixAdDaily)).cost = 6
+            db.flush()
+            sync_costs(db, db.get(FinanceLink, self.shop), day, day)
+            db.commit()
+        self.matrix_write(amount=14)
+        check(14, 3)
+        settings(True, True)
+        check(14, 6)
+        self.matrix_write(amount=16)
+        settings(False, False)  # 已排队的结算任务也要遵守关闭后的设置
+        check(14, 6)
+        self.ok(self.request('POST', self.link_url+'/sync'))
+        check(14, 6)
+
     def test_batch_matrix_import_is_atomic(self):
         from app.hub_v5.models import MatrixEnvironment, MatrixShop
         from app.models import FinanceLink, FinanceSyncJob
@@ -1240,7 +1295,7 @@ class FinanceTests(TestCase):
             db.commit()
         url = '/finance/shops/from-matrix'
         first = dict(name='跨境一', matrix=self.link_data)
-        second = dict(name='本土二', matrix=dict(environment_id=4, matrix_id=5))
+        second = dict(name='本土二', matrix=dict(environment_id=4, matrix_id=5, sync_ads=True))
         for batch, status in [([], 400), ([first, first], 400),
                               ([first, dict(second, name='测试店铺')], 409),
                               ([first, dict(second, name=' 跨境一 ')], 409),
@@ -1255,7 +1310,9 @@ class FinanceTests(TestCase):
         with self.sessions() as db:
             self.assertEqual(list(db.scalars(select(FinanceSyncJob.shop_id).order_by(FinanceSyncJob.shop_id))),
                              [s['id'] for s in shops])
-            self.assertEqual([db.get(FinanceLink, s['id']).matrix_shop_id for s in shops], [2, 5])
+            links = [db.get(FinanceLink, s['id']) for s in shops]
+            self.assertEqual([(l.matrix_shop_id, l.sync_settlements, l.sync_ads) for l in links],
+                             [(2, True, False), (5, False, True)])
 
     def test_create_from_matrix(self):
         from app.models import FinanceSyncJob
@@ -1541,6 +1598,25 @@ class FinanceTests(TestCase):
 
 
 class FinanceMigrationTests(TestCase):
+    def test_existing_links_keep_settlements_only(self):
+        with create_engine('sqlite://').begin() as conn:
+            config = alembic_config(conn)
+            command.upgrade(config, '20261227_115')
+            old = Table('finance_links', MetaData(), autoload_with=conn)
+            conn.execute(old.insert(), [dict(shop_id=i, company_id=i, matrix_shop_id=i, environment_id=i,
+                identity={'site': 'MY'}, created_by=i, error='') for i in (1, 2)])
+            ads = Table('finance_ad_costs', MetaData(), autoload_with=conn)
+            conn.execute(ads.insert(), dict(company_id=1, shop_id=1, matrix_shop_id=1,
+                cost_date=date(2026, 10, 10), currency='CNY', amount=17))
+            before = conn.execute(select(old).order_by(old.c.shop_id)).all()
+            command.upgrade(config, 'head')
+            links = Table('finance_links', MetaData(), autoload_with=conn)
+            self.assertEqual(conn.execute(select(old).order_by(old.c.shop_id)).all(), before)
+            self.assertEqual(conn.execute(select(ads.c.matrix_shop_id, ads.c.amount)).all(), [(1, 17)])
+            self.assertEqual(conn.execute(select(links.c.sync_settlements, links.c.sync_ads)).all(),
+                             [(True, False), (True, False)])
+
+
     def test_expense_notes_migration(self):
         from sqlalchemy import MetaData, Table
         with create_engine('sqlite://').begin() as conn:

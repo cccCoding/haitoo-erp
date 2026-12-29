@@ -1,4 +1,4 @@
-export const metrics={cost:'广告消耗',revenue:'广告成交金额',orders:'SKU 订单量',cpo:'平均订单成本',roi:'综合 ROI'} as const
+export const metrics={cost:'广告费用',revenue:'广告成交金额',orders:'SKU 订单量',cpo:'平均订单成本',roi:'综合 ROI'} as const
 export type Metric=keyof typeof metrics
 export type Values=Record<Metric,number|null> & {covered:number}
 export type AdShop={id:number;name:string;code:string;group:string;shop_type:string|null;currency:string|null}

@@ -70,7 +70,7 @@ function searchCosts(){
 
 const rates = ref<Rate[]>([]), rateInputs = ref<Record<string,string>>({})
 const loading = ref(false), saving = ref(false), initializing = ref(true), error = ref(''), notice = ref('')
-const tab = ref('profit'), detail = ref<Order|null>(null), shopDialog = ref<'form'|'import'|'link'|null>(null)
+const tab = ref('profit'), detail = ref<Order|null>(null), shopDialog = ref<'form'|'import'|'link'|'settings'|null>(null)
 const managedShopSearch = ref(''), editingShopId = ref<number|null>(null), shopNameInput = ref<HTMLInputElement|null>(null)
 const shopDraftName = ref(''), shopDraftType = ref<ShopType>('cross_border'), shopFormError = ref('')
 const showImport = ref(false), importShopId = ref<number|null>(null), importKind = ref<'platform'|'erp'|'advertising'>('platform'), importFile = ref<File|null>(null)
@@ -153,7 +153,13 @@ function reconcile(kind:string){
   changeTab(kind)
 }
 type MatrixChoice = {value:number; name:string; matrix_id:number; shop_type:ShopType; label:string}
-const matrix=ref<{choices:MatrixChoice[];links:Record<number,any>}>({choices:[],links:{}})
+type SyncSettings = {sync_settlements:boolean; sync_ads:boolean}
+type MatrixLink = SyncSettings & {name:string; status:string; synced_at:string|null}
+const syncDraft=ref<SyncSettings>({sync_settlements:false,sync_ads:false})
+function syncLabel(link:SyncSettings){
+  return [link.sync_settlements && '结算单',link.sync_ads && '广告费用'].filter(Boolean).join('、') || '仅订单匹配'
+}
+const matrix=ref<{choices:MatrixChoice[];links:Record<number,MatrixLink>}>({choices:[],links:{}})
 const matrixNames=ref<Record<string,string>>({})
 const matrixLoading=ref(false), matrixFailed=ref(false)
 const matrixSearch=ref(''), selectedEnv=ref('')
@@ -165,7 +171,7 @@ const matrixOptions=computed(()=>{
 const selectedChoice=computed(()=>matrixOptions.value.find(c=>choiceKey(c)===selectedEnv.value))
 const matrixBatch=computed(()=>matrix.value.choices
   .filter(c=>choiceKey(c) in matrixNames.value)
-  .map(c=>({name:matrixNames.value[choiceKey(c)].trim(),matrix:{environment_id:c.value,matrix_id:c.matrix_id}})))
+  .map(c=>({name:matrixNames.value[choiceKey(c)].trim(),matrix:{environment_id:c.value,matrix_id:c.matrix_id,...syncDraft.value}})))
 const batchError=computed(()=>{
   if(matrixBatch.value.length!==Object.keys(matrixNames.value).length)return '部分已选店铺已不可导入，请清空后重新选择'
   if(matrixBatch.value.length>500)return '一次最多导入 500 家店铺'
@@ -197,22 +203,23 @@ async function refreshMatrix(){
     if(!disposed && request===matrixRequest){matrixFailed.value=true;fail(e)}
   }finally{if(request===matrixRequest)matrixLoading.value=false}
 }
-async function matrixAction(action:'link'|'unlink'|'sync',shop:Shop){
+async function matrixAction(action:'link'|'unlink'|'sync'|'settings',shop:Shop){
   if(saving.value)return
   if(action==='unlink'&&!confirm('解除“'+shop.name+'”的矩阵关联？历史账单和人工归属会保留。仅依靠该关联匹配的 ERP 订单将退回待匹配。'))return
   const url='/finance/shops/'+shop.id+'/matrix'
   saving.value=true;shopFormError.value='';error.value=''
   try{
     if(action==='unlink')await api.delete(url,auth())
+    else if(action==='settings')await api.put(url+'/settings',syncDraft.value,auth())
     else if(action==='sync')await api.post(url+'/sync',{},auth())
     else {
       const choice=selectedChoice.value
       if(!choice)return
-      await api.put(url,{environment_id:choice.value,matrix_id:choice.matrix_id},auth())
+      await api.put(url,{environment_id:choice.value,matrix_id:choice.matrix_id,...syncDraft.value},auth())
     }
     shopDialog.value=null
     selectedEnv.value=''
-    notice.value=shop.name+(action==='unlink'?' 已解除关联':' 已提交同步任务')
+    notice.value=shop.name+(action==='unlink'?' 已解除关联':action==='settings'?' 已保存同步设置':' 已提交同步任务')
     await refreshMatrix()
   }catch(e){shopFormError.value=fail(e)}finally{saving.value=false}
 }
@@ -321,7 +328,7 @@ const importRule = computed(() => importKind.value==='advertising' ? '同日期�
 function shopTypeLabel(value:ShopType) { return value==='local' ? '本土店' : '跨境店' }
 function shopName(id:number) { return shops.value.find(s => s.id===id)?.name || '店铺已删除' }
 function amount(value:string|null) { if(value===null) return '—'; const [whole, cents='00']=value.split('.'); return `¥ ${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${cents.padEnd(2,'0')}` }
-function date(value:string) { return new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}) }
+function date(value:string|null) { if(!value)return '—'; return new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}) }
 function fail(e:any) {
   if (e.response?.status===401) emit('unauthorized')
   const value = e.response?.data?.detail
@@ -340,7 +347,9 @@ async function loadShops() {
   const {data}=await api.get('/finance/shops',auth()); if (disposed) return
   shops.value=data
 }
-function openShopDialog(shop?:Shop,mode:'form'|'link'|'import'='form') {
+function openShopDialog(shop?:Shop,mode:'form'|'link'|'import'|'settings'='form') {
+  const link=mode==='settings' && shop ? matrix.value.links[shop.id] : undefined
+  syncDraft.value={sync_settlements:link?.sync_settlements ?? false,sync_ads:link?.sync_ads ?? false}
   selectedEnv.value=''
   matrixSearch.value=''
   matrixNames.value={}
@@ -805,25 +814,27 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
       </div>
       <div class="finance-table-scroll">
         <table class="finance-table shop-list" aria-label="财务店铺列表">
-          <thead><tr><th>店铺名称</th><th>店铺类型</th><th>TK 矩阵店铺</th><th>同步状态</th><th>最近同步</th><th>操作</th></tr></thead>
+          <thead><tr><th>店铺名称</th><th>店铺类型</th><th>TK 矩阵店铺</th><th>同步选项</th><th>同步状态</th><th>最近同步</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="shop in visibleShops" :key="shop.id">
               <td><strong>{{shop.name}}</strong><small>{{shop.has_platform_data?'已有后台账单':'暂无后台账单'}}</small></td>
               <td>{{shopTypeLabel(shop.shop_type)}}</td>
               <td>{{matrix.links[shop.id]?.name || '未关联'}}</td>
+              <td>{{matrix.links[shop.id] ? syncLabel(matrix.links[shop.id]) : '—'}}</td>
               <td><span :class="{'warning':matrix.links[shop.id] && !['已同步','同步中'].includes(matrix.links[shop.id].status)}">{{matrix.links[shop.id]?.status || '手动导入'}}</span></td>
-              <td>{{matrix.links[shop.id]?.synced_at ? date(matrix.links[shop.id].synced_at) : '—'}}</td>
+              <td>{{date(matrix.links[shop.id]?.synced_at)}}</td>
               <td><div class="finance-shop-actions">
                 <button :disabled="saving" @click="openShopDialog(shop)">编辑</button>
                 <template v-if="matrix.links[shop.id]">
-                  <button :disabled="saving || matrix.links[shop.id].status==='同步中'" @click="matrixAction('sync',shop)">重新同步</button>
+                  <button :disabled="saving" @click="openShopDialog(shop,'settings')">同步设置</button>
+                  <button v-if="matrix.links[shop.id].sync_settlements || matrix.links[shop.id].sync_ads" :disabled="saving || matrix.links[shop.id].status==='同步中'" @click="matrixAction('sync',shop)">重新同步</button>
                   <button :disabled="saving" @click="matrixAction('unlink',shop)">解除关联</button>
                 </template>
                 <button v-else :disabled="saving" @click="openShopDialog(shop,'link')">关联 TK 矩阵</button>
                 <button class="remove-shop" :disabled="saving" :aria-label="'删除店铺 '+shop.name" @click="openDeletion(shop.id)">删除</button>
               </div></td>
             </tr>
-            <tr v-if="!managedShops.length"><td colspan="6" class="empty">{{shops.length?'未找到匹配的店铺':'暂无店铺，点击「新增店铺」开始添加'}}</td></tr>
+            <tr v-if="!managedShops.length"><td colspan="7" class="empty">{{shops.length?'未找到匹配的店铺':'暂无店铺，点击「新增店铺」开始添加'}}</td></tr>
           </tbody>
         </table>
       </div>
@@ -852,45 +863,55 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
       </form>
     </div>
     <div v-if="shopDialog" class="modal-backdrop" @click.self="closeShopDialog">
-      <section v-dialog-focus="{close:closeShopDialog,busy:saving}" class="modal-card finance-modal" :class="{'matrix-picker':shopDialog!=='form'}" role="dialog" aria-modal="true" aria-labelledby="shop-dialog-title">
-        <h2 id="shop-dialog-title">{{shopDialog==='link'?'关联 TK 矩阵':editingShop?'编辑店铺':'新增店铺'}}</h2>
+      <section v-dialog-focus="{close:closeShopDialog,busy:saving}" class="modal-card finance-modal" :class="{'matrix-picker':shopDialog!=='form','sync-settings':shopDialog==='settings'}" role="dialog" aria-modal="true" aria-labelledby="shop-dialog-title">
+        <h2 id="shop-dialog-title">{{shopDialog==='settings'?'同步设置':shopDialog==='link'?'关联 TK 矩阵':editingShop?'编辑店铺':'新增店铺'}}</h2>
         <nav v-if="!editingShop" class="finance-tabs" aria-label="新增方式">
           <button :class="{active:shopDialog==='form'}" :disabled="saving" @click="openShopDialog()">手动新增</button>
           <button :class="{active:shopDialog==='import'}" :disabled="saving" @click="openShopDialog(undefined,'import')">从 TK 矩阵导入</button>
         </nav>
         <template v-if="shopDialog!=='form'">
           <p v-if="editingShop" class="matrix-target">财务店铺 <strong>{{editingShop.name}}</strong> · {{shopTypeLabel(editingShop.shop_type)}} · 马来西亚</p>
-          <input v-model="matrixSearch" type="search" aria-label="搜索 TK 店铺" placeholder="搜索 TK 店铺名称或编号" :disabled="saving" @input="selectedEnv='';shopFormError=''"/>
-          <div class="matrix-caption">
-            <template v-if="shopDialog==='import'">
-              <label><input type="checkbox" :checked="allVisibleSelected" :disabled="saving||!matrixOptions.length"
-                @change="selectMatrix(matrixOptions,!allVisibleSelected)" />全选{{matrixSearch.trim()?'搜索结果':''}}（{{matrixOptions.length}}）</label>
-              <span>已选 {{Object.keys(matrixNames).length}} 家 <button :disabled="saving||!Object.keys(matrixNames).length" @click="matrixNames={};shopFormError=''">清空</button></span>
-            </template>
-            <template v-else>选择 TK 店铺 <span>共 {{matrixOptions.length}} 家</span></template>
-          </div>
-          <div class="matrix-options" :role="editingShop?'radiogroup':'group'" aria-label="可关联的 TK 店铺">
-            <div v-for="choice in matrixOptions" :key="choiceKey(choice)" class="matrix-row">
-              <label :class="{chosen:editingShop?selectedEnv===choiceKey(choice):choiceKey(choice) in matrixNames}">
-                <input v-if="editingShop" v-model="selectedEnv" type="radio" name="finance-matrix-shop" :value="choiceKey(choice)" :disabled="saving" @change="shopFormError=''"/>
-                <input v-else type="checkbox" :checked="choiceKey(choice) in matrixNames" :disabled="saving"
-                  @change="selectMatrix([choice],!(choiceKey(choice) in matrixNames))"/>
-                <span>{{choice.label}} · {{shopTypeLabel(choice.shop_type)}}</span>
-              </label>
-              <label v-if="!editingShop && choiceKey(choice) in matrixNames" class="matrix-name">财务店名
-                <input v-model="matrixNames[choiceKey(choice)]" :aria-label="choice.label+' 的财务店名'" maxlength="120" :disabled="saving" @input="shopFormError=''"/>
-              </label>
+          <template v-if="shopDialog!=='settings'">
+            <input v-model="matrixSearch" type="search" aria-label="搜索 TK 店铺" placeholder="搜索 TK 店铺名称或编号" :disabled="saving" @input="selectedEnv='';shopFormError=''"/>
+            <div class="matrix-caption">
+              <template v-if="shopDialog==='import'">
+                <label><input type="checkbox" :checked="allVisibleSelected" :disabled="saving||!matrixOptions.length"
+                  @change="selectMatrix(matrixOptions,!allVisibleSelected)" />全选{{matrixSearch.trim()?'搜索结果':''}}（{{matrixOptions.length}}）</label>
+                <span>已选 {{Object.keys(matrixNames).length}} 家 <button :disabled="saving||!Object.keys(matrixNames).length" @click="matrixNames={};shopFormError=''">清空</button></span>
+              </template>
+              <template v-else>选择 TK 店铺 <span>共 {{matrixOptions.length}} 家</span></template>
             </div>
-            <p v-if="matrixFailed">店铺列表加载失败，<button @click="refreshMatrix()">重试</button></p>
-            <p v-else-if="!matrixOptions.length">{{matrixLoading?'正在加载店铺…':matrixSearch.trim()?'未找到匹配的店铺，请更换关键词':editingShop?'暂无可关联的同类型 TK 店铺':'暂无可导入的马来西亚 TK 店铺，已关联的店铺不会重复显示'}}</p>
+            <div class="matrix-options" :role="editingShop?'radiogroup':'group'" aria-label="可关联的 TK 店铺">
+              <div v-for="choice in matrixOptions" :key="choiceKey(choice)" class="matrix-row">
+                <label :class="{chosen:editingShop?selectedEnv===choiceKey(choice):choiceKey(choice) in matrixNames}">
+                  <input v-if="editingShop" v-model="selectedEnv" type="radio" name="finance-matrix-shop" :value="choiceKey(choice)" :disabled="saving" @change="shopFormError=''"/>
+                  <input v-else type="checkbox" :checked="choiceKey(choice) in matrixNames" :disabled="saving"
+                    @change="selectMatrix([choice],!(choiceKey(choice) in matrixNames))"/>
+                  <span>{{choice.label}} · {{shopTypeLabel(choice.shop_type)}}</span>
+                </label>
+                <label v-if="!editingShop && choiceKey(choice) in matrixNames" class="matrix-name">财务店名
+                  <input v-model="matrixNames[choiceKey(choice)]" :aria-label="choice.label+' 的财务店名'" maxlength="120" :disabled="saving" @input="shopFormError=''"/>
+                </label>
+              </div>
+              <p v-if="matrixFailed">店铺列表加载失败，<button @click="refreshMatrix()">重试</button></p>
+              <p v-else-if="!matrixOptions.length">{{matrixLoading?'正在加载店铺…':matrixSearch.trim()?'未找到匹配的店铺，请更换关键词':editingShop?'暂无可关联的同类型 TK 店铺':'暂无可导入的马来西亚 TK 店铺，已关联的店铺不会重复显示'}}</p>
+            </div>
+            <p v-if="shopDialog==='import' && batchError" class="finance-invalid" role="alert">{{batchError}}</p>
+          </template>
+          <div class="sync-options" role="group" aria-label="自动同步数据">
+            <strong>{{shopDialog==='import'?'本批店铺自动同步':'自动同步'}}</strong>
+            <label><input type="checkbox" v-model="syncDraft.sync_settlements" :disabled="saving"/>结算单</label>
+            <label><input type="checkbox" v-model="syncDraft.sync_ads" :disabled="saving" aria-describedby="ad-sync-warning"/>广告费用</label>
+            <p id="ad-sync-warning" class="ad-sync-warning">如店铺广告有使用净销售额模式，<strong>请勿同步广告费用</strong>，该模式广告费用在结算时扣减。</p>
+            <p>开启后补同步历史数据，关闭后保留已有数据。ERP 订单始终自动匹配。</p>
           </div>
-          <p v-if="shopDialog==='import' && batchError" class="finance-invalid" role="alert">{{batchError}}</p>
           <p v-if="shopFormError" role="alert" class="finance-invalid">{{shopFormError}}</p>
           <div class="modal-actions">
-            <span>关联后自动匹配历史及新增订单，并同步结算。</span>
+            <span>{{syncLabel(syncDraft)}}</span>
             <button :disabled="saving" @click="closeShopDialog">取消</button>
-            <button v-if="editingShop" class="primary" :disabled="!selectedChoice||saving||matrixFailed" @click="matrixAction('link',editingShop)">{{saving?'正在关联…':'关联并同步'}}</button>
-            <button v-else class="primary" :disabled="!matrixBatch.length||saving||matrixFailed||!!batchError" @click="importMatrixShops">{{saving?'正在导入…':'导入并同步'+(matrixBatch.length?'（'+matrixBatch.length+'）':'')}}</button>
+            <button v-if="shopDialog==='settings' && editingShop" class="primary" :disabled="saving" @click="matrixAction('settings',editingShop)">{{saving?'正在保存…':'保存设置'}}</button>
+            <button v-else-if="editingShop" class="primary" :disabled="!selectedChoice||saving||matrixFailed" @click="matrixAction('link',editingShop)">{{saving?'正在关联…':'确认关联'}}</button>
+            <button v-else class="primary" :disabled="!matrixBatch.length||saving||matrixFailed||!!batchError" @click="importMatrixShops">{{saving?'正在导入…':'确认导入'+(matrixBatch.length?'（'+matrixBatch.length+'）':'')}}</button>
           </div>
         </template>
         <form v-else @submit.prevent="saveShop">
@@ -1060,6 +1081,11 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
 .finance-table td.wrap{white-space:normal;overflow-wrap:anywhere;max-width:480px}
 .finance-actions>input,.finance-actions>select{max-width:250px}
 .finance-modal.matrix-picker{width:720px;height:min(640px,90dvh);display:flex;flex-direction:column}
+.finance-modal.matrix-picker.sync-settings{width:520px;height:auto}
+.sync-options{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px;margin-top:12px;padding:14px 16px;background:var(--erp-surface-subtle);border-radius:10px;font-size:14px}
+.sync-options label{margin:0;flex-direction:row;align-items:center;gap:7px;cursor:pointer}
+.sync-options p{width:100%;margin:0;font-size:13px;color:var(--erp-muted);line-height:1.6}
+.sync-options .ad-sync-warning{color:#92400e;background:#fffbeb;border-radius:6px;padding:8px 10px;box-sizing:border-box}
 .matrix-picker h2{margin-bottom:10px}
 .matrix-picker .finance-tabs{flex:none}
 .matrix-picker .matrix-target{overflow-wrap:anywhere;margin-bottom:18px}

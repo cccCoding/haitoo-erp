@@ -2364,7 +2364,7 @@ class MatrixTests(SupplyFixture,unittest.TestCase):
                     key = finance_match.identity(db.get(MatrixEnvironment,self.env), db.get(MatrixShop,shop))
                     db.add(FinanceShop(id=87, company_id=1, name='广告店铺'))
                     db.add(FinanceLink(company_id=1, shop_id=87, matrix_shop_id=shop, environment_id=self.env,
-                                       identity=key, created_by=1))
+                                       identity=key, created_by=1, sync_ads=True))
                     db.add(FinanceAdCost(company_id=1, shop_id=87, cost_date=today, currency='USD', amount=42))
                     job = FinanceSyncJob(company_id=1, shop_id=87, numbers=None)
                     db.add(job)

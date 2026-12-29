@@ -16,10 +16,13 @@ logger = logging.getLogger(__name__)
 PAGE = 400
 
 
-def enqueue(db, company, environment_id, numbers):
+def enqueue(db, company, environment_id, numbers, *, settlements=False):
     if numbers:
-        shop = db.scalar(select(FinanceLink.shop_id).where(
-            FinanceLink.company_id == company, FinanceLink.environment_id == environment_id))
+        query = select(FinanceLink.shop_id).where(
+            FinanceLink.company_id == company, FinanceLink.environment_id == environment_id)
+        if settlements:
+            query = query.where(FinanceLink.sync_settlements)
+        shop = db.scalar(query)
         if shop:
             db.add(FinanceSyncJob(company_id=company, shop_id=shop, numbers=sorted(numbers)))
 
@@ -56,7 +59,7 @@ def apply_lines(db, order, bills, incoming, link):
         bill.source_details = details
 
 
-def sync_page(db, link, numbers, model):
+def sync_bills(db, link, numbers, model):
     local = model is MatrixLocalSettlementLine
     data = defaultdict(lambda: defaultdict(dict))
     for number, owner, line in db.execute(select(Source.order_number, Source.owner_id, model)
@@ -117,6 +120,11 @@ def sync_page(db, link, numbers, model):
             db.delete(dispute)
         apply_lines(db, order, old, incoming, link)
     db.flush()
+    return conflicts
+
+
+def sync_page(db, link, numbers, model):
+    conflicts = sync_bills(db, link, numbers, model) if link.sync_settlements else 0
     result = route_orders(db, link.company_id, numbers)
     record(db, link.company_id, 0, link.shop_id, "matrix", dict(
         summary=f"检查 {len(numbers)} 单，账单冲突 {conflicts} 单，补配 ERP {sum(sum(v.values()) for v in result['shops'].values())} 单"))
@@ -139,11 +147,14 @@ def process(db, job):
         return
     model = MatrixLocalSettlementLine if link.identity["type"] == "local" else MatrixSettlementLine
     if job.numbers is None:
-        if not job.cursor:
+        if not job.cursor and link.sync_ads:
             from .hub_v5.ads import sync_costs
             sync_costs(db, link)
+        eligible = Source.order_created_at.is_not(None)
+        if link.sync_settlements:
+            eligible = eligible | exists().where(model.order_id == Source.id)
         numbers = list(db.scalars(select(Source.order_number).where(*source_scope(link),
-            Source.order_number > job.cursor, (Source.order_created_at.is_not(None) | exists().where(model.order_id == Source.id)))
+            Source.order_number > job.cursor, eligible)
             .distinct().order_by(Source.order_number).limit(PAGE)))
     else:
         numbers = job.numbers[:PAGE]

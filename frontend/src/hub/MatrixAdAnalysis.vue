@@ -23,7 +23,7 @@ const active=computed(()=>Object.entries(presets).find(([key])=>{
   const value=preset(key as Preset)
   return value.start===range.value.start&&value.end===range.value.end
 })?.[0])
-const columns={name:'店铺',cost:'广告消耗',revenue:'广告成交金额',orders:'SKU 订单量',cpo:'平均订单成本',roi:'ROI',balance:'广告余额',updated_at:'最近采集'}
+const columns={name:'店铺',cost:'广告费用',revenue:'广告成交金额',orders:'SKU 订单量',cpo:'平均订单成本',roi:'ROI',balance:'广告余额',updated_at:'最近采集'}
 type SortKey=keyof typeof columns
 const sort=ref<SortKey>('cost'),asc=ref(false)
 function order(key:SortKey){
