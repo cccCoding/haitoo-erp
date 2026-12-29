@@ -822,7 +822,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
             <button v-for="group in templateGroups" :key="group.id" type="button" :class="{selected:activeTemplateGroupId===group.id}" :aria-pressed="activeTemplateGroupId===group.id" @click="activeTemplateGroupId=group.id">{{group.name}}</button>
           </section>
           <section class="supply-template-results">
-            <div class="section-heading"><h2>{{activeTemplateGroupName}}</h2><span>共 {{filteredTemplates.length}} 个模板</span></div>
+            <div class="section-heading"><h2>{{activeTemplateGroupName}}</h2><span>{{filteredTemplates.length}} 个模板</span></div>
             <div class="supply-template-grid">
               <article v-for="item in filteredTemplates" :key="item.id" class="supply-card">
                 <div class="supply-template-cover">
@@ -857,7 +857,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
         </div>
       </section>
       <section v-else-if="tab==='strategies'">
-        <div class="supply-section-heading"><p>每个链接 5–9 个素材 SKU，每次生成 10–50 个商品组。同一账号每个 SKU 累计最多用于 3 个成功商品链接，含历史记录；重复下载 Excel 不计次。</p><button class="primary" :disabled="!!busy" @click="editStrategy()">新增策略</button></div>
+        <div class="supply-section-heading"><p>每个链接 5–9 个素材 SKU，每次生成 10–50 个商品组。同一账号每个 SKU 累计最多用于 3 个成功商品链接，含历史记录；重复下载 Excel 不计次。</p><button class="primary erp-add" :disabled="!!busy" @click="editStrategy()">新增策略</button></div>
         <div class="supply-table-wrap"><table><thead><tr><th>策略</th><th>产品模板</th><th>站点</th><th>类目库/店铺类型</th><th>类目</th><th>售价</th><th>生成数量</th><th>标题方式</th><th>侵权筛选</th><th>操作</th></tr></thead><tbody><tr v-for="row in strategies" :key="row.id"><td>{{row.name}}</td><td>{{templateLabel(row.template_id)}}</td><td>{{titleMarket(row.title_site || 'MY').siteName}}</td><td>{{strategyCatalogLabel(row.category_catalog_id)}}</td><td>{{row.category_name}}</td><td>{{row.price}}</td><td>{{row.sku_count}} SKU × {{row.link_count}} 链接</td><td>{{row.title_mode==='my_titles'?'我的标题':'词库生成'}}</td><td>{{infringementLabels[row.infringement_filter || 'include']}}</td><td><div class="supply-actions"><button class="primary" :disabled="!!busy || myActiveJob" @click="submitStrategy(row)">{{busy===`submit-${row.id}`?'提交中…':'生成表格'}}</button><button :disabled="!!busy" @click="editStrategy(row)">编辑</button><button class="danger" :disabled="!!busy" @click="deleteStrategy(row)">删除</button></div></td></tr></tbody></table></div><p v-if="myActiveJob" class="supply-help">你有一个未完成任务，完成或取消后可再次提交。</p><p v-if="!strategies.length" class="empty">尚未配置策略，创建策略后即可生成表格。</p>
       </section>
       <section v-else-if="titleWorkspace" class="supply-title-workspace" :aria-label="managingTitles ? '模板标题库' : '我的标题'">
@@ -978,14 +978,14 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
             <tbody><tr v-for="row in managers" :key="row.id"><td>{{row.name}}</td><td>{{row.group_name || '未分组'}}</td><td class="supply-email">{{row.email}}</td></tr></tbody>
           </table>
         </div><p v-if="!managers.length && busy!=='load-users' && !loading" class="empty">暂无已授予货盘管理权限的人员。</p>
-        <div class="supply-section-heading"><h3>货盘代理</h3><button v-if="canAdmin" class="secondary" :disabled="!!busy" @click="editAgent()">新增货盘代理</button></div>
+        <div class="supply-section-heading"><h3>货盘代理</h3><button v-if="canAdmin" class="secondary erp-add" :disabled="!!busy" @click="editAgent()">新增货盘代理</button></div>
         <div class="supply-table-wrap">
           <table>
             <thead><tr><th>ID</th><th>创建时间</th><th>姓名</th><th v-if="canAdmin">操作</th></tr></thead>
             <tbody><tr v-for="row in agents" :key="row.id"><td>{{row.id}}</td><td>{{supplyTime(row.created_at)}}</td><td>{{row.name}}</td><td v-if="canAdmin"><button :disabled="!!busy" @click="editAgent(row)">编辑</button></td></tr></tbody>
           </table>
         </div><p v-if="!agents.length" class="empty">暂无代理。</p>
-        <div class="supply-section-heading"><h3>货盘用户</h3><button v-if="canAdmin" class="secondary" :disabled="!!busy || !agents.length" @click="editUser()">创建货盘用户</button></div><p class="supply-help">账号由公司管理员创建，并绑定代理。“使用矩阵”默认关闭，开启后仅可访问本人矩阵数据；账号停用或到期后不可使用。{{canAdmin?'可在编辑中直接修改到期时间；修改时间或续期不会解除停用，恢复不会延长有效期。':'货盘管理员可查看用户信息，账号管理由公司管理员处理。'}}</p>
+        <div class="supply-section-heading"><h3>货盘用户</h3><button v-if="canAdmin" class="secondary erp-add" :disabled="!!busy || !agents.length" @click="editUser()">创建货盘用户</button></div><p class="supply-help">账号由公司管理员创建，并绑定代理。“使用矩阵”默认关闭，开启后仅可访问本人矩阵数据；账号停用或到期后不可使用。{{canAdmin?'可在编辑中直接修改到期时间；修改时间或续期不会解除停用，恢复不会延长有效期。':'货盘管理员可查看用户信息，账号管理由公司管理员处理。'}}</p>
         <form class="supply-filters supply-user-filters" @submit.prevent="searchUsers"><label>搜索<input v-model="userSearch" type="search" placeholder="姓名、邮箱或代理名称" :disabled="usersLoading || !!busy"/></label><button class="primary" :disabled="usersLoading || !!busy">查询</button></form>
         <p v-if="usersLoading" class="supply-help" role="status">正在加载货盘用户…</p>
         <div class="supply-table-wrap" :aria-busy="usersLoading"><table><thead><tr><th>用户</th><th>邮箱</th><th>代理</th><th>状态</th><th>使用到期</th><th>使用矩阵</th><th v-if="canAdmin">操作</th></tr></thead><tbody><tr v-for="row in users" :key="row.id"><td>{{row.name}}</td><td class="supply-email">{{row.email}}</td><td>{{row.agent_name || agents.find(agent=>agent.id===row.agent_id)?.name || '—'}}</td><td>{{accountStatus(row)}}</td><td>{{supplyTime(row.supply_expires_at)}}</td><td><div class="supply-matrix-switch"><button type="button" role="switch" class="supply-matrix-toggle" :aria-checked="!!row.matrix_enabled" :aria-busy="busy===`matrix-${row.id}`" :disabled="!canAdmin||!!busy||(!row.matrix_enabled&&(!row.is_active||row.expired))" :aria-label="`允许 ${row.name} 使用矩阵`" @click="toggleUserMatrix(row)"><span aria-hidden="true"></span></button></div></td><td v-if="canAdmin"><div class="supply-actions"><button :disabled="!!busy" @click="editUser(row)">编辑</button><button :disabled="!!busy" @click="renewUser=row;renewMonths=12;dialogError=''">续期</button><button :class="{danger:row.is_active}" :disabled="!!busy" @click="toggleUser(row)">{{row.is_active?'停用':'恢复'}}</button></div></td></tr></tbody></table></div><p v-if="!users.length && !usersLoading" class="empty">{{appliedUserSearch ? '没有符合搜索条件的货盘用户。' : '暂无货盘用户。'}}</p>
@@ -1221,7 +1221,7 @@ onUnmounted(() => { window.removeEventListener('resize', clearListingHoverPrevie
 .supply-material-list code{display:block;max-width:260px;overflow-wrap:anywhere}
 .supply-material-list .material-list-thumbnail img{width:50px;height:64px;object-fit:cover}
 .supply-template-toolbar{display:flex;align-items:end;flex-wrap:wrap;gap:12px;margin-bottom:20px}
-.supply-template-toolbar .supply-template-search{width:280px;max-width:100%;height:42px}
+.supply-template-toolbar .supply-template-search{width:280px;max-width:100%}
 .supply-template-toolbar label{width:180px;max-width:100%}
 .supply-template-toolbar select{margin:0}
 .supply-template-layout{grid-template-columns:190px minmax(0,1fr)}

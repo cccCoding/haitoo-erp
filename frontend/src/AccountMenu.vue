@@ -16,6 +16,7 @@ const open = ref(false)
 const now = ref(Date.now())
 const dayMs = 24 * 60 * 60 * 1000
 const accountName = computed(() => props.name.trim() || '我的账号')
+const roleLabel = computed(() => props.member?.role.replace(/^普通/, ''))
 const initial = computed(() => Array.from(accountName.value)[0]?.toLocaleUpperCase())
 const expiry = computed(() => supplyExpiryInput(props.expiresAt))
 const expiryDate = computed(() => expiry.value.split('T')[0].replace(/-/g, '/'))
@@ -103,6 +104,7 @@ onUnmounted(() => {
       ref="trigger"
       type="button"
       class="account-trigger"
+      :title="accountName + ' · ' + (roleLabel || expirySummary)"
       :aria-expanded="open"
       :aria-controls="panelId"
       @click="toggle"
@@ -112,7 +114,7 @@ onUnmounted(() => {
         <strong class="account-name" :title="accountName">{{ accountName }}</strong>
         <span v-if="member" class="account-meta">
           <i class="account-dot member-dot" aria-hidden="true"></i>
-          <span class="account-summary">{{ member.role.replace(/^普通/, '') }}</span>
+          <span class="account-summary">{{ roleLabel }}</span>
         </span>
         <span v-else class="account-meta">
           <i class="account-dot" :class="`is-${tone}`" aria-hidden="true"></i>
@@ -169,9 +171,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.account-menu { position:relative; flex:0 1 auto; min-width:0; max-width:100%; }
+.account-menu { position:relative; flex:none; margin-top:12px; }
 .account-trigger {
-  display:flex; align-items:center; gap:10px; width:260px; max-width:100%; min-height:56px; padding:7px 10px 7px 8px;
+  display:flex; align-items:center; gap:10px; width:100%; min-height:56px; padding:7px 10px 7px 8px;
   border:1px solid var(--erp-border); border-radius:14px; background:var(--erp-surface); text-align:start;
   box-shadow:0 1px 2px rgb(var(--erp-shadow-rgb) / 4%);
   transition:border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
@@ -212,15 +214,16 @@ onUnmounted(() => {
   color:#8a97ab; transition:transform .18s ease, color .16s ease, background-color .16s ease;
 }
 .account-trigger:hover .account-chevron { background:var(--erp-surface-subtle); color:var(--erp-text-secondary); }
-.account-trigger[aria-expanded='true'] .account-chevron { transform:rotate(180deg); }
+.account-trigger[aria-expanded='false'] .account-chevron { transform:rotate(180deg); }
 .account-panel {
-  position:absolute; z-index:30; top:calc(100% + 10px); inset-inline:0;
+  position:absolute; z-index:30; bottom:calc(100% + 10px); left:0;
+  width:min(260px, calc(100vw - 32px)); max-height:calc(100dvh - 96px); overflow-y:auto;
   padding:8px; border:1px solid var(--erp-border); border-radius:14px; background:var(--erp-surface);
   box-shadow:0 18px 36px -14px rgb(var(--erp-shadow-rgb) / 24%), 0 2px 8px rgb(var(--erp-shadow-rgb) / 5%);
-  transform-origin:top right;
+  transform-origin:bottom left;
 }
 .account-pop-enter-active,.account-pop-leave-active { transition:opacity .15s ease, transform .15s ease; }
-.account-pop-enter-from,.account-pop-leave-to { opacity:0; transform:translateY(-4px) scale(.985); }
+.account-pop-enter-from,.account-pop-leave-to { opacity:0; transform:translateY(4px) scale(.985); }
 .account-card {
   display:grid; gap:7px; padding:12px 13px 11px; border-radius:10px;
   background:var(--erp-surface-subtle); box-shadow:inset 0 0 0 1px rgb(var(--erp-shadow-rgb) / 4%);
@@ -261,12 +264,9 @@ onUnmounted(() => {
 .account-action svg { flex:none; color:var(--erp-muted); transition:color .14s ease; }
 .logout-button:hover { background:#fff0f2; color:#b7475d; }
 .logout-button:hover svg { color:#b7475d; }
-@media (max-width:560px) {
-  .account-trigger { width:auto; min-height:50px; gap:8px; padding:6px 8px 6px 6px; border-radius:12px; }
-  .account-avatar { width:32px; height:32px; font-size:13px; }
-  .account-name { font-size:13px; }
-  .account-summary { font-size:11px; }
-  .account-panel { inset-inline:auto 0; width:min(280px, calc(100vw - 24px)); }
+@media (max-width:1000px) {
+  .account-trigger { min-height:44px; justify-content:center; padding:0; border-radius:12px; }
+  .account-copy,.account-chevron { display:none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .account-trigger,.account-chevron,.account-pop-enter-active,.account-pop-leave-active,.account-action,.account-action svg { transition:none; }

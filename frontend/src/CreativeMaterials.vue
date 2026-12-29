@@ -707,7 +707,7 @@ watch([galleryFolderId, creatorId, page, pageSize], ([folderId, creator], [previ
           </div>
         </div>
         <div class="library-actions">
-          <button v-if="canManageFolders && (!currentFolder || currentFolder.depth < leafDepth)" type="button" class="secondary"
+          <button v-if="canManageFolders && (!currentFolder || currentFolder.depth < leafDepth)" type="button" class="secondary erp-add"
             @click="openDialog({ kind: 'create', parent: currentFolder ?? null })">{{ currentFolder ? '新建子目录' : '新建一级目录' }}</button>
           <CreativeActionMenu v-if="canManageFolders && currentFolder" :key="currentFolder.id" label="目录操作" :actions="folderActions"
             @select="openDialog({ kind: $event, folder: currentFolder })" />

@@ -176,7 +176,7 @@ onUnmounted(() => session.abort())
           <option v-for="(label, value) in statusLabels" :key="value" :value="value">{{ label }}</option>
         </select>
       </label>
-      <button v-if="canCreate" type="button" class="primary" :disabled="loading || claimingId !== null" @click="openCreate">创建任务</button>
+      <button v-if="canCreate" type="button" class="primary erp-add" :disabled="loading || claimingId !== null" @click="openCreate">创建任务</button>
     </div>
     <p v-if="claimError" class="error" role="alert">{{ claimError }}</p>
     <p v-if="listError" class="error" role="alert">{{ listError }} <button type="button" class="secondary compact" @click="loadTasks()">重试</button></p>

@@ -609,7 +609,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
             :disabled="saving||initializing"/>
           <label v-if="tab==='expenses'">备注<input v-model="expenseSearch" type="search" maxlength="523" placeholder="搜索备注关键词" @keyup.enter="searchCosts"/></label>
           <button class="primary finance-query" :disabled="listLoading||saving||initializing||!!costQueryError" @click="searchCosts">{{listLoading?'查询中…':'查询'}}</button>
-          <button v-if="tab==='expenses'" class="primary finance-query" :disabled="saving||!shops.length" @click="expenseForm()">＋ 记一笔</button>
+          <button v-if="tab==='expenses'" class="primary finance-query erp-add" :disabled="saving||!shops.length" @click="expenseForm()">记一笔</button>
         </template>
         <template v-else>
         <FinanceDateRangePicker :preset-keys="['lastMonth','thisMonth','last30','last90','last180','last365']" v-model:start="start" v-model:end="end" :disabled="saving || initializing"/>
@@ -809,7 +809,7 @@ onUnmounted(() => { clearInterval(polling); document.removeEventListener('pointe
         <h2>财务店铺 <span>{{shops.length}}</span></h2>
         <div class="finance-actions">
           <input v-model="managedShopSearch" type="search" aria-label="搜索店铺名称" placeholder="搜索店铺名称"/>
-          <button class="primary" :disabled="saving" @click="openShopDialog()">＋ 新增店铺</button>
+          <button class="primary erp-add" :disabled="saving" @click="openShopDialog()">新增店铺</button>
         </div>
       </div>
       <div class="finance-table-scroll">

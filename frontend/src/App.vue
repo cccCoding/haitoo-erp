@@ -3532,22 +3532,20 @@ onUnmounted(() => {
           </div>
         </div>
       </nav>
+      <AccountMenu
+        v-if="user"
+        :key="user.id"
+        :name="user.name"
+        :expires-at="user.supply_expires_at"
+        :member="user.role === 'supply_user' ? undefined : {
+          role: memberRoleLabel(user), group: user.group_name, code: user.user_code, canEdit: canEditMyAccount
+        }"
+        @edit="openMyAccountDialog"
+        @logout="logout"
+      />
     </aside>
     <section class="content">
-      <header class="account-header">
-        <div><h1>{{ pageTitle }}</h1></div>
-        <AccountMenu
-          v-if="user"
-          :key="user.id"
-          :name="user.name"
-          :expires-at="user.supply_expires_at"
-          :member="user.role === 'supply_user' ? undefined : {
-            role: memberRoleLabel(user), group: user.group_name, code: user.user_code, canEdit: canEditMyAccount
-          }"
-          @edit="openMyAccountDialog"
-          @logout="logout"
-        />
-      </header>
+      <h1 class="page-title">{{ pageTitle }}</h1>
       <TitleLibrary v-if="page==='title-library'" :token="token" :user="user" />
       <template v-if="page === 'supply'">
         <SupplyCatalog v-if="user" :token="token" :user="user" :initial-tab="String(route.query.tab || '')"
@@ -3555,7 +3553,23 @@ onUnmounted(() => {
       </template>
       <OperationStatistics v-else-if="page==='operation-statistics' && user?.role==='company_admin'" :token="token" />
       <FinancePage v-else-if="page==='finance' && user?.role==='company_admin'" :token="token" :user="user" @unauthorized="logout" />
-      <section v-else-if="page==='templates'" class="page"><div class="toolbar"><input v-model="templateQuery" placeholder="搜索模板名称"/><div v-if="user?.role==='company_admin'" class="toolbar-actions"><button class="primary" @click="openTemplateDialog()">新增模板</button></div></div><div class="template-layout"><section class="groups"><div class="groups-heading"><h3>模板分类</h3><button v-if="user?.role==='company_admin'" class="add-group" @click="showGroupDialog=true">新增</button></div><button :class="{selected:activeGroupId===null}" @click="activeGroupId=null">全部模板</button><div v-for="group in templateGroups" :key="group.id" class="template-group-item"><button :class="{selected:activeGroupId===group.id}" @click="activeGroupId=group.id">{{group.name}}</button><button v-if="user?.role==='company_admin' && !group.is_platform && templateGroupIsEmpty(group.id)" class="template-group-delete" :aria-label="`删除空模板分类 ${group.name}`" :title="`删除空模板分类 ${group.name}`" @click.stop="deleteTemplateGroup(group)">×</button></div></section><section><div class="section-heading"><h2>{{activeGroupId ? templateGroups.find(g=>g.id===activeGroupId)?.name : '全部模板'}}</h2><span>共 {{filteredTemplates.length}} 个模板</span></div><div class="template-grid"><article v-for="t in filteredTemplates" :key="t.id" class="template-card"><button v-if="hasTemplateCover(t)" type="button" class="template-image hasCover template-image-button" :aria-label="`查看 ${t.name} 大图`" title="查看大图" @click="openTemplateCoverPreview(t)"><img :src="templateCoverUrl(t)" :alt="t.name"/></button><div v-else class="template-image"><span>{{t.name.includes('T恤')?'♧':'♔'}}</span></div><h3>{{t.name}}</h3><p v-if="t.description" class="template-description">{{t.description}}</p><section v-if="isDesignRole && t.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{t.design_note}}</p></section><span v-if="['company_admin','design_leader'].includes(user?.role)" class="template-public-badge">{{t.design_public ? '已公开给美工部' : '未公开给美工部'}}</span><div class="template-actions"><button v-if="['company_admin','design_leader'].includes(user?.role)" :disabled="templateVisibilityBusy===t.id" @click="toggleTemplateVisibility(t)">{{t.design_public ? '取消公开' : '公开给美工部'}}</button><button v-if="user?.role==='design_leader'" @click="openTemplateNote(t)">{{t.design_note ? '编辑备注' : '添加备注'}}</button><button @click="useTemplate(t)">AI 创作 →</button><template v-if="!t.is_platform && user?.role==='company_admin'"><button @click="openTemplateDialog(t)">编辑</button><button class="danger" @click="deleteTemplate(t)">删除</button></template></div></article><p v-if="!filteredTemplates.length" class="empty">没有符合条件的模板。</p></div></section></div></section>
+      <section v-else-if="page==='templates'" class="page templates-page">
+        <div class="toolbar">
+          <label class="template-search">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>
+            </svg>
+            <input v-model="templateQuery" type="search" aria-label="搜索模板名称" placeholder="搜索模板名称"/>
+          </label>
+          <button v-if="user?.role==='company_admin'" class="primary erp-add" @click="openTemplateDialog()">新增模板</button>
+        </div>
+        <div class="template-layout"><section class="groups"><div class="groups-heading"><h3>模板分类</h3><button v-if="user?.role==='company_admin'" class="add-group" @click="showGroupDialog=true">新增</button></div><button :class="{selected:activeGroupId===null}" @click="activeGroupId=null">全部模板</button><div v-for="group in templateGroups" :key="group.id" class="template-group-item"><button :class="{selected:activeGroupId===group.id}" @click="activeGroupId=group.id">{{group.name}}</button><button v-if="user?.role==='company_admin' && !group.is_platform && templateGroupIsEmpty(group.id)" class="template-group-delete" :aria-label="`删除空模板分类 ${group.name}`" :title="`删除空模板分类 ${group.name}`" @click.stop="deleteTemplateGroup(group)">×</button></div></section>
+          <section>
+            <div class="section-heading">
+              <h2>{{activeGroupId ? templateGroups.find(g=>g.id===activeGroupId)?.name : '全部模板'}}</h2>
+              <span aria-live="polite">{{filteredTemplates.length}} 个模板</span>
+            </div>
+            <div class="template-grid"><article v-for="t in filteredTemplates" :key="t.id" class="template-card"><button v-if="hasTemplateCover(t)" type="button" class="template-image hasCover template-image-button" :aria-label="`查看 ${t.name} 大图`" title="查看大图" @click="openTemplateCoverPreview(t)"><img :src="templateCoverUrl(t)" :alt="t.name"/></button><div v-else class="template-image"><span>{{t.name.includes('T恤')?'♧':'♔'}}</span></div><h3>{{t.name}}</h3><p v-if="t.description" class="template-description">{{t.description}}</p><section v-if="isDesignRole && t.design_note" class="template-design-note" aria-label="美工备注"><strong>美工备注</strong><p>{{t.design_note}}</p></section><span v-if="['company_admin','design_leader'].includes(user?.role)" class="template-public-badge">{{t.design_public ? '已公开给美工部' : '未公开给美工部'}}</span><div class="template-actions"><button v-if="['company_admin','design_leader'].includes(user?.role)" :disabled="templateVisibilityBusy===t.id" @click="toggleTemplateVisibility(t)">{{t.design_public ? '取消公开' : '公开给美工部'}}</button><button v-if="user?.role==='design_leader'" @click="openTemplateNote(t)">{{t.design_note ? '编辑备注' : '添加备注'}}</button><button @click="useTemplate(t)">AI 创作 →</button><template v-if="!t.is_platform && user?.role==='company_admin'"><button @click="openTemplateDialog(t)">编辑</button><button class="danger" @click="deleteTemplate(t)">删除</button></template></div></article><p v-if="!filteredTemplates.length" class="empty">没有符合条件的模板。</p></div></section></div></section>
       <section v-else-if="page==='pod'" class="page">
         <CreativeUploadNotice :notice="creativeUploadNotice" @close="creativeUploadNotice=null" />
         <section class="pod-panel print-fit-panel">
@@ -3723,7 +3737,7 @@ onUnmounted(() => {
         <label>搜索<input v-model="resourceQuery" :placeholder="personalResourceTab==='styles' ? '搜索分类名称' : '搜索名称'"/></label>
         <div class="creative-resource-filter-actions">
           <button type="button" class="secondary" :disabled="resourceSearchBusy" @click="searchCreativeResources">搜索</button>
-          <button v-if="personalResourceTab==='white-images' || personalResourceTab==='prompts'" type="button" class="primary" :aria-label="personalResourceTab==='white-images' ? '新增白底图' : `新增${promptResourceLabel}`" :disabled="resourceSearchBusy" @click="openResourceEditor(personalResourceTab)">新增</button>
+          <button v-if="personalResourceTab==='white-images' || personalResourceTab==='prompts'" type="button" class="primary erp-add" :aria-label="personalResourceTab==='white-images' ? '新增白底图' : `新增${promptResourceLabel}`" :disabled="resourceSearchBusy" @click="openResourceEditor(personalResourceTab)">新增</button>
         </div>
       </div>
       <p v-if="managedResourcesLoading && personalResourceTab!=='styles'" role="status">正在加载创作资源…</p>
@@ -3820,7 +3834,7 @@ onUnmounted(() => {
           <label v-if="tkCollectionEnabled" class="draft-template-filter">类型<select v-model="draftSourceFilter" :disabled="draftListRefreshing" @change="changeDraftFilter">
             <option value="">全部类型</option><option value="tk_collection">TK 采集</option><option value="other">非 TK 采集</option>
           </select></label>
-        </div></div><div class="draft-heading-actions"><button class="primary" @click="page='materials'">新建商品草稿</button></div></div>
+        </div></div><div class="draft-heading-actions"><button class="primary erp-add" @click="page='materials'">新建商品草稿</button></div></div>
         <nav class="draft-tabs" aria-label="商品草稿流程"><button v-for="item in draftTabs" :key="item.key" :class="{active:activeDraftTab===item.key}" @click="changeDraftTab(item.key)">{{item.label}} <b>({{draftTabCounts[item.key] || 0}})</b></button></nav>
         <nav v-if="activeDraftTab==='carousel_pending' || activeDraftTab==='main_image_pending'" class="draft-work-status-tabs" aria-label="制作状态"><button v-for="item in draftWorkStatusTabs" :key="item.key" :class="{active:activeDraftWorkStatus===item.key}" @click="changeDraftWorkStatus(item.key)">{{item.label}} <b>({{draftWorkStatusCounts[item.key] || 0}})</b></button></nav>
         <section v-if="selectedDraftIds.length" class="draft-export-bar"><strong>已选择 {{selectedDraftIds.length}} / {{MAX_DRAFT_BATCH_SIZE}} 条商品草稿</strong><template v-if="batchDispatchEligible"><button class="primary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('carousel_pending')">{{dispatchingDraftStage==='carousel_pending' ? '分发中…' : '去做轮播图'}}</button><button class="secondary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('main_image_pending')">{{dispatchingDraftStage==='main_image_pending' ? '分发中…' : '去做主图'}}</button><button class="secondary" :disabled="!!dispatchingDraftStage" @click="dispatchSelectedDrafts('ready_to_publish')">{{dispatchingDraftStage==='ready_to_publish' ? '分发中…' : '直接到待发布'}}</button></template><button v-if="batchCarouselEligible" class="primary" @click="openBatchCarouselDialog">批量制作轮播图</button><button v-if="batchCarouselSkipEligible" class="secondary" :disabled="batchCarouselSkipping" @click="batchSkipDraftCarousel">{{batchCarouselSkipping ? '跳过中…' : '批量跳过轮播图制作'}}</button><button v-if="batchCarouselReviewEligible" class="primary" @click="openBatchImageReview('carousel')">批量审核轮播图</button><button v-if="batchMainImageEligible" class="primary" @click="openBatchMainImageDialog">批量制作主图</button><button v-if="batchMainImageSkipEligible" class="secondary" :disabled="batchMainImageSkipping" @click="batchSkipDraftMainImage">{{batchMainImageSkipping ? '跳过中…' : '批量跳过首图制作'}}</button><button v-if="batchMainImageReviewEligible" class="primary" @click="openBatchImageReview('main_image')">批量审核首图</button><button v-if="batchMiaoshouPublishEligible" class="primary" @click="openBatchMiaoshouPublishDialog">批量发布至妙手</button><button v-if="tiktokExportEligible" class="primary" @click="openTiktokExportDialog">导出 TikTok 表格</button><button v-if="tiktokExportEligible" class="primary" @click="openShopeeExportDialog">导出 Shopee 表格</button><button class="ghost" @click="selectedDraftIds=[]">取消选择</button></section>
@@ -3948,18 +3962,18 @@ onUnmounted(() => {
       </section>
       <section v-else-if="page==='miaoshou' && user?.role==='company_admin'" class="page">
           <p v-if="shopError" class="error">{{shopError}}</p>
-          <div class="shop-actions"><span class="miaoshou-status" :class="company?.miaoshou_configured?'configured':'missing'">{{company?.miaoshou_configured?'妙手 API Key 已配置':'请先配置妙手 API Key'}}</span><button class="secondary" :disabled="miaoshouSaving || shopLoading" @click="openMiaoshouDialog">{{company?.miaoshou_configured?'更新 API Key':'配置 API Key'}}</button><button class="primary" :disabled="shopLoading || miaoshouSaving || !company?.miaoshou_configured" @click="loadMiaoshouShops">{{shopLoading ? '同步中…' : '↻ 同步妙手店铺'}}</button></div><section class="draft-table"><div class="thead" style="grid-template-columns:.65fr 1.2fr 1fr .75fr .7fr .9fr .9fr 1.3fr .8fr"><span>店铺 ID</span><span>店铺名称</span><span>店铺昵称</span><span>平台</span><span>站点</span><span>授权状态</span><span>授权到期</span><span>管理人员</span><span>操作</span></div><div v-for="shop in crossBorderManagedShops" :key="shop.id" class="trow" style="grid-template-columns:.65fr 1.2fr 1fr .75fr .7fr .9fr .9fr 1.3fr .8fr"><span>#{{shop.external_shop_id || shop.id}}</span><span><b>{{shop.name || '—'}}</b></span><span>{{shop.nickname || '—'}}</span><span>{{shop.platform || '—'}}</span><span>{{shop.region || '—'}}</span><span class="chip" :class="shop.auth_status ? 'blue' : 'orange'">{{shop.auth_status || '未知'}}</span><span>{{shop.auth_expires_at || '—'}}</span><span>{{shop.manager_users.length ? shop.manager_users.map((member:any)=>member.name).join('、') : '暂未分配'}}</span><span><button @click="openShopManagersDialog(shop)">分配人员</button></span></div><p v-if="!crossBorderManagedShops.length && !shopLoading" class="empty">{{company?.miaoshou_configured?'暂无已同步店铺，点击“同步妙手店铺”开始获取。':'配置妙手 API Key 后即可同步店铺。'}}</p></section>
+          <div class="shop-actions"><span class="miaoshou-status" :class="company?.miaoshou_configured?'configured':'missing'">{{company?.miaoshou_configured?'妙手 API Key 已配置':'请先配置妙手 API Key'}}</span><button class="secondary" :disabled="miaoshouSaving || shopLoading" @click="openMiaoshouDialog">{{company?.miaoshou_configured?'更新 API Key':'配置 API Key'}}</button><button class="primary" :disabled="shopLoading || miaoshouSaving || !company?.miaoshou_configured" @click="loadMiaoshouShops">{{shopLoading ? '同步中…' : '↻ 同步妙手店铺'}}</button></div><section class="draft-table"><div class="thead" style="grid-template-columns:.65fr 1.2fr 1fr .75fr .7fr .9fr .9fr 1.3fr .8fr"><span>店铺 ID</span><span>店铺名称</span><span>店铺昵称</span><span>平台</span><span>站点</span><span>授权状态</span><span>授权到期</span><span>管理人员</span><span>操作</span></div><div v-for="shop in crossBorderManagedShops" :key="shop.id" class="trow" style="grid-template-columns:.65fr 1.2fr 1fr .75fr .7fr .9fr .9fr 1.3fr .8fr"><span>#{{shop.external_shop_id || shop.id}}</span><span><b>{{shop.name || '—'}}</b></span><span>{{shop.nickname || '—'}}</span><span>{{shop.platform || '—'}}</span><span>{{shop.region || '—'}}</span><span class="chip" :class="shop.auth_status ? 'blue' : 'orange'">{{shop.auth_status || '未知'}}</span><span>{{shop.auth_expires_at || '—'}}</span><span>{{shop.manager_users.length ? shop.manager_users.map((member:any)=>member.name).join('、') : '暂未分配'}}</span><span><button class="erp-row" @click="openShopManagersDialog(shop)">分配人员</button></span></div><p v-if="!crossBorderManagedShops.length && !shopLoading" class="empty">{{company?.miaoshou_configured?'暂无已同步店铺，点击“同步妙手店铺”开始获取。':'配置妙手 API Key 后即可同步店铺。'}}</p></section>
       </section>
       <section v-else-if="page==='members' && user?.role==='company_admin'" class="page">
         <div class="section-heading"><div><span>管理本公司运营组、成员账号和每位员工独立的模型平台密钥。</span></div><div class="section-heading-actions"><button class="ghost" :disabled="memberListRefreshing" @click="refreshMemberList">{{memberListRefreshing ? '刷新中…' : '↻ 刷新'}}</button></div></div>
-        <div class="section-heading operator-groups-heading"><h2>运营组</h2><button class="primary" @click="openOperatorGroupDialog()">新增运营组</button></div>
+        <div class="section-heading operator-groups-heading"><h2>运营组</h2><button class="primary erp-add" @click="openOperatorGroupDialog()">新增运营组</button></div>
         <div class="operator-group-list">
           <MemberGroupCard v-for="group in operatorGroups" :key="group.id" :group="group" :members="operatorGroupMembers(group.id)" :role-label="memberRoleLabel" rename-label="更名" @rename="openOperatorGroupDialog(group)" @remove="deleteOperatorGroup(group)" />
           <p v-if="!operatorGroups.length" class="operator-groups-empty">暂无运营组。新增组时请选择一位已启用的普通运营担任组长。</p>
         </div>
-        <div class="section-heading operator-groups-heading"><h2>美工组</h2><button class="primary" @click="openDesignGroupDialog()">新增美工组</button></div>
+        <div class="section-heading operator-groups-heading"><h2>美工组</h2><button class="primary erp-add" @click="openDesignGroupDialog()">新增美工组</button></div>
         <div class="operator-group-list"><MemberGroupCard v-for="group in designGroups" :key="group.id" :group="group" :members="members.filter(member=>member.design_group_id===group.id)" :role-label="memberRoleLabel" rename-label="编辑" @rename="openDesignGroupDialog(group)" @remove="deleteDesignGroup(group)" /><p v-if="!designGroups.length" class="operator-groups-empty">暂无美工组；先新增普通美工，再指定组长创建美工组。</p></div>
-        <div class="section-heading company-members-heading"><h2>公司成员 <small>共 {{members.length}} 人</small></h2><div class="section-heading-actions"><button class="ghost" @click="openCompanyStorage">AI 存储设置</button><button class="primary" @click="openMemberDialog()">新增成员</button></div></div>
+        <div class="section-heading company-members-heading"><h2>公司成员 <small>共 {{members.length}} 人</small></h2><div class="section-heading-actions"><button class="ghost" @click="openCompanyStorage">AI 存储设置</button><button class="primary erp-add" @click="openMemberDialog()">新增成员</button></div></div>
         <div class="ai-storage-summary"><span class="ai-storage-badge" :class="{enabled:grsaiCompanyEnabled}">{{grsaiCompanyEnabled ? '直存已启用' : '直存未启用'}}</span><span>{{grsaiCompanyId ? '公司默认库已配置' : '公司默认库未配置'}}</span></div>
         <section class="draft-table refreshable-list member-list-scroll" :aria-busy="memberListRefreshing"><div class="thead member-grid"><span>成员</span><span>用户代码</span><span>角色</span><span>所属组</span><span>邮箱</span>
           <span v-for="permission in memberPermissionDetails" :key="permission.label" class="member-permission-heading">
@@ -4000,7 +4014,7 @@ onUnmounted(() => {
       </section>
       <TKMatrix v-else-if="page==='shops'" :token="token" :user="user" @unauthorized="logout" @access-change="matrixAuthorized=$event" />
       <section v-else-if="page==='tiktok-catalogs' && user?.role==='company_admin'" class="page category-catalog-page">
-        <div class="section-heading"><div><span>按平台、店铺类型与站点管理批量上传模板；上传文件会由对应解析器验证。</span></div><div class="section-heading-actions"><button class="ghost" :disabled="tiktokCatalogListRefreshing" @click="refreshTiktokCatalogList">{{tiktokCatalogListRefreshing ? '刷新中…' : '↻ 刷新'}}</button><button class="primary" @click="openTiktokCatalogCreateDialog">新增类目</button></div></div>
+        <div class="section-heading"><div><span>按平台、店铺类型与站点管理批量上传模板；上传文件会由对应解析器验证。</span></div><div class="section-heading-actions"><button class="ghost" :disabled="tiktokCatalogListRefreshing" @click="refreshTiktokCatalogList">{{tiktokCatalogListRefreshing ? '刷新中…' : '↻ 刷新'}}</button><button class="primary erp-add" @click="openTiktokCatalogCreateDialog">新增类目</button></div></div>
         <div class="catalog-type-tabs"><button :class="{active:tiktokCatalogTypeTab==='tiktok_local'}" @click="tiktokCatalogTypeTab='tiktok_local'">tk本土店</button><button :class="{active:tiktokCatalogTypeTab==='tiktok_cross_border'}" @click="tiktokCatalogTypeTab='tiktok_cross_border'">tk跨境店</button><button :class="{active:tiktokCatalogTypeTab==='shopee_basic'}" @click="tiktokCatalogTypeTab='shopee_basic'">Shopee</button></div>
         <label class="catalog-site-filter">站点筛选 <select v-model="tiktokCatalogSiteFilter"><option value="">全部站点</option><option v-for="site in categorySites" :key="site.code" :value="site.code">{{site.name}}</option></select></label>
         <p v-if="tiktokCatalogError" class="error">{{tiktokCatalogError}}</p>
@@ -4658,11 +4672,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.account-header { gap:12px; }
-.account-header h1 { white-space:nowrap; }
-@media (max-width:560px) {
-  .content header.account-header { gap:8px; padding-inline:12px; }
-  .account-header h1 { font-size:18px; }
+.content > .page-title {
+  position:absolute; width:1px; height:1px; margin:-1px; overflow:hidden;
+  clip-path:inset(50%); white-space:nowrap;
 }
 .sku-task-table .task-list-grid {
   grid-template-columns:.42fr .55fr .75fr .8fr .95fr 1.2fr 1.1fr .75fr minmax(0,1.35fr) 1.05fr .75fr minmax(0,1.3fr) 1.65fr;

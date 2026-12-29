@@ -1,0 +1,173 @@
+/* 运营端控件。弹窗可能由 Teleport 挂载到 body，尺寸与主应用保持一致。 */
+:root {
+  --erp-control-height: 38px;
+  --erp-control-radius: 8px;
+  --erp-control-font: 14px;
+  --erp-action-gap: 10px;
+}
+
+:is(#app, body > .modal-backdrop, body > [role="dialog"], body > dialog) {
+  /* 页面操作、弹窗操作。按钮允许长文案在窄屏换行。 */
+  & :where(
+    .erp-button, .link.export, .primary, .secondary, .material-upload-button, .mx-shop-button, .md-connection > button,
+    .section-heading-actions > button, .creative-resource-filter-actions > button,
+    .finance-section-title > button, .creative-requirement-tools > button,
+    .template-drawer > footer > button, .modal-actions > button, .dictionary-dialog-actions > button, .title-dialog-actions > button,
+    .title-form-actions > button, .library-options > button, .library-dialog-footer > button, .mx-actions > button,
+    .mx-task-footer-actions > button, .ai-settings-footer > button, .order-import-footer > button, .title-tools > button,
+    .title-task-dialog-footer > button, .mx-notice > button, .mx-banner > button, .mx-access-state > button,
+    .mx-filter-actions > button, .mx-summary > button, .mx-device-button,
+    .local-agent-actions > .mx-danger, .action-menu:not(.compact) > .action-trigger,
+    .analysis .toolbar > button, .aa .filters > button, .flash .filters > button,
+    .flash form.bar > button, .fs-range > button, .ads-actions > button, .order-filters > button,
+    .collection-filters > button, .tk .bar > .row > button, .supply-job-controls > button
+  ):not(:where(.full, .modal-close, .drawer-close, .shop-sync-close)) {
+    box-sizing: border-box;
+    min-height: var(--erp-control-height);
+    height: auto;
+    padding: 6px 15px;
+    border-radius: var(--erp-control-radius);
+    font-size: var(--erp-control-font);
+    font-weight: 600;
+    line-height: 20px;
+  }
+
+  & :where(.primary:not(.full)) {
+    box-shadow: 0 2px 5px rgb(var(--erp-shadow-rgb) / 9%);
+  }
+  & :where(.secondary:not(.danger, .negative), .material-upload-button):not(:hover, :active, :disabled, [aria-pressed="true"], .active, .selected) {
+    background-color: var(--erp-surface);
+    border-color: var(--erp-control-border);
+  }
+  & .erp-add::before {
+    content: "";
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    margin-inline-end: 6px;
+    vertical-align: -1px;
+    background: linear-gradient(currentColor 0 0) center / 100% 2px no-repeat,
+                linear-gradient(currentColor 0 0) center / 2px 100% no-repeat;
+  }
+  & .erp-add { gap: 0; white-space: nowrap; }
+
+  /* 单行输入、原生与自定义选择器。保留日期图标、搜索图标和清除按钮的横向空间。 */
+  & :where(
+    .erp-field, select:not([multiple], [size]), input:is([type="date"], [type="datetime-local"], [type="search"]),
+    .search-select-trigger, .datetime-trigger, .finance-range-trigger, .search-select-search input,
+    .product-library-shop-filter summary, .finance-shop-select > summary, .shop-control, .order-status-filter summary,
+    .template-search input, .supply-template-search, .mx-filter-search, .title-library-search input,
+    :is(.creative-resource-filters, .collection-filters, .material-filter-row, .product-library-filters,
+        .task-filter-row, .finance-filter-fields, .reconciliation-actions, .supply-filters, .filters,
+        .title-review-filters, .mx-product-search, .order-filters) input:is(:not([type]), [type="text"])
+  ):not(:where(.search-select-validity, [hidden])) {
+    box-sizing: border-box;
+    height: var(--erp-control-height);
+    min-height: var(--erp-control-height);
+    padding-block: 0;
+    border-radius: var(--erp-control-radius);
+    font-size: var(--erp-control-font);
+    font-weight: 500;
+    line-height: 20px;
+  }
+  & .order-status-filter summary { line-height: calc(var(--erp-control-height) - 2px); }
+  & .finance-shop-select > summary { align-items: center; }
+  & .finance-range-trigger { gap: 6px; padding-inline: 9px; }
+  & .finance-range-trigger > span:nth-child(2) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  & :where(.aa .filters, .analysis .toolbar) .finance-range-field { width: min(254px, 100%); }
+  & :where(.aa .filters, .analysis .toolbar) .switch { box-sizing: border-box; height: var(--erp-control-height); }
+  & :where(.title-site-picker, .analysis, .flash, .finance-actions, .ads-actions, .opp-tools,
+           .mx-product-search, .gallery-controls, .title-tools, .supply-template-toolbar) select { margin-block: 0; }
+  & :where(.aa .filters, .analysis .toolbar) .switch button { min-height: 28px; font-size: 13px; }
+  & .finance-filter-fields:not(.cost-filters) { align-items: end; }
+  & .finance-filter-fields .finance-query { margin-top: 0; }
+  & :where(.creative-resource-filters, .task-filter-row, .material-filter-row, .supply-filters,
+           .collection-filters, .product-library-filters, .mx-filters, .filters, .order-filters)
+    :where(select, input:not([type]), input[type="search"], .datetime-trigger, .search-select, .template-select) {
+    margin-block: 0;
+  }
+  & :where(.material-template-filter, .material-time-filter, .material-search-button) { margin-block: 0; }
+  & :where(.creative-resource-filters, .task-filter-row, .product-library-filters, .supply-filters,
+           .collection-filters, .supply-template-toolbar) { align-items: flex-end; }
+  & :where(.creative-resource-filter-actions, .material-import-actions, .product-library-actions,
+           .section-heading-actions, .library-actions, .shop-actions, .modal-actions, .task-batch-actions,
+           .mx-toolbar, .draft-export-bar, .material-draft-bar, .tk > .actions, .title-keyword-bulk-actions) {
+    gap: var(--erp-action-gap);
+    flex-wrap: wrap;
+  }
+
+  /* 数据量较大的列表将批量操作和行内操作分开。 */
+  & :where(
+    .erp-batch, .batch-sync, .batch-bar > button, .task-batch-actions > button,
+    .draft-export-bar > button, .material-draft-bar > button, .tk > .actions > button,
+    .title-keyword-bulk-actions > button, .gallery-toolbar > button, .sync-batch > button, .order-sku-actions > button,
+    .collection-actions > button, .mx-toolbar > button, .cost-summary > button,
+    .supply-section-heading > .supply-actions > button, .infringement-actions > button
+  ) {
+    min-height: 34px;
+    height: auto;
+    padding: 5px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 18px;
+    border-radius: 7px;
+    box-shadow: none;
+  }
+
+  & :where(
+    .erp-row, button.compact:not(.gallery-toolbar > button), .compact-action,
+    .template-actions button, .groups .add-group, td > button.link,
+    .creative-resource-row-actions button, .task-actions button, .draft-trow-actions button, .member-stacked-cell > button,
+    .member-row-actions button, .member-group-actions button, .tiktok-catalog-actions button,
+    .finance-shop-actions button, .finance-table td > button, .title-action-link,
+    .title-library-table td button, .dictionary-actions button, .tk .item-actions button,
+    .supply-table-wrap td .supply-actions button, .supply-table-wrap td > button:not(.title-template-thumbnail),
+    .supply-card .supply-actions button, .supply-title-row-actions button, .mx-row-actions button,
+    .mx-auto-actions button, .fs-row-actions button, .rh-actions button, .product-library-detail-button
+  ):not(:where(.copy-icon-button, .material-list-thumbnail, .action-trigger, .search-select-trigger)) {
+    min-height: 28px;
+    height: auto;
+    padding-block: 3px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    border-radius: 6px;
+    box-shadow: none;
+  }
+
+  & :where(.draft-pagination, .collection-pagination, .supply-pagination, .title-pages,
+           .finance-list-pagination, .mx-shop-pagination, .mx-pagination, .rh-pagination,
+           .print-fit-pagination, .pages, .capture > footer:has(.action), .flash .footer, .opportunities > footer)
+    :where(button, select) {
+    height: 32px;
+    min-height: 32px;
+    padding-block: 0;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    box-shadow: none;
+  }
+
+  & :where(.datetime-footer, .finance-range-footer-actions) > button {
+    min-height: 32px;
+    padding-block: 0;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 6px;
+  }
+  & :where(.erp-icon, .shop-sync-close, .mx-dialog-sync .mx-summary > button,
+           .modal-close, .drawer-close, .member-group-close, .title-close,
+           .title-import-close, .compact > .action-trigger, .local-agent-recheck, .copy-icon-button):is(button) {
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 6px;
+    font-size: 16px;
+    line-height: 1;
+  }
+}

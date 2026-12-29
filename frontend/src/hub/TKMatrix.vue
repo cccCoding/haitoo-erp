@@ -752,10 +752,10 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
     <div v-else class="mx-access-state">连接本机设备后可查看店铺订单分析</div>
   </template>
   <div v-if="tab==='automation'" class="mx-automation">
-    <section class="mx-panel mx-auto-panel"><div class="mx-summary mx-operation-heading"><h2>操作方案 <small>{{operations.length}}</small></h2><a v-if="!readOnly" class="mx-strategy-link" href="/supply?tab=strategies">管理货盘策略 ↗</a><button class="primary" :disabled="readOnly||busy||!config.enabled||(!access.collect_enabled&&!access.listing_enabled)" @click="editOperation()">＋ 新建方案</button></div><p class="mx-panel-description">配置操作与货盘策略，供运营计划复用。</p>
+    <section class="mx-panel mx-auto-panel"><div class="mx-summary mx-operation-heading"><h2>操作方案 <small>{{operations.length}}</small></h2><a v-if="!readOnly" class="mx-strategy-link" href="/supply?tab=strategies">管理货盘策略 ↗</a><button class="primary erp-add" :disabled="readOnly||busy||!config.enabled||(!access.collect_enabled&&!access.listing_enabled)" @click="editOperation()">新建方案</button></div><p class="mx-panel-description">配置操作与货盘策略，供运营计划复用。</p>
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-operation-table"><thead><tr><th>方案名称</th><th>执行操作</th><th>MY 货盘策略</th><th>关联计划</th><th>操作</th></tr></thead><tbody><tr v-for="o in operations" :key="o.id"><td><b :title="o.name">{{o.name}}</b></td><td>{{taskNames(o.tasks)}}</td><td><template v-if="o.tasks.includes('listing.catalog')"><div v-for="profile in listingProfiles.filter(p=>o.strategies[p.key])" :key="profile.key">{{shopTypeLabel(profile.shopType)}} · {{strategyName(profile.key,o.strategies[profile.key])}}</div></template><span v-else>—</span></td><td>{{o.plans.length}} 个</td><td><button class="mx-text-button" :aria-label="`编辑操作方案 ${o.name}`" @click="editOperation(o)">{{readOnly?'查看':'编辑'}}</button></td></tr><tr v-if="!operations.length"><td colspan="5" class="mx-list-empty">暂无操作方案，点击右上角新建。</td></tr></tbody></table></div>
     </section>
-    <section class="mx-panel mx-auto-panel"><div class="mx-summary"><h2>运营计划 <small>{{plans.length}}</small></h2><button class="primary" :disabled="readOnly||busy||!config.enabled||!operations.length" @click="edit()">＋ 新建计划</button></div><p class="mx-panel-description">固定店铺与执行时间，按计划自动运营。</p>
+    <section class="mx-panel mx-auto-panel"><div class="mx-summary"><h2>运营计划 <small>{{plans.length}}</small></h2><button class="primary erp-add" :disabled="readOnly||busy||!config.enabled||!operations.length" @click="edit()">新建计划</button></div><p class="mx-panel-description">固定店铺与执行时间，按计划自动运营。</p>
       <div class="mx-auto-table-wrap"><table class="mx-auto-table mx-plan-table"><thead><tr><th>计划 / 设备</th><th>操作方案</th><th>店铺</th><th>执行时间（UTC+8）</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in plans" :key="p.id"><td><b :title="p.name">{{p.name}}</b><small :title="devices.find(d=>d.id===p.agent_id)?.name">{{devices.find(d=>d.id===p.agent_id)?.name||'设备不可用'}}</small></td><td><span :title="p.operation_name">{{p.operation_name}}</span></td><td>{{p.environment_ids.length}} 个</td><td>每日 {{p.times.join('、')}}<small>{{p.next_fire_at?`下次 ${timeText(p.next_fire_at)}`:'定时已暂停'}}</small></td><td><span class="mx-status-pill" :class="{enabled:p.scheduled}">{{p.scheduled?'已启用':'已暂停'}}</span><small v-if="p.last_fire">{{({created:'已创建运行',missed:'未执行',waiting_device:'未执行 · 待设备上线补查',skipped_busy:'前次未结束',failed:'预检失败',preparing:'准备中',cancelled_changed:'配置已修改'} as any)[p.last_fire.status]}}</small></td><td><div class="mx-auto-actions"><button :disabled="readOnly||busy||!config.enabled" @click="preview(p)">{{p.tasks?.includes('promotion.flash_sale.renew')?'立即检查':'立即运行'}}</button><button :disabled="readOnly||busy||!config.enabled" @click="togglePlan(p)">{{p.scheduled?'暂停':'启用'}}</button><button @click="edit(p)">{{readOnly?'查看':'编辑'}}</button></div></td></tr><tr v-if="!plans.length"><td colspan="6" class="mx-list-empty">{{operations.length?'暂无运营计划，点击右上角新建。':'先在左侧创建操作方案，再添加运营计划。'}}</td></tr></tbody></table></div>
     </section>
   </div>
@@ -899,7 +899,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-access-state{padding:36px 24px;border:1px solid #e5e7ee;border-radius:8px;background:#fff;font-size:13px;color:#7b8496}.mx-access-state h2{font-size:16px;color:#4e5669}.mx-access-state p{line-height:1.8}
 
 .matrix{--mx-accent:var(--erp-control-border);--mx-teal:#008d81;--mx-line:#e5e7ee;min-width:0;background:#f6f7fb;color:#34394c}
-.matrix.page{width:100%;max-width:none;margin:0;padding:16px 20px 24px;box-sizing:border-box}
+.matrix.page{width:100%;max-width:none;margin:0;padding:var(--erp-page-padding,16px 20px 24px);box-sizing:border-box}
 .matrix *,.mx-dialog *{box-sizing:border-box}
 .mx-summary,.mx-actions,.mx-toolbar,.mx-pagination,.mx-execute{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .matrix button,.mx-dialog button{display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:none;width:auto;min-height:34px;margin:0;padding:6px 11px;border:1px solid #dfe2eb;border-radius:6px;background:#fff;color:#596174;box-shadow:none;font:inherit;font-size:12px;line-height:20px;white-space:nowrap;cursor:pointer}
@@ -942,6 +942,8 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 .mx-summary>b,.mx-summary h2{margin:0;font-size:14px;font-weight:600}
 .mx-summary span{color:#8a92a2;font-size:12px;line-height:20px}
 .mx-summary button:first-of-type{margin-left:auto}
+/* 管理端只读视图不加载运营端控件样式。 */
+.mx-summary .erp-add::before{content:"＋"}
 .mx-filters{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:0;padding:12px 16px 8px}
 /* 筛选控件默认保持紧凑宽度，新增下拉框也不吸收整行剩余空间。 */
 .matrix .mx-filters input,.matrix .mx-filters select{display:block;flex:0 1 144px;width:144px;min-width:0;max-width:144px;height:36px;min-height:36px;margin:0;padding:7px 10px;border:1px solid #dfe2eb;border-radius:6px;background:#fff;color:#50586b;font:inherit;font-size:12px;font-weight:400;line-height:20px}
@@ -1041,7 +1043,7 @@ onUnmounted(()=>{viewer.close();disposed=true;localProbe.abort();++generation;if
 @media(max-width:1100px){.mx-bottom{grid-template-columns:1fr}}
 @media(max-width:700px){
  .mx-automation{grid-template-columns:1fr}
- .matrix.page{padding:12px}
+ .matrix.page{padding:var(--erp-page-padding,12px)}
  .mx-tabs{overflow-x:auto;gap:16px}.matrix .mx-tabs button{min-height:40px}
  .mx-device-count{padding-left:8px;font-size:11px}
  .mx-summary{gap:6px 10px;padding:10px 12px}.mx-summary span{font-size:11px}

@@ -177,7 +177,7 @@ onUnmounted(() => { disposed = true })
         </div>
         <div class="template-toolbar-actions">
           <button v-if="settings.templates.some(template => !template.auto_match)" type="button" class="mx-shop-button" :disabled="loading" aria-haspopup="dialog" @click="openPreview({kind:'smart'})">智能匹配历史订单</button>
-          <button type="button" class="mx-shop-button primary" :disabled="loading" aria-haspopup="dialog" @click="openCreate">新增产品模板</button>
+          <button type="button" class="mx-shop-button primary erp-add" :disabled="loading" aria-haspopup="dialog" @click="openCreate">新增产品模板</button>
         </div>
       </div>
       <p v-if="notice" class="template-notice" role="status">{{notice}}</p>

@@ -95,7 +95,7 @@ async function remove(row:Entry){
     <div class="creative-resource-filters title-library-filters">
       <label class="title-library-search">搜索<input v-model="search" :aria-label="`搜索${label}`" :placeholder="`搜索${label}名称或说明`" /></label>
       <label>状态<select v-model="state" :aria-label="`${label}状态`"><option value="">全部状态</option><option value="true">启用</option><option value="false">停用</option></select></label>
-      <div v-if="admin" class="creative-resource-filter-actions"><button class="primary" :disabled="busy" @click="edit()">新增{{label}}</button><button v-if="kind==='category'" class="secondary" :disabled="busy||selectedCategories.length<2" @click="openMerge">合并选中分类<span v-if="selectedCategories.length">（{{selectedCategories.length}}）</span></button><button v-if="selectedCategories.length" class="ghost" :disabled="busy" @click="selectedCategories=[]">清空选择</button></div>
+      <div v-if="admin" class="creative-resource-filter-actions"><button class="primary erp-add" :disabled="busy" @click="edit()">新增{{label}}</button><button v-if="kind==='category'" class="secondary" :disabled="busy||selectedCategories.length<2" @click="openMerge">合并选中分类<span v-if="selectedCategories.length">（{{selectedCategories.length}}）</span></button><button v-if="selectedCategories.length" class="ghost" :disabled="busy" @click="selectedCategories=[]">清空选择</button></div>
       <span class="title-library-filter-total">共 {{rows.length}} 项</span>
     </div>
     <p v-if="admin&&kind==='category'" class="dictionary-note">勾选至少两个分类，再点击“合并选中分类”，从勾选项中选择一个已启用的分类作为保留项，其余分类合并到该分类。</p>
