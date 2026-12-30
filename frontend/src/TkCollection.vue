@@ -328,7 +328,7 @@ async function copy(){
     <template v-if="status!=='pending'">
       <button class="secondary" :disabled="busy||!canUse" @click="exportTable('tiktok')">导出 TikTok</button>
       <button class="secondary" :disabled="busy||!canUse" @click="exportTable('shopee')">导出 Shopee</button>
-      <button v-if="status==='ready'" type="button" class="secondary random-export" :disabled="busy" @click="emit('random-export',filterTemplateId)">
+      <button v-if="status==='ready'" type="button" class="random-export" :disabled="busy" @click="emit('random-export',filterTemplateId)">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle">
           <path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"/>
         </svg> 随机导出
@@ -537,7 +537,7 @@ th,td{padding:14px 12px;border-bottom:1px solid #edf0f5}th{background:#f7f9fc;co
 small,a{display:block;color:#65758c;margin-top:5px;font-size:12px;text-decoration:none}
 .done{color:#087965}.err{white-space:pre-line;color:#b33434}
 .actions{margin-bottom:14px}
-.actions .random-export{display:inline-flex;align-items:center;gap:6px;background:#08796d;border-color:#08796d;color:white}
+.actions .random-export{display:inline-flex;align-items:center;gap:6px;background:#08796d;border:1px solid #08796d;color:white}
 .actions .random-export:enabled:hover{background:#066459;border-color:#066459}
 .actions .random-export:focus-visible{outline:2px solid #08796d;outline-offset:3px}
 .item-actions{min-width:150px;max-width:250px;gap:8px 12px}
