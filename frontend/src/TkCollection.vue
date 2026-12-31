@@ -12,7 +12,7 @@ import TemplateSelect from './TemplateSelect.vue'
 import DateTimePicker from './DateTimePicker.vue'
 
 type Photo = {stored:boolean,sku?:string,id:number,url:string,label:string}
-type Item = {prepared:boolean,description?:string,size_chart_url?:string,sku_specifications?:{size?:{options?:string[]}},
+type Item = {prepared:boolean,temporary_skus:boolean,description?:string,size_chart_url?:string,sku_specifications?:{size?:{options?:string[]}},
   package_weight?:number,package_width?:number,package_height?:number,package_length?:number,
   id:number,version:number,title:string,original_title:string,product_id:string,url:string,
   owner:string,created_at:string,draft_id:number|null,template_id:number|null,gallery:Photo[],sku:Photo[]}
@@ -42,6 +42,9 @@ type Operation='template'|'convert'|'delete'|'tiktok'|'shopee'
 const operation=ref<Operation>('template')
 const labels={tiktok:'导出 TikTok',shopee:'导出 Shopee',template:'设置产品模板',convert:'移入商品草稿',delete:'删除采集项'}
 const groups=['gallery','sku'] as const
+function photoTitle(key:typeof groups[number],pic:Photo,index:number){
+  return key==='sku' ? pic.sku || 'SKU 图 '+(index+1) : pic.label || '展示图 '+(index+1)
+}
 const filterTemplateId=ref<number|null>(null)
 const status=ref('pending'), page=ref(1), total=ref(0), items=ref<Item[]>([])
 const selected=ref<number[]>([]), detail=ref<Item>(), batch=ref<Item[]>([]), templateId=ref<number|null>(null)
@@ -197,8 +200,8 @@ function exportTable(platform:'tiktok'|'shopee'){
   if(checked.value.every(i=>i.prepared))emit('export',platform,checked.value)
   else choose(checked.value,platform)
 }
-async function prepare(row:Item,template_id:number){
-  const body={id:row.id,version:row.version,template_id}
+async function transferForDraft(row:Item){
+  const body={id:row.id,version:row.version,template_id:row.template_id}
   const {data}=await client.post<Item>('/prepare',body)
   const state=progress.value!
   let previous=0
@@ -208,7 +211,6 @@ async function prepare(row:Item,template_id:number){
     previous=done
     state.active[row.id]=done/(total+1)
   })
-  return (await client.post<Item>('/template',body)).data
 }
 function submitBatch(){
   run(async()=>{
@@ -223,10 +225,13 @@ function submitBatch(){
         await forEachLimit(batch.value,TK_PRODUCT_CONCURRENCY,async row=>{
           try{
             if(action==='template'||!row.prepared){
-              row=await prepare(row,action==='template'?templateId.value!:row.template_id!)
+              row=(await client.post<Item>('/template',{
+                id:row.id,version:row.version,template_id:action==='template'?templateId.value:row.template_id
+              })).data
               const index=items.value.findIndex(i=>i.id===row.id)
               if(index>=0)items.value[index]=row
             }
+            if(action==='convert')await transferForDraft(row)
             completed.value.push(row)
           }catch(e:any){
             if([401,403].includes(e.response?.status))throw e
@@ -383,6 +388,7 @@ async function copy(){
           <details v-if="detail.title!==detail.original_title">
             <summary>查看原标题</summary>{{detail.original_title}}
           </details>
+          <p v-if="detail.temporary_skus">当前为临时 SKU，直接导出和随机导出会使用这些编码。移入草稿时将匹配或生成正式 SKU。</p>
           <section v-if="detail.prepared" class="image-group">
             <h3>商品描述</h3>
             <textarea v-model="detail.description" rows="4" :disabled="busy" maxlength="50000" aria-label="商品描述"></textarea>
@@ -409,7 +415,7 @@ async function copy(){
               </dl>
             </div>
           </section>
-          <p v-else-if="detail.template_id">历史商品保留原模板，首次导出或移入草稿时将补齐图片和规格。<button class="link" @click="choose([detail]);detail=undefined">立即设置</button></p>
+          <p v-else-if="detail.template_id">历史商品保留原模板，首次导出或移入草稿时将补齐模板信息。<button class="link" @click="choose([detail]);detail=undefined">立即设置</button></p>
           <section v-for="key in groups" :key="key" class="image-group">
             <div class="row">
               <h3>{{key==='gallery'?'展示图':'SKU 图'}} · {{detail[key].length}} 张</h3>
@@ -423,12 +429,13 @@ async function copy(){
                   @dragstart="startDrag($event,key,pic.id)" @dragend="drag=undefined"
                   @dragover="dragOver($event,key,pic.id)" @dragleave="drag && (drag.target=undefined)"
                   @drop.prevent="dropPhoto(key,index)"
-                  @click="emit('preview',pic.url,pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1))">
+                  @click="emit('preview',pic.url,photoTitle(key,pic,index))">
                   <span v-if="broken.has(pic.url)" class="err">图片无法加载</span>
-                  <img v-else draggable="false" referrerpolicy="no-referrer" @error="broken.add(pic.url)" :src="pic.url" :alt="pic.label||(key==='gallery'?'展示图 ':'SKU 图 ')+(index+1)">
+                  <img v-else draggable="false" referrerpolicy="no-referrer" @error="broken.add(pic.url)" :src="pic.url" :alt="photoTitle(key,pic,index)">
                   <span v-if="key==='gallery'&&!index" class="cover-label">主图</span>
                 </button>
-                <small>{{pic.label||index+1}}</small><small v-if="pic.sku">{{pic.sku}}</small>
+                <small v-if="key==='gallery'">{{pic.label||index+1}}</small>
+                <small v-else-if="pic.sku">{{pic.sku}}</small>
                 <div class="row">
                   <button class="link" :disabled="detail[key].length===1||busy" @click="detail[key].splice(index,1)">移除</button>
                 </div>
@@ -444,7 +451,7 @@ async function copy(){
       </template>
       <div v-else-if="progress" class="progress" role="status">
         <div class="progress-heading">
-          <h2>{{editing?'正在保存批量修改':'正在设置产品模板'}}</h2>
+          <h2>{{editing?'正在保存批量修改':operation==='convert'?'正在准备草稿图片':'正在设置产品模板'}}</h2>
           <strong>{{Math.floor(100*progressValue/progress.total)}}%</strong>
         </div>
         <progress aria-label="商品处理进度" :value="progressValue" :max="progress.total"></progress>
@@ -464,10 +471,11 @@ async function copy(){
         <p v-if="!retrying&&batch.length===1">商品 ID {{batch[0].product_id}}</p>
         <p v-if="retrying">已完成的商品无需重复处理。</p>
         <template v-else-if="operation==='template'">
-          <p>为 {{batch.length}} 件商品设置模板，将通过本机浏览器转存图片，更新 SKU、描述及尺码信息，覆盖已有描述。关联草稿保持不变。</p>
+          <p>为 {{batch.length}} 件商品设置模板，将生成临时 SKU，覆盖已有描述并更新尺码信息。图片在移入草稿时转存。关联草稿保持不变。</p>
           <TemplateSelect v-model="templateId" :templates="companyTemplates" :disabled="busy" all-label="请选择产品模板"/>
         </template>
-        <p v-else-if="operation!=='delete'">确认{{labels[operation]}}（{{batch.length}} 件）？<span v-if="batch.some(i=>!i.prepared)">将先按原模板补齐历史商品的图片和 SKU。</span></p>
+        <p v-else-if="operation==='convert'">确认移入 {{batch.length}} 件商品？浏览器将转存展示图和 SKU 图，同模板下相同图片复用已有素材 SKU，其余生成正式 SKU。</p>
+        <p v-else-if="operation!=='delete'">确认{{labels[operation]}}（{{batch.length}} 件）？<span v-if="batch.some(i=>!i.prepared)">将先按原模板补齐历史商品的规格及临时 SKU。</span></p>
         <p v-else>确认删除 {{batch.length}} 条采集记录？删除后无法恢复，可重新采集商品。已有商品草稿和素材会保留。</p>
       </template>
       <template v-else>

@@ -1,4 +1,4 @@
-"""TK 商品采集。浏览器在设置模板时直传图片，采集商品可独立导出或创建草稿。"""
+"""TK 商品采集。浏览器在移入草稿时直传图片，采集商品可独立导出或创建草稿。"""
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 import re
@@ -229,7 +229,7 @@ def views(db, items, *, full=False):
             url=f"https://www.tiktok.com/view/product/{i.product_id}", owner=owners.get(i.owner_id, "历史账号"),
             created_at=i.created_at.replace(tzinfo=timezone.utc), version=i.version, draft_id=i.draft_id,
             template_id=i.template_id,
-            completed=0, gallery=[], sku=[], prepared=bool(i.prepared))
+            completed=0, gallery=[], sku=[], prepared=bool(i.prepared), temporary_skus=bool((i.prepared or {}).get("temporary_skus")))
         if full and i.prepared:
             result[i.id].update(description=i.prepared["description"], size_chart_url=i.prepared["size_chart_url"],
                                 **i.prepared["template"])
@@ -390,7 +390,7 @@ def preparation(db, user, body, lock):
     owner = db.get(User, item.owner_id)
     if not owner or owner.company_id != user.company_id:
         raise HTTPException(400, "采集人不属于当前公司")
-    if owner.user_code:
+    if owner.user_code and (lock or (item.prepared or {}).get("temporary_skus")):
         validate_material_sku_source(template, owner)
     return item, owner, template
 
@@ -398,7 +398,11 @@ def preparation(db, user, body, lock):
 @router.post("/tk-collection/prepare")
 def plan(body: Prepare, db: DB, user: Operator):
     item, _, _ = preparation(db, user, body, False)
-    return views(db, [item])[0]
+    if item.draft_id or not item.prepared or item.template_id != body.template_id:
+        raise HTTPException(409, "请刷新后选择已设置模板且未移入草稿的商品")
+    row = views(db, [item])[0]
+    validate_move(item, len(row["gallery"]), len(row["sku"]))
+    return row
 
 
 class PhotoSelection(Selection):
@@ -423,7 +427,8 @@ class Finish(PhotoSelection):
 def upload_picture(db, user, body, lock=False):
     item = pending(db, user, body.id, body.version) if lock else get_item(db, user, body.id)
     pic = db.get(TkPicture, body.picture_id)
-    if (item.version != body.version or item.prepared or not pic or not pic.source_url or pic.item_id != item.id
+    if (item.version != body.version or item.draft_id or not (item.prepared or {}).get("temporary_skus")
+            or not pic or not pic.source_url or pic.item_id != item.id
             or pic.file_id or pic.position is None or (pic.kind == "gallery" and pic.position >= MAX_GALLERY)):
         raise HTTPException(409, "图片已转存或已变更，请重试")
     return pic
@@ -456,8 +461,8 @@ def finish_image(body: Finish, db: DB, user: Operator):
     return {"ok": True}
 
 
-def prepare_product(db, item, owner, template, rows):
-    """先按组去重，再为保留的 SKU 图生成或复用编码，最后保存模板快照。"""
+def finalize_skus(db, item, owner, template, rows):
+    """先按组去重，再为保留的 SKU 图生成或复用编码，保留编辑过的模板快照。"""
     groups = {"gallery": {}, "sku": {}}
     for pic, image in rows:
         if not image or not image.sha256:
@@ -484,26 +489,44 @@ def prepare_product(db, item, owner, template, rows):
             asset = db.get(MaterialAsset, result["asset_id"])
         asset.usage_status = "used"
         assets.append(asset)
-    item.prepared = {
-        "description": template.product_description or "",
-        "size_chart_url": template.size_chart_url,
-        "template": template_snapshot(template),
-        "skus": {str(pic.id): asset.sku for (pic, _), asset in zip(variants, assets)},
-    }
+    item.prepared = {**item.prepared, "temporary_skus": False,
+                     "skus": {str(pic.id): asset.sku for (pic, _), asset in zip(variants, assets)}}
+    db.flush()  # 后续查询草稿图片时排除内容重复的记录。
 
 
 @router.post("/tk-collection/template")
 def set_template(body: Prepare, db: DB, user: Operator):
+    from .main import SKU_ALPHABET
     item, owner, template = preparation(db, user, body, True)
-    rows = []
+    pictures = []
     for pic, image in images(db, user.company_id, [item.id]):
         if pic.kind == "gallery" and pic.position >= MAX_GALLERY:
             pic.position = None
-        else:
-            rows.append((pic, image))
-    if {p.kind for p, _ in rows} != {"gallery", "sku"}:
+            continue
+        if not image and not pic.source_url:
+            raise HTTPException(400, "商品图片缺少链接，请重新采集")
+        pictures.append(pic)
+    if {p.kind for p in pictures} != {"gallery", "sku"}:
         raise HTTPException(400, "缺少展示图或 SKU 图")
-    prepare_product(db, item, owner, template, rows)
+    # 没有成员代码的历史采集人仍可在移入时复用现有素材。
+    prefix = template.name.strip().upper() + (owner.user_code or "").strip().upper()
+    skus = {}
+    for pic in pictures:
+        if pic.kind == "sku":
+            for _ in range(10):
+                sku = prefix + "".join(secrets.choice(SKU_ALPHABET) for _ in range(6))
+                if sku not in skus.values():
+                    skus[str(pic.id)] = sku
+                    break
+            else:
+                raise HTTPException(503, "临时 SKU 生成失败，请重试")
+    item.prepared = {
+        "description": template.product_description or "",
+        "size_chart_url": template.size_chart_url,
+        "template": template_snapshot(template),
+        "temporary_skus": True,
+        "skus": skus,
+    }
     item.template_id = template.id
     item.version += 1
     db.commit()
@@ -519,7 +542,7 @@ def prepared_product(item, row):
     snapshot = item.prepared
     if (not snapshot or not {"template", "description", "size_chart_url"}.issubset(snapshot)
             or not item.template_id or not row["gallery"] or not row["sku"]
-            or any(not p["stored"] for p in row["gallery"] + row["sku"]) or any(not p["sku"] for p in row["sku"])):
+            or any(not p["url"] for p in row["gallery"] + row["sku"]) or any(not p["sku"] for p in row["sku"])):
         raise HTTPException(400, f"商品 {item.product_id} 请先完成模板设置")
     return dict(company_id=item.company_id, created_by=item.owner_id, updated_by=item.owner_id,
         template_id=item.template_id, workflow_stage="pending", title=item.title,
@@ -530,8 +553,8 @@ def prepared_product(item, row):
         sku_items=[dict(image_url=p["url"], size=None, sku=p["sku"]) for p in row["sku"]])
 
 
-def prepared_products(db, items):
-    return [prepared_product(item, row) for item, row in zip(items, views(db, items))]
+def source_links(row):
+    return {p["url"] for p in row["gallery"] + row["sku"] if not p["stored"]}
 
 
 def export_collection(db, user, ids, versions):
@@ -542,12 +565,13 @@ def export_collection(db, user, ids, versions):
     rows = [items[i] for i in ids]
     if [i.version for i in rows] != versions:
         raise HTTPException(409, "采集商品已变更，请刷新后重新导出")
-    products = prepared_products(db, rows)
+    products = [SimpleNamespace(id=item.id, original_image_urls=source_links(row), **prepared_product(item, row))
+                for item, row in zip(rows, views(db, rows))]
     snapshot = rows[0].prepared["template"]
     if any(i.template_id != rows[0].template_id or i.prepared["template"] != snapshot for i in rows):
         raise HTTPException(400, "请选用同一模板及相同尺码和物流配置的商品，或重新设置模板")
     template = SimpleNamespace(**snapshot, product_description=None, size_chart_url=None)
-    return [SimpleNamespace(id=i, **p) for i, p in zip(ids, products)], template
+    return products, template
 
 
 @router.post("/tk-collection/convert")
@@ -558,13 +582,21 @@ def convert(body: Batch, db: DB, user: Operator):
             item = pending(db, user, selection.id, selection.version)
             if item.draft_id:
                 raise HTTPException(409, "已有关联草稿")
-            product = prepared_products(db, [item])[0]
-            validate_move(item, len(product["image_urls"]), len(product["sku_items"]))
+            if not item.prepared:
+                raise HTTPException(400, "请先完成模板设置")
+            pictures = images(db, user.company_id, [item.id])
+            if any(not image for _, image in pictures):
+                raise HTTPException(400, "图片未完成转存，请重试")
             from .main import get_company_template
-            get_company_template(db, user, item.template_id)
+            template = get_company_template(db, user, item.template_id)
             owner = db.get(User, item.owner_id)
             if not owner or owner.company_id != user.company_id:
                 raise HTTPException(400, "采集人不属于当前公司")
+            # 旧版快照已经包含正式 SKU，无需重新入库。
+            if item.prepared.get("temporary_skus"):
+                finalize_skus(db, item, owner, template, pictures)
+            product = prepared_product(item, views(db, [item])[0])
+            validate_move(item, len(product["image_urls"]), len(product["sku_items"]))
             draft = ProductDraft(**product)
             db.add(draft)
             db.flush()
@@ -830,7 +862,7 @@ def random_candidates(db, user, query):
             except (HTTPException, ValueError):
                 excluded["invalid_product"] += 1
                 continue
-            urls = set(gallery).union(skus)
+            urls = set(gallery).union(skus) - source_links(row)
             if chart:
                 urls.add(chart)
             eligible.append((item.id, item.version, urls))

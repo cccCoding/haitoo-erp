@@ -4356,6 +4356,12 @@ def export_title(draft, *, shopee):
     return title
 
 
+def export_original_urls(draft):
+    return [*getattr(draft, "original_image_urls", ()),
+            *(item["product_library_image_url"] for item in draft.sku_items or []
+              if item.get("product_library_image_url"))]
+
+
 def export_product_fields(draft, template, *, shopee=False, requires_chart=False):
     description = (draft.product_description or template.product_description or "").strip()
     if shopee and not 20 <= len(description) <= 3000:
@@ -4508,8 +4514,7 @@ def generate_tiktok_export(payload, user, db, *, random_selection=False):
             "description": description,
             "image_urls": image_urls,
             "base_sku_by_image": base_sku_by_image,
-            "original_image_urls": [item["product_library_image_url"] for item in draft.sku_items or []
-                if item.get("product_library_image_url")],
+            "original_image_urls": export_original_urls(draft),
             "sku_images": [{"image_url": url, "sku": sku} for url, sku in base_sku_by_image.items()],
             "size_chart_url": size_chart_url or None,
             "price": override.price if override and override.price is not None else payload.default_price,
@@ -4600,8 +4605,7 @@ def generate_shopee_export(payload, user, db, *, random_selection=False):
         override = overrides.get(draft.id)
         products.append({
             "draft_id": f"TK{draft.id}" if snapshot else draft.id,
-            "original_image_urls": [item["product_library_image_url"] for item in draft.sku_items or []
-                if item.get("product_library_image_url")],
+            "original_image_urls": export_original_urls(draft),
             "title": draft.title.strip(),
             "description": description,
             "image_urls": image_urls,

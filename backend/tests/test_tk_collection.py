@@ -244,6 +244,9 @@ class CollectionTests(unittest.TestCase):
 
     def convert(self, item, template=1, version=1, content=None):
         body = dict(id=item,version=version,template_id=template)
+        result = self.post('template',body)
+        self.assertEqual(result.status_code,200,result.text)
+        body['version'] = result.json()['version']
         plan = self.post('prepare',body)
         self.assertEqual(plan.status_code,200,plan.text)
         row = plan.json()
@@ -252,10 +255,7 @@ class CollectionTests(unittest.TestCase):
             if not pic['stored'] and pic['url'] not in seen:
                 self.transfer(body,pic,content)
                 seen.add(pic['url'])
-        result = self.post('template',body)
-        if result.status_code!=200:
-            return [dict(error=result.json()['detail'])]
-        return self.action('convert',item,version=result.json()['version']).json()['items']
+        return self.action('convert',item,version=body['version']).json()['items']
 
     def test_template_then_confirm(self):
         ids = [self.capture(self.body(pid))['id'] for pid in ('123', '456')]
@@ -514,16 +514,16 @@ class CollectionTests(unittest.TestCase):
         with self.db() as db:
             self.assertEqual(db.query(MaterialAsset).count(),0)
             self.assertEqual(db.query(ProductDraft).count(),0)
-            self.assertIsNone(db.get(TkItem,item['id']).template_id)
+            self.assertTrue(db.get(TkItem,item['id']).prepared['temporary_skus'])
         count=self.r2.copy_object.call_count
-        self.assertIn('draft_id', self.convert(item['id'])[0])
+        self.assertIn('draft_id', self.action('convert',item['id'],version=2).json()['items'][0])
         self.assertEqual(self.r2.copy_object.call_count,count)
 
     def test_capture_and_revoke(self):
         item = self.capture(self.body(count=1))['id']
         body = dict(id=item,version=1,template_id=1)
         self.assertEqual(self.post('prepare',body,uid=4).status_code,404)
-        self.assertEqual(self.post('template',body).status_code,400)
+        self.assertEqual(self.post('template',body).status_code,200)
         self.r2.generate_presigned_url.assert_not_called()
         self.http.delete('/tk-collection/session',headers=self.plugin)
         self.assertEqual(self.http.get('/tk-collection/check?product_id='+PID,headers=self.plugin).status_code,401)
@@ -537,14 +537,16 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.http.patch(path,headers=self.headers[3],json=edit).status_code,200)
         self.legacy_template(item)
         body=dict(id=item,version=3,template_id=1)
+        body['version'] = self.post('template',body).json()['version']
         self.transfer(body,row['sku'][0])
-        self.assertEqual(self.post('template',body).status_code,400)
+        self.assertIn('error',self.action('convert',item,version=4).json()['items'][0])
         row = self.post('prepare',body).json()
         self.assertEqual(row['completed'],2)
         self.assertEqual(row['title'],edit['title'])
         self.assertEqual(row['template_id'],1)
         self.assertEqual([p['id'] for p in row['gallery']],edit['gallery'])
-        self.assertIn('draft_id',self.convert(item,version=row['version'])[0])
+        self.transfer(body,next(pic for pic in row['gallery'] if not pic['stored']))
+        self.assertIn('draft_id',self.action('convert',item,version=row['version']).json()['items'][0])
         self.assertEqual(self.r2.copy_object.call_count,2)
 
     def test_invalid_source(self):
@@ -599,6 +601,38 @@ class CollectionTests(unittest.TestCase):
                     dict(id=i*2-j, item_id=i, file_id=image.id, kind=kind, position=0, label="pic")
                     for i in ids for j, kind in enumerate(["sku", "gallery"])])
             db.commit()
+
+    def test_legacy_official_sku_unchanged_on_move(self):
+        self.seed_random_items(1)
+        with patch("app.tk_collection.create_material") as create:
+            draft_id = self.action("convert", 1, version=1).json()["items"][0]["draft_id"]
+            create.assert_not_called()
+        with self.db() as db:
+            self.assertEqual(db.get(ProductDraft, draft_id).sku_items[0]["sku"], "SKU1")
+
+    def test_move_preserves_edits_and_replaces_temporary_skus(self):
+        item = self.capture(self.body(count=1, n=2))["id"]
+        row = self.post("template", dict(id=item, version=1, template_id=1)).json()
+        self.assertEqual(len({p["sku"] for p in row["sku"]}), 2)
+        self.assertEqual(row["completed"], 0)
+        path = f"/tk-collection/items/{item}"
+        edit = dict(version=2, title=TITLE, description="edited before transfer",
+                    gallery=[row["gallery"][0]["id"]], sku=[p["id"] for p in reversed(row["sku"])])
+        self.assertEqual(self.http.patch(path, headers=self.headers[3], json=edit).status_code, 200)
+        for pic in row["sku"]:
+            self.transfer(dict(id=item, version=3), pic)
+        with self.db() as db:
+            self.assertEqual(db.query(MaterialAsset).count(), 0)
+        draft_id = self.action("convert", item, version=3).json()["items"][0]["draft_id"]
+        updated = self.http.get(path, headers=self.headers[3]).json()
+        self.assertFalse(updated["temporary_skus"])
+        self.assertEqual([p["id"] for p in updated["sku"]], edit["sku"])
+        with self.db() as db:
+            draft = db.get(ProductDraft, draft_id)
+            self.assertEqual(draft.product_description, edit["description"])
+            codes = [p["sku"] for p in draft.sku_items]
+            self.assertEqual(codes, [p["sku"] for p in updated["sku"]])
+            self.assertEqual(set(codes), {a.sku for a in db.query(MaterialAsset)})
 
     def test_random_candidates_scope_and_sampling(self):
         from app.tk_collection import random_candidates
@@ -735,11 +769,6 @@ class CollectionTests(unittest.TestCase):
                        template_version='v1', template_type=typ, template_blob=content, parsed_options=options, created_by=2))
             url = 'https://example.com/product'
             index_urls(db, 1, [url, template.size_chart_url])
-        self.assertEqual(post('template',body).status_code,400)
-        plan = post('prepare',body).json()
-        pic = dict(id=item,version=1,picture_id=plan['sku'][0]['id'])
-        sign = post('presign',dict(**pic,sha256=digest(url),mime="image/png",size=100)).json()
-        self.assertEqual(post('finish-image',dict(**pic,file_token=sign['file_token'])).status_code,200)
         prepared = post('template',body)
         self.assertEqual(prepared.status_code,200,prepared.text)
         self.assertTrue(prepared.json()['prepared'])
@@ -786,6 +815,17 @@ class CollectionTests(unittest.TestCase):
         sheet = load_workbook(BytesIO(res.content))['Template']
         self.assertIn(sku+'-S',[c.value for c in sheet[7]])
         self.assertEqual(self.http.post('/tk-collection/export-tiktok',headers=self.headers[4],json=tk).status_code,404)
+        self.assertIn(self.body(count=1)['gallery'][0]['url'],[c.value for c in sheet[7]])
+        shopee = dict(**common,category_catalog_id=2,category_id="100350",shipping_channels=["channel_id.2000"])
+        self.assertEqual(post('export-shopee',shopee).status_code,200)
+        with self.db() as db:
+            self.assertEqual(db.query(MaterialAsset).count(),0)
+        self.r2.generate_presigned_url.assert_not_called()
+        self.assertTrue(prepared.json()['temporary_skus'])
+        self.assertIn('error',self.action('convert',item,version=2).json()['items'][0])
+        pic = dict(id=item,version=2,picture_id=prepared.json()['sku'][0]['id'])
+        sign = post('presign',dict(**pic,sha256=digest('https://example.com/product'),mime="image/png",size=100)).json()
+        self.assertEqual(post('finish-image',dict(**pic,file_token=sign['file_token'])).status_code,200)
         linked = self.action('convert',item,version=2).json()['items'][0]['draft_id']
         self.assertEqual(linked,item)
         self.assertEqual(self.http.post('/tk-collection/export-tiktok',headers=headers,json=tk).status_code,409)
@@ -811,7 +851,8 @@ class CollectionTests(unittest.TestCase):
         with self.db() as db:
             draft=db.get(ProductDraft,linked)
             self.assertEqual((draft.title,draft.workflow_stage,draft.export_count),(TITLE,'pending',0))
-            self.assertEqual(draft.sku_items[0]['sku'],sku)
+            self.assertEqual(draft.sku_items[0]['sku'],db.query(MaterialAsset).one().sku)
+            self.assertNotEqual(draft.sku_items[0]['sku'],sku)
             self.assertEqual(db.get(TkItem,item).draft_id,linked)
         self.download.assert_not_called()
         self.upload.assert_not_called()
@@ -822,8 +863,9 @@ class CollectionTests(unittest.TestCase):
         from urllib.parse import parse_qs, urlparse
         item = self.capture(self.body(count=2))["id"]
         body = dict(id=item,version=1,template_id=1)
+        body['version'] = self.post('template',body).json()['version']
         pictures = self.post('prepare',body).json()['gallery']
-        pic = dict(id=item,version=1,picture_id=pictures[0]['id'])
+        pic = dict(id=item,version=2,picture_id=pictures[0]['id'])
         info = dict(**pic,sha256=digest(self.content),mime='image/png',size=len(self.content))
         client = _r2_client('https://r2.invalid','test','test')
         with patch('app.tk_upload._storage',return_value=(client,'test','https://images.example')):
@@ -854,11 +896,12 @@ class CollectionTests(unittest.TestCase):
         linked = self.capture(self.body())['id']
         draft = self.convert(linked)[0]['draft_id']
         partial = self.capture(self.body('123'))['id']
-        self.legacy_template(partial)
+        self.post('template',dict(id=partial,version=1,template_id=1))
         body=dict(id=partial,version=2,template_id=1)
         self.transfer(body,self.post('prepare',body).json()['gallery'][0])
         with self.db() as db:
             queued=db.get(TkItem,partial)
+            queued.prepared = None
             queued.move_by,queued.move_due=2,datetime.utcnow()
             db.commit()
         with self.db() as db:
@@ -880,5 +923,5 @@ class CollectionTests(unittest.TestCase):
             self.assertIsNone(db.get(TkItem,partial).move_due)
             self.assertEqual(db.get(TkItem,partial).version,3)
         self.assertEqual(self.post('prepare',body).status_code,409)
-        self.assertEqual(self.post('prepare',dict(body,version=3)).json()['completed'],1)
+        self.assertEqual(self.http.get(f'/tk-collection/items/{partial}',headers=self.headers[2]).json()['completed'],1)
         self.assertIn('draft_id',self.convert(partial,version=3)[0])

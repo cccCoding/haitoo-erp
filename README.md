@@ -638,13 +638,15 @@ SKU 图任务支持批量审核：弹窗默认选中全部结果图，可全选�
 
 | 场景 | 入口 | 并发 |
 | --- | --- | --- |
-| TK 采集箱设置模板 | `POST /tk-collection/presign` → PUT → `POST /tk-collection/finish-image` | 6 件商品，每件 3 张，合计最多 18 张 |
+| TK 采集箱移入草稿 | `POST /tk-collection/presign` → PUT → `POST /tk-collection/finish-image` | 6 件商品，每件 3 张，合计最多 18 张 |
 | 素材库批量上传 | `POST /material-assets/presign` → PUT → `POST /material-assets/commit` | 8 路 |
 | 新增模板的模板图 + 尺码图 | `POST /uploads/presign`（category 为 `template` / `template-size-chart`）→ PUT → 随模板提交 | 两张并行 |
 | 产品白底图 | `POST /uploads/presign`（category 为 `template-white`）→ PUT → 随白底图提交 | 单张 |
 | AI 创作页印花图 | `POST /uploads/creative-asset/presign` → PUT | 4 路 |
 
-TK 采集箱设置模板期间须保持页面打开。浏览器下载并解码图片、检查大小和像素数、计算 SHA-256，直传时携带签名绑定的 `x-amz-checksum-sha256`。API 核对临时对象信息后，通过 R2 桶内复制保存正式文件，不回读文件正文。需为 API 配置对应桶的读写和复制权限，临时目录 `image-upload-tmp/` 可配置过期规则。失败后重试会复用已登记图片。跨域下载受限时由已绑定的插件协助下载。
+TK 采集箱设置模板只生成临时 SKU 并保存模板信息。直接导出和随机导出可使用未转存的原图链接及临时 SKU，原链接可能过期。移入草稿时，同公司同模板下内容相同的 SKU 图复用已有素材编码，其余生成正式编码。
+
+TK 采集箱移入草稿期间须保持页面打开。浏览器下载并解码图片、检查大小和像素数、计算 SHA-256，直传时携带签名绑定的 `x-amz-checksum-sha256`。API 核对临时对象信息后，通过 R2 桶内复制保存正式文件，不回读文件正文。需为 API 配置对应桶的读写和复制权限，临时目录 `image-upload-tmp/` 可配置过期规则。失败后重试会复用已登记图片。跨域下载受限时由已绑定的插件协助下载。
 
 按[采集插件说明](chrome-extension/README.md)绑定账号并刷新页面，在商品采集箱点击「采集」可批量提交 TikTok 商品链接和分享短链。插件在本机浏览器执行采集，ERP「采集记录」保存本人各批次进度和结果，支持重试失败项及继续未处理项。
 
