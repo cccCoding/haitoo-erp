@@ -51,18 +51,22 @@ async def open_statements(page, site, login, check_stop, progress, *, shop_type=
             await bind_seller(seller)
 
 
+def calendar_month(labels):
+    for year_text, month_text in (labels, labels[::-1]):
+        year = re.fullmatch(r"(\d{4})\s*年?", year_text.strip())
+        month = re.fullmatch(r"(0?[1-9]|1[0-2])\s*月?", month_text.strip())
+        if year and month:
+            return int(year[1]) * 12 + int(month[1]) - 1
+    raise RuntimeError("无法识别结算报表日历的年月格式，请检查日期选择器")
+
+
 async def choose_day(page, target, check_stop):
     panels = page.locator(".p-panel-date:visible")
     await expect(panels).to_have_count(2, timeout=15000)
     left_header = panels.first.locator(".p-picker-header")
     labels = left_header.locator(".p-picker-header-label")
     await expect(labels).to_have_count(2, timeout=15000)
-    year_text, month_text = await labels.all_text_contents()
-    year = re.fullmatch(r"(\d{4})年", year_text.strip())
-    month = re.fullmatch(r"(\d{1,2})月", month_text.strip())
-    if not year or not month:
-        raise RuntimeError("无法识别结算报表日历，请确认商家中心使用简体中文")
-    shown = int(year[1]) * 12 + int(month[1]) - 1
+    shown = calendar_month(await labels.all_text_contents())
     desired = target.year * 12 + target.month - 1
     steps = desired - shown
     if steps < 0:
@@ -73,10 +77,11 @@ async def choose_day(page, target, check_stop):
     for _ in range(abs(steps)):
         await check_stop()
         await arrows.click(timeout=15000)
-    panel = panels.filter(has=page.locator(".p-picker-header-label").get_by_text(f"{target.year}年", exact=True))
-    panel = panel.filter(has=page.locator(".p-picker-header-label").get_by_text(f"{target.month:02d}月", exact=True)
-                         .or_(page.locator(".p-picker-header-label").get_by_text(f"{target.month}月", exact=True)))
-    day = panel.locator(".p-picker-cell-in-view .p-picker-date-value").get_by_text(f"{target.day:02d}", exact=True)
+    header = page.locator(".p-picker-header-label")
+    panel = panels.filter(has=header.filter(has_text=re.compile(rf"^\s*{target.year}\s*年?\s*$")))
+    panel = panel.filter(has=header.filter(has_text=re.compile(rf"^\s*0?{target.month}\s*月?\s*$")))
+    day = panel.locator(".p-picker-cell-in-view .p-picker-date-value").filter(
+        has_text=re.compile(rf"^\s*0?{target.day}\s*$"))
     await day.click(timeout=15000)
 
 
